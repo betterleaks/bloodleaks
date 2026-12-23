@@ -2112,6 +2112,21 @@ test "console log formatter matches Go internal/logging/console.go colors, quoti
     assert format_duration_go(1_234_000_000u64) == "1.23s"
 }
 
+test "CLI banner uses blood red tile and blood drop emoji" {
+    assert bl_types.VERSION == "dev"
+    let colored = format_banner(true)
+    let tile = "\x1b[1;38;2;255;255;255;48;2;132;15;24m"
+    let rst = "\x1b[0m"
+    let expected_colored = "\n  ${tile}        ${rst}\n  ${tile}  +  ○  ${rst}\n  ${tile}    🩸  ${rst}\n  ${tile}        ${rst}\n\n  bloodleaks dev\n"
+    assert colored == expected_colored
+    assert !colored.contains("48;2;15;89;132")
+    assert !colored.contains("▾")
+
+    let plain = format_banner(false)
+    assert plain == "\n  + ○\n   🩸\n\n  bloodleaks dev\n"
+    assert !plain.contains("\x1b[")
+}
+
 test "scan_filesystem_stream delivers findings through FindingSink without buffering in FsScanResult" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bloodleaks_stream_sink_")?

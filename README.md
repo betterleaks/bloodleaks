@@ -13,9 +13,21 @@
 </p>
 
 > [!WARNING]
-> **Experimental:** `bloodleaks` is an early, experimental port of [Betterleaks](https://github.com/betterleaks/betterleaks) written in Blood. It is under active development, may contain bugs or incomplete feature parity, and is not recommended for production use yet. For production scanning, use the main Go release of [Betterleaks](https://github.com/betterleaks/betterleaks).
+> **Experimental:** `bloodleaks` is an early, experimental port of [Betterleaks](https://github.com/betterleaks/betterleaks) written in Blood, and may contain bugs or incomplete feature parity, and is not recommended for production (duh). For production scanning, use the main Go release of [Betterleaks](https://github.com/betterleaks/betterleaks). Really I'm just seeing how tiny we can get the binary
 
-Bloodleaks is a scary secrets scanner written in Blood.
+Bloodleaks is a scary (and tiny) secrets scanner written in Blood.
+
+### Benchmarks
+
+Apple M5 (10 cores, `darwin/arm64`), Betterleaks (`main`, Go `re2`) vs Bloodleaks (`blood 0.0.19`):
+
+| Metric | Betterleaks (Go) | Bloodleaks (Blood) |
+|---|---:|---:|
+| Binary size | 37.0 MiB (25.3 MiB stripped) | **7.7 MiB** (**5.5 MiB** `--opt z`) |
+| Startup | 19.7 ms | **19.6 ms** |
+| `rails` (`fs`) | 321 ms | **311 ms** |
+| `gitlab` (`fs`) | **3.69 s** | 4.67 s |
+| Peak memory | 89.5 MiB | **45.2 MiB** |
 
 ### Usage
 

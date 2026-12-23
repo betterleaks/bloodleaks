@@ -403,19 +403,23 @@ priv fn write_stdout_checked(data: [u8]) -> u8 needs { std.sys.Stdio } {
     }
 }
 
+pub fn format_banner(use_color: bool) -> str {
+    let logo = if use_color {
+        let tile = "\x1b[1;38;2;255;255;255;48;2;132;15;24m"
+        let rst = "\x1b[0m"
+        "  ${tile}        ${rst}\n  ${tile}  +  ○  ${rst}\n  ${tile}    🩸  ${rst}\n  ${tile}        ${rst}"
+    } else {
+        "  + ○\n   🩸"
+    }
+    "\n$logo\n\n  bloodleaks ${bl_types.VERSION}\n"
+}
+
 priv fn print_banner(no_color: bool) needs { std.sys.Stdio, std.sys.Env } {
     let use_color = !no_color
         && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
         && (std.sys.Env.var("TERM") ?? "") != "dumb"
         && std.sys.Stdio.is_tty(2i32)
-    let logo = if use_color {
-        let tile = "\x1b[1;38;2;255;255;255;48;2;15;89;132m"
-        let rst = "\x1b[0m"
-        "  ${tile}        ${rst}\n  ${tile}  +  ○  ${rst}\n  ${tile}     ▾  ${rst}\n  ${tile}        ${rst}"
-    } else {
-        "  + ○\n    ▾"
-    }
-    std.sys.Stdio.eprintln("\n$logo\n\n  bloodleaks ${bl_types.VERSION}\n")
+    std.sys.Stdio.eprintln(format_banner(use_color))
 }
 
 priv fn print_usage() -> u8 needs { std.sys.Stdio } {

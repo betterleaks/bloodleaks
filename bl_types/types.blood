@@ -1,7 +1,7 @@
 namespace bl_types
 
 pub const SCHEMA_VERSION: str = "1"
-pub const VERSION: str = "2.0.0-blood"
+pub const VERSION: str = "dev"
 pub const CHUNK_BUFFER_SIZE: u64 = 100000
 pub const CHUNK_MAX_PEEK_SIZE: u64 = 25000
 pub const DEFAULT_DECODE_DEPTH: u64 = 5

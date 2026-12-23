@@ -3,7 +3,7 @@ namespace bl_analyze
 pub const MAX_RESPONSE_BODY: u64 = 1_048_576u64 // 1 MiB (matches Go maxResponseBody)
 pub const MAX_DEBUG_STRING: u64 = 2000u64
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000u64
-pub const DEFAULT_USER_AGENT: str = "bloodleaks/2.0.0-blood"
+pub const DEFAULT_USER_AGENT: str = "bloodleaks/dev"
 
 pub struct RuntimeOptions {
     pub workers: u64 = 10u64,
