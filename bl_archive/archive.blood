@@ -1,0 +1,963 @@
+namespace bl_archive
+
+priv const MAX_DECOMPRESS_BYTES: u64 = 134_217_728u64
+priv const DEPTH_PROBE_BYTES: u64 = 4_096u64
+priv const ZIP_MAX_ENTRIES: u64 = 65_536u64
+priv const ZIP_MAX_ARCHIVE_BYTES: u64 = 268_435_456u64
+priv const ZIP_MAX_INFLATED_BYTES: u64 = 536_870_912u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ProbeKind {
+    None,
+    Gzip,
+    Zstd,
+    Zlib,
+    Xz,
+    Brotli,
+    Zip,
+    Tar,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ArchiveError {
+    pub msg: str,
+}
+
+priv enum DecodeOutcome {
+    Ok { bytes: Vec<u8> },
+    TooLarge,
+    Invalid,
+}
+
+/// Matches the 32 RFC 1950 non-FDICT zlib headers accepted by Go Betterleaks.
+priv fn is_valid_zlib_header(cmf: u8, flg: u8) -> bool {
+    if (cmf & 0x0fu8) != 8u8 { return false }
+    if (cmf >> 4u8) > 7u8 { return false }
+    if (flg & 0x20u8) != 0u8 { return false }
+    let word: u64 = (cmf.to_u64() << 8u64) | flg.to_u64()
+    (word % 31u64) == 0u64
+}
+
+/// Reports whether `filename` ends with `.br` (case-insensitive), ignoring trailing path separators.
+priv fn has_brotli_ext(filename: str) -> bool {
+    let b: [u8] = filename
+    let end: u64 = b.len
+    while end > 0u64 && (b[end - 1u64] == '/' || b[end - 1u64] == '\\') {
+        end -= 1u64
+    }
+    if end < 3u64 { return false }
+    if b[end - 3u64] != '.' { return false }
+    let c1: u8 = b[end - 2u64]
+    let c2: u8 = b[end - 1u64]
+    (c1 == 'b' || c1 == 'B') && (c2 == 'r' || c2 == 'R')
+}
+
+/// Checks whether a tar numeric header slice is a valid octal (or optional GNU base-256) field.
+priv fn is_valid_tar_num_field(field: [u8], allow_base256: bool) -> bool {
+    if field.len == 0u64 { return true }
+    if allow_base256 && (field[0] == 0x80u8 || field[0] == 0xffu8) { return true }
+    let i: u64 = 0u64
+    while i < field.len && field[i] == ' ' { i += 1u64 }
+    if i == field.len { return true }
+    if field[i] == 0u8 {
+        let j: u64 = i
+        while j < field.len {
+            if field[j] != 0u8 { return false }
+            j += 1u64
+        }
+        return true
+    }
+    while i < field.len {
+        let c: u8 = field[i]
+        if c == 0u8 || c == ' ' {
+            let j: u64 = i
+            while j < field.len {
+                if field[j] != 0u8 && field[j] != ' ' { return false }
+                j += 1u64
+            }
+            return true
+        }
+        if c < '0' || c > '7' { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Reports whether `head` starts with a valid non-zero 512-byte tar header block
+/// (valid unsigned or signed octal checksum plus USTAR/GNU magic or valid V7 fields).
+priv fn is_tar_header(head: [u8]) -> bool {
+    if head.len < 512u64 { return false }
+
+    // Parse octal checksum field at bytes 148..156.
+    let start: u64 = 148u64
+    let end: u64 = 156u64
+    while start < end && (head[start] == ' ' || head[start] == 0u8) { start += 1u64 }
+    while end > start && (head[end - 1u64] == ' ' || head[end - 1u64] == 0u8) { end -= 1u64 }
+    if start >= end { return false }
+
+    let want: u64 = 0u64
+    let has_digit: bool = false
+    let idx: u64 = start
+    while idx < end {
+        let c: u8 = head[idx]
+        if c == 0u8 {
+            let k: u64 = idx
+            while k < end {
+                if head[k] != 0u8 && head[k] != ' ' { return false }
+                k += 1u64
+            }
+            break
+        }
+        if c < '0' || c > '7' { return false }
+        want = (want << 3u64) | (c - '0').to_u64()
+        has_digit = true
+        idx += 1u64
+    }
+    if !has_digit { return false }
+
+    // Compute unsigned and signed byte sums with 148..156 treated as ASCII spaces.
+    let unsigned: u64 = 0u64
+    let signed: i64 = 0i64
+    let non_zero: bool = false
+    for i in 0u64..512u64 {
+        let raw_b: u8 = head[i]
+        if raw_b != 0u8 { non_zero = true }
+        let b: u8 = if i >= 148u64 && i < 156u64 { 0x20u8 } else { raw_b }
+        unsigned += b.to_u64()
+        let sb: i64 = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+        signed += sb
+    }
+    if !non_zero { return false }
+    let sum_ok: bool = want == unsigned || (signed >= 0i64 && want == signed.to_u64())
+    if !sum_ok { return false }
+
+    // Require USTAR/GNU magic or a valid V7 header so random binary blocks are not misidentified.
+    let is_ustar_or_gnu: bool =
+        head[257] == 'u'
+        && head[258] == 's'
+        && head[259] == 't'
+        && head[260] == 'a'
+        && head[261] == 'r'
+        && (head[262] == 0u8 || head[262] == ' ')
+    if is_ustar_or_gnu {
+        let allow_b256: bool = true
+        return is_valid_tar_num_field(head[100..108], allow_b256)
+            && is_valid_tar_num_field(head[108..116], allow_b256)
+            && is_valid_tar_num_field(head[116..124], allow_b256)
+            && is_valid_tar_num_field(head[124..136], allow_b256)
+            && is_valid_tar_num_field(head[136..148], allow_b256)
+    }
+
+    // V7 tar: magic+version bytes 257..265 are all zero, name is non-empty, octal fields valid.
+    for m in 257u64..265u64 {
+        if head[m] != 0u8 { return false }
+    }
+    if head[0] == 0u8 { return false }
+    let tf: u8 = head[156]
+    let valid_v7_flag: bool = tf == 0u8 || tf == '0' || tf == '1' || tf == '2' || tf == '5'
+    if !valid_v7_flag { return false }
+    is_valid_tar_num_field(head[100..108], false)
+        && is_valid_tar_num_field(head[108..116], false)
+        && is_valid_tar_num_field(head[116..124], false)
+        && is_valid_tar_num_field(head[124..136], false)
+        && is_valid_tar_num_field(head[136..148], false)
+}
+
+/// Identifies built-in archive and compression formats from magic bytes (and `.br` extension
+/// for Brotli when `!decompressed`). Plain `.gz`/`.zip` files with non-matching magic return `.None`.
+pub fn probe_magic(head: [u8], filename: str, decompressed: bool) -> ProbeKind {
+    // Gzip: 0x1f 0x8b
+    if head.len >= 2u64 && head[0] == 0x1fu8 && head[1] == 0x8bu8 {
+        return ProbeKind.Gzip
+    }
+    // Zstd: 0x28 0xb5 0x2f 0xfd (checked before zlib because 0x28 is a valid zlib CMF)
+    if head.len >= 4u64
+        && head[0] == 0x28u8
+        && head[1] == 0xb5u8
+        && head[2] == 0x2fu8
+        && head[3] == 0xfdu8
+    {
+        return ProbeKind.Zstd
+    }
+    // XZ: 0xfd 0x37 0x7a 0x58 0x5a 0x00
+    if head.len >= 6u64
+        && head[0] == 0xfdu8
+        && head[1] == 0x37u8
+        && head[2] == 0x7au8
+        && head[3] == 0x58u8
+        && head[4] == 0x5au8
+        && head[5] == 0x00u8
+    {
+        return ProbeKind.Xz
+    }
+    // ZIP: PK\x03\x04 or PK\x05\x06
+    if head.len >= 4u64
+        && head[0] == 0x50u8
+        && head[1] == 0x4bu8
+        && ((head[2] == 0x03u8 && head[3] == 0x04u8) || (head[2] == 0x05u8 && head[3] == 0x06u8))
+    {
+        return ProbeKind.Zip
+    }
+    // Tar: 512-byte header with valid checksum and magic/V7 fields (checked before zlib
+    // so tar entries starting with two bytes like "HK" or "hC" are not misclassified as zlib).
+    if is_tar_header(head) {
+        return ProbeKind.Tar
+    }
+    // Brotli: no magic bytes; match ONLY when not already decompressed and filename ends with .br
+    if !decompressed && has_brotli_ext(filename) {
+        return ProbeKind.Brotli
+    }
+    // Zlib: 2-byte RFC 1950 non-FDICT header
+    if head.len >= 2u64 && is_valid_zlib_header(head[0], head[1]) {
+        return ProbeKind.Zlib
+    }
+    ProbeKind.None
+}
+
+priv fn clean_inner_path(raw: str) -> str {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len
+    let segs: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (bytes[i] == '/' || bytes[i] == '\\') { i += 1u64 }
+        let start: u64 = i
+        while i < n && bytes[i] != '/' && bytes[i] != '\\' { i += 1u64 }
+        let seg_len: u64 = i - start
+        if seg_len == 0u64 { continue }
+        if seg_len == 1u64 && bytes[start] == '.' { continue }
+        if seg_len == 2u64 && bytes[start] == '.' && bytes[start + 1u64] == '.' {
+            if !segs.is_empty() {
+                segs.truncate(segs.len() - 1u64)
+            }
+            continue
+        }
+        segs.push((start, i))
+    }
+    if segs.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for k in 0u64..segs.len() {
+        if k > 0u64 { out.push_byte('/') }
+        let (s, e) = segs[k]
+        out.push_bytes(bytes[s..e])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn join_inner_path(outer_path: str, inner_name: str) -> str {
+    if outer_path.is_empty() { return inner_name.clone() }
+    let out = std.bytes.Bytes.with_capacity(outer_path.len() + 1u64 + inner_name.len())
+    out.push_str(outer_path)
+    out.push_byte('!')
+    out.push_str(inner_name)
+    out.to_str() ?? ""
+}
+
+priv fn is_zip_regular_entry(entry: zip.Entry) -> bool {
+    let pb: [u8] = entry.path
+    if pb.len == 0u64 { return false }
+    let last: u8 = pb[pb.len - 1u64]
+    if last == '/' || last == '\\' { return false }
+    let creator: u16 = entry.version_made_by >> 8u16
+    if creator == 3u16 || creator == 19u16 {
+        let ftype: u32 = (entry.external_attrs >> 16u32) & 0xf000u32
+        if ftype != 0u32 && ftype != 0x8000u32 { return false }
+    }
+    if (creator == 0u16 || creator == 10u16 || creator == 11u16 || creator == 14u16)
+        && (entry.external_attrs & 0x10u32) != 0u32
+    {
+        return false
+    }
+    true
+}
+
+priv fn decode_gzip(data: [u8], max_out: u64) -> DecodeOutcome {
+    try {
+        let out = std.compress.gzip.decompress(data, max_out)?
+        DecodeOutcome.Ok { bytes: move out }
+    } catch {
+        std.compress.gzip.Error.OutputTooLarge => DecodeOutcome.TooLarge,
+        std.compress.gzip.Error.BadMagic
+        | std.compress.gzip.Error.Corrupt
+        | std.compress.gzip.Error.Truncated
+        | std.compress.gzip.Error.ChecksumMismatch => DecodeOutcome.Invalid,
+    }
+}
+
+priv fn decode_zstd(data: [u8], max_out: u64) -> DecodeOutcome {
+    try {
+        let out = std.compress.zstd.decompress(data, max_out)?
+        DecodeOutcome.Ok { bytes: move out }
+    } catch {
+        std.compress.zstd.Error.OutputTooLarge => DecodeOutcome.TooLarge,
+        std.compress.zstd.Error.BadMagic
+        | std.compress.zstd.Error.Corrupt
+        | std.compress.zstd.Error.UnsupportedDict
+        | std.compress.zstd.Error.DictMismatch
+        | std.compress.zstd.Error.WindowTooLarge
+        | std.compress.zstd.Error.ChecksumMismatch
+        | std.compress.zstd.Error.Truncated => DecodeOutcome.Invalid,
+    }
+}
+
+priv fn decode_xz(data: [u8], max_out: u64) -> DecodeOutcome {
+    try {
+        let out = xz.decompress(data, max_out)?
+        DecodeOutcome.Ok { bytes: move out }
+    } catch {
+        xz.Error.OutputTooLarge => DecodeOutcome.TooLarge,
+        xz.Error.Truncated
+        | xz.Error.BadMagic
+        | xz.Error.BadFooterMagic
+        | xz.Error.UnsupportedCheck
+        | xz.Error.UnsupportedFilter
+        | xz.Error.HeaderChecksumMismatch
+        | xz.Error.BlockHeaderChecksumMismatch
+        | xz.Error.IndexChecksumMismatch
+        | xz.Error.FooterChecksumMismatch
+        | xz.Error.Malformed
+        | xz.Error.Corrupt
+        | xz.Error.DictionaryTooLarge
+        | xz.Error.TooManyBlocks
+        | xz.Error.SizeMismatch
+        | xz.Error.IndexMismatch
+        | xz.Error.FooterMismatch
+        | xz.Error.ChecksumMismatch
+        | xz.Error.TrailingData => DecodeOutcome.Invalid,
+    }
+}
+
+priv fn decode_zlib(data: [u8], max_out: u64) -> DecodeOutcome {
+    let opts = std.compress.deflate.Options { max_out }
+    try {
+        let out = std.compress.deflate.inflate_zlib(data, opts)?
+        DecodeOutcome.Ok { bytes: move out }
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => DecodeOutcome.TooLarge,
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => DecodeOutcome.Invalid,
+    }
+}
+
+priv fn decode_brotli(data: [u8], max_out: u64) -> DecodeOutcome {
+    try {
+        let out = brotli.decompress(data, max_out)?
+        DecodeOutcome.Ok { bytes: move out }
+    } catch {
+        brotli.Error.OutputTooLarge => DecodeOutcome.TooLarge,
+        brotli.Error.Truncated
+        | brotli.Error.InvalidStream
+        | brotli.Error.TrailingGarbage => DecodeOutcome.Invalid,
+    }
+}
+
+priv fn extract_zip(
+    data: [u8],
+    outer_path: str,
+    depth: u64,
+    max_depth: u64,
+    should_skip: |str| -> bool from { should_skip },
+    on_entry: |str, Vec<u8>| -> () from { on_entry },
+) {
+    let opts = zip.Options {
+        max_entries: ZIP_MAX_ENTRIES,
+        max_archive_bytes: ZIP_MAX_ARCHIVE_BYTES,
+        max_entry_bytes: MAX_DECOMPRESS_BYTES,
+        max_inflated_bytes: ZIP_MAX_INFLATED_BYTES,
+        max_inflate_bytes: MAX_DECOMPRESS_BYTES,
+    }
+    let .Ok(archive) = (try zip.Archive.from_bytes_with(data, opts)) else { return }
+    let entries: [zip.Entry] = archive.entries()
+    let count: u64 = entries.len
+    let scratch = zip.DecodeScratch.new()
+    let entry_buf: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..count {
+        if !is_zip_regular_entry(entries[i]) { continue }
+        let clean = clean_inner_path(entries[i].path)
+        if clean.is_empty() { continue }
+        let joined = join_inner_path(outer_path, clean)
+        if should_skip(joined) { continue }
+        entry_buf.clear()
+        let .Ok(_) = (try archive.bytes_at_into(i, opts, mut scratch, mut entry_buf)) else { continue }
+        if !extract_recursive(
+            entry_buf.view_of(),
+            joined,
+            depth + 1u64,
+            max_depth,
+            false,
+            should_skip,
+            on_entry,
+        ) {
+            on_entry(joined, entry_buf)
+        }
+    }
+}
+
+priv fn extract_tar(
+    data: [u8],
+    outer_path: str,
+    depth: u64,
+    max_depth: u64,
+    should_skip: |str| -> bool from { should_skip },
+    on_entry: |str, Vec<u8>| -> () from { on_entry },
+) {
+    let opts = tar.Options.raw()
+    let r = tar.Reader.with_options(opts)
+
+    let entry_buf: Vec<u8> = Vec.new<u8>()
+    let cur_joined: str = ""
+    let cur_skip: bool = true
+    let in_entry: bool = false
+
+    let off: u64 = 0u64
+    let chunk_size: u64 = 65_536u64
+    let finished: bool = false
+    let done: bool = false
+
+    while !done {
+        if off < data.len {
+            let end: u64 = if data.len - off < chunk_size { data.len } else { off + chunk_size }
+            r.push(data[off..end])
+            off = end
+        }
+        if off >= data.len && !finished {
+            r.finish()
+            finished = true
+        }
+        loop {
+            let .Ok(step) = (try r.next()) else {
+                done = true
+                break
+            }
+            match step {
+                .Entry { header } => {
+                    entry_buf.clear()
+                    in_entry = true
+                    if !(header.kind is .Regular) || header.size > MAX_DECOMPRESS_BYTES {
+                        cur_skip = true
+                        cur_joined = ""
+                    } else {
+                        let clean = clean_inner_path(header.path)
+                        if clean.is_empty() {
+                            cur_skip = true
+                            cur_joined = ""
+                        } else {
+                            let joined = join_inner_path(outer_path, clean)
+                            if should_skip(joined) {
+                                cur_skip = true
+                                cur_joined = ""
+                            } else {
+                                cur_skip = false
+                                cur_joined = move joined
+                            }
+                        }
+                    }
+                },
+                .Data { at, len } => {
+                    if in_entry && !cur_skip && len > 0u64 {
+                        if len > MAX_DECOMPRESS_BYTES - entry_buf.len() {
+                            cur_skip = true
+                            entry_buf.clear()
+                        } else {
+                            let buf_slice: [u8] = r.buffer()
+                            if at <= buf_slice.len && len <= buf_slice.len - at {
+                                entry_buf.push_bytes(buf_slice[at..at + len])
+                            }
+                        }
+                    }
+                },
+                .EntryEnd => {
+                    if in_entry && !cur_skip {
+                        if !extract_recursive(
+                            entry_buf.view_of(),
+                            cur_joined,
+                            depth + 1u64,
+                            max_depth,
+                            false,
+                            should_skip,
+                            on_entry,
+                        ) {
+                            on_entry(cur_joined, entry_buf)
+                        }
+                    }
+                    entry_buf.clear()
+                    in_entry = false
+                    cur_skip = true
+                    cur_joined = ""
+                },
+                .NeedMore => {
+                    if finished { done = true }
+                    break
+                },
+                .End => {
+                    done = true
+                    break
+                },
+            }
+        }
+    }
+}
+
+/// Attempts to extract/decompress `data` recursively up to `max_depth`.
+/// Returns `true` if `data` was identified and handled as an archive or compressed stream
+/// (even if empty or depth-exceeded); returns `false` if `data` is NOT an archive/compressed
+/// format and should be scanned as a plain file.
+pub fn extract_recursive(
+    data: [u8],
+    outer_path: str,
+    depth: u64,
+    max_depth: u64,
+    decompressed: bool,
+    should_skip: |str| -> bool from { should_skip },
+    on_entry: |str, Vec<u8>| -> () from { on_entry },
+) -> bool {
+    if max_depth == 0u64 {
+        return false
+    }
+    let kind = probe_magic(data, outer_path, decompressed)
+    if kind is .None {
+        return false
+    }
+    if depth >= max_depth {
+        // Weak-magic formats (Zlib 2-byte header, Brotli .br extension) could be false positives
+        // on plain files; verify before suppressing raw content.
+        match kind {
+            .Zlib => {
+                match decode_zlib(data, DEPTH_PROBE_BYTES) {
+                    .Ok { .. } | .TooLarge => return true,
+                    .Invalid => return false,
+                }
+            },
+            .Brotli => {
+                match decode_brotli(data, DEPTH_PROBE_BYTES) {
+                    .Ok { .. } | .TooLarge => return true,
+                    .Invalid => return false,
+                }
+            },
+            _ => return true,
+        }
+    }
+
+    match kind {
+        .None => false,
+        .Gzip => {
+            match decode_gzip(data, MAX_DECOMPRESS_BYTES) {
+                .Ok { bytes } => {
+                    if !extract_recursive(
+                        bytes.view_of(),
+                        outer_path,
+                        depth + 1u64,
+                        max_depth,
+                        true,
+                        should_skip,
+                        on_entry,
+                    ) {
+                        on_entry(outer_path, bytes)
+                    }
+                    true
+                },
+                .TooLarge | .Invalid => true,
+            }
+        },
+        .Zstd => {
+            match decode_zstd(data, MAX_DECOMPRESS_BYTES) {
+                .Ok { bytes } => {
+                    if !extract_recursive(
+                        bytes.view_of(),
+                        outer_path,
+                        depth + 1u64,
+                        max_depth,
+                        true,
+                        should_skip,
+                        on_entry,
+                    ) {
+                        on_entry(outer_path, bytes)
+                    }
+                    true
+                },
+                .TooLarge | .Invalid => true,
+            }
+        },
+        .Xz => {
+            match decode_xz(data, MAX_DECOMPRESS_BYTES) {
+                .Ok { bytes } => {
+                    if !extract_recursive(
+                        bytes.view_of(),
+                        outer_path,
+                        depth + 1u64,
+                        max_depth,
+                        true,
+                        should_skip,
+                        on_entry,
+                    ) {
+                        on_entry(outer_path, bytes)
+                    }
+                    true
+                },
+                .TooLarge | .Invalid => true,
+            }
+        },
+        .Zlib => {
+            match decode_zlib(data, MAX_DECOMPRESS_BYTES) {
+                .Ok { bytes } => {
+                    if !extract_recursive(
+                        bytes.view_of(),
+                        outer_path,
+                        depth + 1u64,
+                        max_depth,
+                        true,
+                        should_skip,
+                        on_entry,
+                    ) {
+                        on_entry(outer_path, bytes)
+                    }
+                    true
+                },
+                .TooLarge => true,
+                .Invalid => false,
+            }
+        },
+        .Brotli => {
+            match decode_brotli(data, MAX_DECOMPRESS_BYTES) {
+                .Ok { bytes } => {
+                    if !extract_recursive(
+                        bytes.view_of(),
+                        outer_path,
+                        depth + 1u64,
+                        max_depth,
+                        true,
+                        should_skip,
+                        on_entry,
+                    ) {
+                        on_entry(outer_path, bytes)
+                    }
+                    true
+                },
+                .TooLarge => true,
+                .Invalid => false,
+            }
+        },
+        .Zip => {
+            extract_zip(data, outer_path, depth, max_depth, should_skip, on_entry)
+            true
+        },
+        .Tar => {
+            extract_tar(data, outer_path, depth, max_depth, should_skip, on_entry)
+            true
+        },
+    }
+}
+
+priv fn extract_zip_strict(
+    data: [u8],
+    outer_path: str,
+    depth: u64,
+    max_depth: u64,
+    should_skip: |str| -> bool from { should_skip },
+    on_entry: |str, Vec<u8>| -> () from { on_entry },
+) fails { ArchiveError } {
+    let opts = zip.Options {
+        max_entries: ZIP_MAX_ENTRIES,
+        max_archive_bytes: ZIP_MAX_ARCHIVE_BYTES,
+        max_entry_bytes: MAX_DECOMPRESS_BYTES,
+        max_inflated_bytes: ZIP_MAX_INFLATED_BYTES,
+        max_inflate_bytes: MAX_DECOMPRESS_BYTES,
+    }
+    let archive = match (try zip.Archive.from_bytes_with(data, opts)) {
+        .Ok(a) => move a,
+        .Err(_) => fail ArchiveError { msg: "archive \"$outer_path\": corrupt zip archive" },
+    }
+    let entries: [zip.Entry] = archive.entries()
+    let count: u64 = entries.len
+    let scratch = zip.DecodeScratch.new()
+    let entry_buf: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..count {
+        if !is_zip_regular_entry(entries[i]) { continue }
+        let clean = clean_inner_path(entries[i].path)
+        if clean.is_empty() { continue }
+        let joined = join_inner_path(outer_path, clean)
+        if should_skip(joined) { continue }
+        entry_buf.clear()
+        if (try archive.bytes_at_into(i, opts, mut scratch, mut entry_buf)) is .Err(_) {
+            fail ArchiveError { msg: "archive \"$joined\": failed to read zip entry" }
+        }
+        if !extract_recursive_strict(
+            entry_buf.view_of(),
+            joined,
+            depth + 1u64,
+            max_depth,
+            false,
+            should_skip,
+            on_entry,
+        )? {
+            on_entry(joined, entry_buf)
+        }
+    }
+}
+
+priv fn extract_tar_strict(
+    data: [u8],
+    outer_path: str,
+    depth: u64,
+    max_depth: u64,
+    should_skip: |str| -> bool from { should_skip },
+    on_entry: |str, Vec<u8>| -> () from { on_entry },
+) fails { ArchiveError } {
+    let opts = tar.Options.raw()
+    let r = tar.Reader.with_options(opts)
+
+    let entry_buf: Vec<u8> = Vec.new<u8>()
+    let cur_joined: str = ""
+    let cur_skip: bool = true
+    let in_entry: bool = false
+
+    let off: u64 = 0u64
+    let chunk_size: u64 = 65_536u64
+    let finished: bool = false
+    let done: bool = false
+
+    while !done {
+        if off < data.len {
+            let end: u64 = if data.len - off < chunk_size { data.len } else { off + chunk_size }
+            r.push(data[off..end])
+            off = end
+        }
+        if off >= data.len && !finished {
+            r.finish()
+            finished = true
+        }
+        loop {
+            let step = match (try r.next()) {
+                .Ok(s) => s,
+                .Err(_) => fail ArchiveError { msg: "archive \"$outer_path\": corrupt tar stream" },
+            }
+            match step {
+                .Entry { header } => {
+                    entry_buf.clear()
+                    in_entry = true
+                    if !(header.kind is .Regular) {
+                        cur_skip = true
+                        cur_joined = ""
+                    } else if header.size > MAX_DECOMPRESS_BYTES {
+                        fail ArchiveError { msg: "archive \"$outer_path\": tar entry exceeds limit" }
+                    } else {
+                        let clean = clean_inner_path(header.path)
+                        if clean.is_empty() {
+                            cur_skip = true
+                            cur_joined = ""
+                        } else {
+                            let joined = join_inner_path(outer_path, clean)
+                            if should_skip(joined) {
+                                cur_skip = true
+                                cur_joined = ""
+                            } else {
+                                cur_skip = false
+                                cur_joined = move joined
+                            }
+                        }
+                    }
+                },
+                .Data { at, len } => {
+                    if in_entry && !cur_skip && len > 0u64 {
+                        if len > MAX_DECOMPRESS_BYTES - entry_buf.len() {
+                            fail ArchiveError { msg: "archive \"$cur_joined\": entry exceeds limit" }
+                        }
+                        let buf_slice: [u8] = r.buffer()
+                        if at <= buf_slice.len && len <= buf_slice.len - at {
+                            entry_buf.push_bytes(buf_slice[at..at + len])
+                        }
+                    }
+                },
+                .EntryEnd => {
+                    if in_entry && !cur_skip {
+                        if !extract_recursive_strict(
+                            entry_buf.view_of(),
+                            cur_joined,
+                            depth + 1u64,
+                            max_depth,
+                            false,
+                            should_skip,
+                            on_entry,
+                        )? {
+                            on_entry(cur_joined, entry_buf)
+                        }
+                    }
+                    entry_buf.clear()
+                    in_entry = false
+                    cur_skip = true
+                    cur_joined = ""
+                },
+                .NeedMore => {
+                    if finished { done = true }
+                    break
+                },
+                .End => {
+                    done = true
+                    break
+                },
+            }
+        }
+    }
+}
+
+/// Strict recursive archive extraction for container scanning (matching Go `StrictArchives: true`).
+/// Returns `false` if `data` is not an archive/compressed stream (including false-positive
+/// zlib/brotli probes), `true` if successfully extracted, or fails with `ArchiveError` on
+/// corrupt archives, bad trailers, size limits, or exceeded `max_depth`.
+pub fn extract_recursive_strict(
+    data: [u8],
+    outer_path: str,
+    depth: u64,
+    max_depth: u64,
+    decompressed: bool,
+    should_skip: |str| -> bool from { should_skip },
+    on_entry: |str, Vec<u8>| -> () from { on_entry },
+) -> bool fails { ArchiveError } {
+    let kind = probe_magic(data, outer_path, decompressed)
+    if kind is .None {
+        return false
+    }
+    if max_depth == 0u64 || depth >= max_depth {
+        match kind {
+            .Zlib => {
+                match decode_zlib(data, DEPTH_PROBE_BYTES) {
+                    .Ok { .. } | .TooLarge => {
+                        if max_depth == 0u64 { return false }
+                        fail ArchiveError { msg: "archive \"$outer_path\": archive depth exceeds $max_depth" }
+                    },
+                    .Invalid => return false,
+                }
+            },
+            .Brotli => {
+                match decode_brotli(data, DEPTH_PROBE_BYTES) {
+                    .Ok { .. } | .TooLarge => {
+                        if max_depth == 0u64 { return false }
+                        fail ArchiveError { msg: "archive \"$outer_path\": archive depth exceeds $max_depth" }
+                    },
+                    .Invalid => return false,
+                }
+            },
+            _ => {
+                if max_depth == 0u64 {
+                    return false
+                }
+                fail ArchiveError { msg: "archive \"$outer_path\": archive depth exceeds $max_depth" }
+            },
+        }
+    }
+
+    match kind {
+        .None => false,
+        .Gzip => {
+            match decode_gzip(data, MAX_DECOMPRESS_BYTES) {
+                .Ok { bytes } => {
+                    if !extract_recursive_strict(
+                        bytes.view_of(),
+                        outer_path,
+                        depth + 1u64,
+                        max_depth,
+                        true,
+                        should_skip,
+                        on_entry,
+                    )? {
+                        on_entry(outer_path, bytes)
+                    }
+                    true
+                },
+                .TooLarge => fail ArchiveError { msg: "archive \"$outer_path\": gzip output exceeds limit" },
+                .Invalid => fail ArchiveError { msg: "archive \"$outer_path\": invalid gzip stream" },
+            }
+        },
+        .Zstd => {
+            match decode_zstd(data, MAX_DECOMPRESS_BYTES) {
+                .Ok { bytes } => {
+                    if !extract_recursive_strict(
+                        bytes.view_of(),
+                        outer_path,
+                        depth + 1u64,
+                        max_depth,
+                        true,
+                        should_skip,
+                        on_entry,
+                    )? {
+                        on_entry(outer_path, bytes)
+                    }
+                    true
+                },
+                .TooLarge => fail ArchiveError { msg: "archive \"$outer_path\": zstd output exceeds limit" },
+                .Invalid => fail ArchiveError { msg: "archive \"$outer_path\": invalid zstd stream" },
+            }
+        },
+        .Xz => {
+            match decode_xz(data, MAX_DECOMPRESS_BYTES) {
+                .Ok { bytes } => {
+                    if !extract_recursive_strict(
+                        bytes.view_of(),
+                        outer_path,
+                        depth + 1u64,
+                        max_depth,
+                        true,
+                        should_skip,
+                        on_entry,
+                    )? {
+                        on_entry(outer_path, bytes)
+                    }
+                    true
+                },
+                .TooLarge => fail ArchiveError { msg: "archive \"$outer_path\": xz output exceeds limit" },
+                .Invalid => fail ArchiveError { msg: "archive \"$outer_path\": invalid xz stream" },
+            }
+        },
+        .Zlib => {
+            match decode_zlib(data, MAX_DECOMPRESS_BYTES) {
+                .Ok { bytes } => {
+                    if !extract_recursive_strict(
+                        bytes.view_of(),
+                        outer_path,
+                        depth + 1u64,
+                        max_depth,
+                        true,
+                        should_skip,
+                        on_entry,
+                    )? {
+                        on_entry(outer_path, bytes)
+                    }
+                    true
+                },
+                .TooLarge => fail ArchiveError { msg: "archive \"$outer_path\": zlib output exceeds limit" },
+                .Invalid => false,
+            }
+        },
+        .Brotli => {
+            match decode_brotli(data, MAX_DECOMPRESS_BYTES) {
+                .Ok { bytes } => {
+                    if !extract_recursive_strict(
+                        bytes.view_of(),
+                        outer_path,
+                        depth + 1u64,
+                        max_depth,
+                        true,
+                        should_skip,
+                        on_entry,
+                    )? {
+                        on_entry(outer_path, bytes)
+                    }
+                    true
+                },
+                .TooLarge => fail ArchiveError { msg: "archive \"$outer_path\": brotli output exceeds limit" },
+                .Invalid => false,
+            }
+        },
+        .Zip => {
+            extract_zip_strict(data, outer_path, depth, max_depth, should_skip, on_entry)?
+            true
+        },
+        .Tar => {
+            extract_tar_strict(data, outer_path, depth, max_depth, should_skip, on_entry)?
+            true
+        },
+    }
+}

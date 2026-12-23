@@ -1,0 +1,1624 @@
+namespace bl_git_diff
+
+/// Maximum combined line count before falling back to scanning the whole changed region.
+pub const MAX_DIFF_LINES: u64 = 1_000_000u64
+
+/// Default edit-search work budget (guards against pathological quadratic diffs without a clock).
+pub const DEFAULT_MAX_STEPS: u64 = 500_000_000u64
+
+priv const LARGE_DIFF_LINES: u64 = 12_288u64
+priv const MAX_RETAINED_SLOTS: u64 = 65_536u64
+priv const LINE_TAG_MASK: u64 = 0xFFFFFFFF00000000u64
+priv const LINE_ID_MASK: u64 = 0x00000000FFFFFFFFu64
+
+priv const LINE_ABSENT: u8 = 0u8
+priv const LINE_MATCHED: u8 = 1u8
+priv const LINE_COMMON: u8 = 2u8
+
+priv const EDIT_DELETE: i8 = -1i8
+priv const EDIT_EQUAL: i8 = 0i8
+priv const EDIT_INSERT: i8 = 1i8
+
+/// A contiguous byte range of added destination lines, with its 1-based line number in `dst`.
+@derive(Copy, std.Eq, std.Show)
+pub struct AdditionSpan {
+    pub start: u64,
+    pub end: u64,
+    pub line: u64,
+}
+
+@derive(Copy, std.Eq)
+priv struct LineRange {
+    start: u64,
+    end: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct Edit {
+    op: i8,
+    n: u64,
+}
+
+@derive(Copy)
+priv struct HalfSplit {
+    end1: u64,
+    start1: u64,
+    end2: u64,
+    start2: u64,
+}
+
+/// Open-addressed line interning table storing byte offsets into `src` rather than owning copies.
+priv struct LineTable {
+    slots: Vec<u64>,
+    ranges: Vec<LineRange>,
+    blank: Vec<u8>,
+    used: Vec<u32>,
+    mask: u64,
+    count: u64,
+}
+
+/// Reusable Myers + 64-bit Allison-Dix bit-parallel edit search state.
+priv struct EditSearch {
+    stopped: bool,
+    steps: u64,
+    max_steps: u64,
+    v: Vec<i32>,
+    wide_old: Vec<u32>,
+    wide_cur: Vec<u32>,
+    wide_masks: Vec<u64>,
+    wide_carry: Vec<u8>,
+    wide_ranks: Vec<u64>,
+}
+
+/// Reusable per-worker line differ matching Go `sources/gogit` line-addition semantics.
+pub struct LineDiffer {
+    priv lines: LineTable,
+    priv old_tokens: Vec<u32>,
+    priv cur_tokens: Vec<u32>,
+    priv positions: Vec<u64>,
+    priv starts: Vec<u64>,
+    priv in_old: Vec<u32>,
+    priv in_new: Vec<u32>,
+    priv old_classes: Vec<u8>,
+    priv new_classes: Vec<u8>,
+    priv search: EditSearch,
+    priv max_steps: u64,
+}
+
+priv fn line_table_new() -> LineTable {
+    LineTable {
+        slots: Vec.new(),
+        ranges: Vec.new(),
+        blank: Vec.new(),
+        used: Vec.new(),
+        mask: 0u64,
+        count: 0u64,
+    }
+}
+
+priv fn edit_search_new(max_steps: u64) -> EditSearch {
+    EditSearch {
+        stopped: false,
+        steps: 0u64,
+        max_steps: max_steps,
+        v: Vec.new(),
+        wide_old: Vec.new(),
+        wide_cur: Vec.new(),
+        wide_masks: Vec.new(),
+        wide_carry: Vec.new(),
+        wide_ranks: Vec.new(),
+    }
+}
+
+/// Creates a new reusable `LineDiffer` with empty scratch buffers and the default work budget.
+pub fn LineDiffer.new() -> LineDiffer {
+    LineDiffer {
+        lines: line_table_new(),
+        old_tokens: Vec.new(),
+        cur_tokens: Vec.new(),
+        positions: Vec.new(),
+        starts: Vec.new(),
+        in_old: Vec.new(),
+        in_new: Vec.new(),
+        old_classes: Vec.new(),
+        new_classes: Vec.new(),
+        search: edit_search_new(DEFAULT_MAX_STEPS),
+        max_steps: DEFAULT_MAX_STEPS,
+    }
+}
+
+/// Sets the edit-search work budget (passing `0` restores `DEFAULT_MAX_STEPS`).
+pub fn LineDiffer.set_max_steps(mut d: LineDiffer, max_steps: u64) {
+    d.max_steps = if max_steps == 0u64 { DEFAULT_MAX_STEPS } else { max_steps }
+}
+
+/// Convenience one-shot helper returning all added line spans in `dst` relative to `src`.
+pub fn line_additions(src: [u8], dst: [u8]) -> Vec<AdditionSpan> {
+    let d: LineDiffer = LineDiffer.new()
+    d.additions(src, dst)
+}
+
+/// Computes added destination spans relative to `src`, reusing scratch buffers across calls.
+pub fn LineDiffer.additions(mut d: LineDiffer, src: [u8], dst: [u8]) -> Vec<AdditionSpan> {
+    let out: Vec<AdditionSpan> = Vec.new()
+    d.additions_into(src, dst, mut out)
+    out
+}
+
+/// Appends added destination spans relative to `src` into `out`, reusing scratch buffers.
+pub fn LineDiffer.additions_into(mut d: LineDiffer, src: [u8], dst: [u8], mut out: Vec<AdditionSpan>) {
+    let prefix: u64 = common_line_prefix(src, dst)
+    let base: u64 = count_newlines(dst[0u64..prefix])
+    let src_rem: [u8] = src[prefix..src.len]
+    let dst_rem: [u8] = dst[prefix..dst.len]
+    let suffix: u64 = common_line_suffix(src_rem, dst_rem)
+    let src_mid: [u8] = src_rem[0u64..src_rem.len - suffix]
+    let dst_mid_len: u64 = dst_rem.len - suffix
+    let dst_mid: [u8] = dst_rem[0u64..dst_mid_len]
+    let dst_mid_end: u64 = prefix + dst_mid_len
+
+    if dst_mid.len == 0u64 {
+        return
+    }
+    if src_mid.len == 0u64 {
+        out.push(AdditionSpan { start: prefix, end: dst_mid_end, line: base + 1u64 })
+        return
+    }
+
+    let old_breaks: u64 = count_newlines(src_mid)
+    let new_breaks: u64 = count_newlines(dst_mid)
+    if old_breaks + new_breaks + 2u64 > MAX_DIFF_LINES {
+        out.push(AdditionSpan { start: prefix, end: dst_mid_end, line: base + 1u64 })
+        return
+    }
+
+    let old_count: u64 = line_count(src_mid, old_breaks)
+    let new_count: u64 = line_count(dst_mid, new_breaks)
+    if old_count == 1u64 && new_count == 1u64 {
+        out.push(AdditionSpan { start: prefix, end: dst_mid_end, line: base + 1u64 })
+        return
+    }
+
+    let large_diff: bool = old_count > LARGE_DIFF_LINES || new_count > LARGE_DIFF_LINES
+
+    line_table_reset(mut d.lines, old_count)
+    d.old_classes.clear()
+    if d.old_classes.cap() < old_count {
+        d.old_classes.reserve(old_count)
+    }
+    d.old_tokens.clear()
+    if d.old_tokens.cap() < old_count {
+        d.old_tokens.reserve(old_count)
+    }
+
+    let offset: u64 = 0u64
+    while offset < src_mid.len {
+        let nl: u64 = std.bytes.find_byte(src_mid, offset, src_mid.len, 10u8)
+        let end: u64 = if nl < src_mid.len { nl + 1u64 } else { src_mid.len }
+        let id: u32 = line_table_insert(mut d.lines, src_mid, offset, end)
+        d.old_classes.push(d.lines.blank[id.to_u64()])
+        d.old_tokens.push(id)
+        offset = end
+    }
+
+    let id_count: u64 = d.lines.count + 1u64
+    resize_zero_u32(mut d.in_old, id_count)
+    resize_zero_u32(mut d.in_new, id_count)
+
+    let i: u64 = 0u64
+    while i < d.old_tokens.len() {
+        let id: u64 = d.old_tokens[i].to_u64()
+        d.in_old[id] = d.in_old[id] + 1u32
+        i = i + 1u64
+    }
+
+    d.cur_tokens.clear()
+    if d.cur_tokens.cap() < new_count {
+        d.cur_tokens.reserve(new_count)
+    }
+    d.starts.clear()
+    if d.starts.cap() < new_count {
+        d.starts.reserve(new_count)
+    }
+    d.new_classes.clear()
+    if d.new_classes.cap() < new_count {
+        d.new_classes.reserve(new_count)
+    }
+
+    let dst_off: u64 = 0u64
+    while dst_off < dst_mid.len {
+        let nl: u64 = std.bytes.find_byte(dst_mid, dst_off, dst_mid.len, 10u8)
+        let end: u64 = if nl < dst_mid.len { nl + 1u64 } else { dst_mid.len }
+        d.starts.push(dst_off)
+        let id: u32 = line_table_find(d.lines, src_mid, dst_mid[dst_off..end])
+        d.cur_tokens.push(id)
+        let id_u: u64 = id.to_u64()
+        d.in_new[id_u] = d.in_new[id_u] + 1u32
+        d.new_classes.push(d.lines.blank[id_u])
+        dst_off = end
+    }
+
+    line_table_release(mut d.lines)
+
+    classify_lines(mut d.old_classes, d.old_tokens.view_of(), d.in_new.view_of())
+    classify_lines(mut d.new_classes, d.cur_tokens.view_of(), d.in_old.view_of())
+
+    // Prune unsearchable tokens in-place.
+    let kept_old: u64 = 0u64
+    let old_cls_len: u64 = d.old_classes.len()
+    let oi: u64 = 0u64
+    while oi < old_cls_len {
+        if searchable(d.old_classes.view_of(), oi) {
+            let tok: u32 = d.old_tokens[oi]
+            d.old_tokens[kept_old] = tok
+            kept_old = kept_old + 1u64
+        }
+        oi = oi + 1u64
+    }
+    d.old_tokens.truncate(kept_old)
+
+    d.positions.clear()
+    if d.positions.cap() < new_count {
+        d.positions.reserve(new_count)
+    }
+    let kept_cur: u64 = 0u64
+    let new_cls_len: u64 = d.new_classes.len()
+    let ci: u64 = 0u64
+    while ci < new_cls_len {
+        if searchable(d.new_classes.view_of(), ci) {
+            let tok: u32 = d.cur_tokens[ci]
+            d.cur_tokens[kept_cur] = tok
+            d.positions.push(ci)
+            kept_cur = kept_cur + 1u64
+        }
+        ci = ci + 1u64
+    }
+    d.cur_tokens.truncate(kept_cur)
+
+    if d.cur_tokens.len() == 0u64 {
+        out.push(AdditionSpan { start: prefix, end: dst_mid_end, line: base + 1u64 })
+        if large_diff {
+            drop_large(mut d)
+        }
+        return
+    }
+
+    let (edits, complete) = edit_search_diff(
+        mut d.search,
+        d.old_tokens.view_of(),
+        d.cur_tokens.view_of(),
+        d.max_steps,
+    )
+
+    if !complete {
+        out.push(AdditionSpan { start: prefix, end: dst_mid_end, line: base + 1u64 })
+        if large_diff {
+            drop_large(mut d)
+        }
+        return
+    }
+
+    // Emit gaps between matched destination lines directly.
+    let at: u64 = 0u64
+    let next: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < edits.len() {
+        let e: Edit = edits[ei]
+        if e.op == EDIT_EQUAL {
+            let k: u64 = 0u64
+            while k < e.n {
+                let pos: u64 = d.positions[at + k]
+                if next < pos {
+                    out.push(AdditionSpan {
+                        start: prefix + d.starts[next],
+                        end: prefix + d.starts[pos],
+                        line: base + next + 1u64,
+                    })
+                }
+                next = pos + 1u64
+                k = k + 1u64
+            }
+            at = at + e.n
+        } else if e.op == EDIT_INSERT {
+            at = at + e.n
+        }
+        ei = ei + 1u64
+    }
+    if next < new_count {
+        out.push(AdditionSpan {
+            start: prefix + d.starts[next],
+            end: dst_mid_end,
+            line: base + next + 1u64,
+        })
+    }
+
+    if large_diff {
+        drop_large(mut d)
+    }
+}
+
+priv fn drop_large(mut d: LineDiffer) {
+    let saved_budget: u64 = d.max_steps
+    d.lines = line_table_new()
+    d.old_tokens = Vec.new()
+    d.cur_tokens = Vec.new()
+    d.positions = Vec.new()
+    d.starts = Vec.new()
+    d.in_old = Vec.new()
+    d.in_new = Vec.new()
+    d.old_classes = Vec.new()
+    d.new_classes = Vec.new()
+    d.search = edit_search_new(saved_budget)
+    d.max_steps = saved_budget
+}
+
+@inline
+priv fn line_count(text: [u8], breaks: u64) -> u64 {
+    if text.len > 0u64 && text[text.len - 1u64] != 10u8 {
+        breaks + 1u64
+    } else {
+        breaks
+    }
+}
+
+@overflow(wrap)
+priv fn count_newlines(data: [u8]) -> u64 {
+    let n: u64 = data.len
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        count = count + std.u64.popcount(std.bytes.mask64(data, i, 10u8))
+        i = i + 64u64
+    }
+    while i < n {
+        if data[i] == 10u8 {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn resize_zero_u32(mut v: Vec<u32>, n: u64) {
+    let cur: u64 = v.len()
+    if cur < n {
+        let i: u64 = 0u64
+        while i < cur {
+            v[i] = 0u32
+            i = i + 1u64
+        }
+        v.reserve(n - cur)
+        let j: u64 = cur
+        while j < n {
+            v.push(0u32)
+            j = j + 1u64
+        }
+    } else {
+        v.truncate(n)
+        let i: u64 = 0u64
+        while i < n {
+            v[i] = 0u32
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn resize_fill_i32(mut v: Vec<i32>, n: u64, val: i32) {
+    let cur: u64 = v.len()
+    if cur < n {
+        let i: u64 = 0u64
+        while i < cur {
+            v[i] = val
+            i = i + 1u64
+        }
+        v.reserve(n - cur)
+        let j: u64 = cur
+        while j < n {
+            v.push(val)
+            j = j + 1u64
+        }
+    } else {
+        v.truncate(n)
+        let i: u64 = 0u64
+        while i < n {
+            v[i] = val
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn resize_fill_u64(mut v: Vec<u64>, n: u64, val: u64) {
+    let cur: u64 = v.len()
+    if cur < n {
+        let i: u64 = 0u64
+        while i < cur {
+            v[i] = val
+            i = i + 1u64
+        }
+        v.reserve(n - cur)
+        let j: u64 = cur
+        while j < n {
+            v.push(val)
+            j = j + 1u64
+        }
+    } else {
+        v.truncate(n)
+        let i: u64 = 0u64
+        while i < n {
+            v[i] = val
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn resize_fill_u8(mut v: Vec<u8>, n: u64, val: u8) {
+    let cur: u64 = v.len()
+    if cur < n {
+        let i: u64 = 0u64
+        while i < cur {
+            v[i] = val
+            i = i + 1u64
+        }
+        v.reserve(n - cur)
+        let j: u64 = cur
+        while j < n {
+            v.push(val)
+            j = j + 1u64
+        }
+    } else {
+        v.truncate(n)
+        let i: u64 = 0u64
+        while i < n {
+            v[i] = val
+            i = i + 1u64
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_line(line: [u8]) -> u64 {
+    let h: u64 = std.slice.hash<u8>(line)
+    let x: u64 = (h ^ (h >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let y: u64 = (x ^ (x >> 27u64)) * 0x94D049BB133111EBu64
+    y ^ (y >> 31u64)
+}
+
+priv fn line_table_reset(mut t: LineTable, n: u64) {
+    let size: u64 = 16u64
+    let target: u64 = n * 2u64
+    while size < target {
+        size = size << 1u64
+    }
+    if t.slots.len() < size {
+        t.slots = Vec.filled<u64>(size, 0u64)
+    }
+    t.mask = t.slots.len() - 1u64
+    t.count = 0u64
+    t.ranges.clear()
+    t.blank.clear()
+    t.used.clear()
+    let cap_need: u64 = n + 1u64
+    if t.ranges.cap() < cap_need {
+        t.ranges.reserve(cap_need)
+    }
+    if t.blank.cap() < cap_need {
+        t.blank.reserve(cap_need)
+    }
+    if t.used.cap() < cap_need {
+        t.used.reserve(cap_need)
+    }
+    // ID 0 is the permanent sentinel for destination-only lines.
+    t.ranges.push(LineRange { start: 0u64, end: 0u64 })
+    t.blank.push(0u8)
+    t.used.push(0u32)
+}
+
+priv fn line_table_release(mut t: LineTable) {
+    if t.used.len() == 0u64 {
+        return
+    }
+    t.count = 0u64
+    if t.slots.len() > MAX_RETAINED_SLOTS {
+        t.slots = Vec.new()
+        t.ranges = Vec.new()
+        t.blank = Vec.new()
+        t.used = Vec.new()
+        t.mask = 0u64
+        return
+    }
+    let i: u64 = 1u64
+    while i < t.used.len() {
+        let slot: u64 = t.used[i].to_u64()
+        t.slots[slot] = 0u64
+        i = i + 1u64
+    }
+    t.ranges.clear()
+    t.blank.clear()
+    t.used.clear()
+}
+
+priv fn line_table_insert(mut t: LineTable, src: [u8], start: u64, end: u64) -> u32 {
+    let line: [u8] = src[start..end]
+    let h: u64 = hash_line(line)
+    let tag: u64 = h & LINE_TAG_MASK
+    let mask: u64 = t.mask
+    let i: u64 = h & mask
+    loop {
+        let s: u64 = t.slots[i]
+        if s == 0u64 {
+            t.count = t.count + 1u64
+            let id: u64 = t.count
+            t.slots[i] = tag | id
+            t.ranges.push(LineRange { start: start, end: end })
+            t.blank.push(blank_flag(line))
+            t.used.push(i.to_u32())
+            return id.to_u32()
+        }
+        if (s & LINE_TAG_MASK) == tag {
+            let id: u64 = s & LINE_ID_MASK
+            let r: LineRange = t.ranges[id]
+            if std.slice.eq(src[r.start..r.end], line) {
+                return id.to_u32()
+            }
+        }
+        i = (i + 1u64) & mask
+    }
+}
+
+priv fn line_table_find(t: LineTable, src: [u8], line: [u8]) -> u32 {
+    if t.slots.len() == 0u64 {
+        return 0u32
+    }
+    let h: u64 = hash_line(line)
+    let tag: u64 = h & LINE_TAG_MASK
+    let mask: u64 = t.mask
+    let i: u64 = h & mask
+    loop {
+        let s: u64 = t.slots[i]
+        if s == 0u64 {
+            return 0u32
+        }
+        if (s & LINE_TAG_MASK) == tag {
+            let id: u64 = s & LINE_ID_MASK
+            let r: LineRange = t.ranges[id]
+            if std.slice.eq(src[r.start..r.end], line) {
+                return id.to_u32()
+            }
+        }
+        i = (i + 1u64) & mask
+    }
+}
+
+/// Returns the length of the longest common prefix of `a` and `b` ending at a `\n` boundary.
+priv fn common_line_prefix(a: [u8], b: [u8]) -> u64 {
+    let i: u64 = std.bytes.common_prefix_len(a, b)
+    let j: u64 = i
+    while j > 0u64 {
+        j = j - 1u64
+        if a[j] == 10u8 {
+            return j + 1u64
+        }
+    }
+    0u64
+}
+
+/// Returns the length of the longest common suffix of `a` and `b` that starts a line in both.
+priv fn common_line_suffix(a: [u8], b: [u8]) -> u64 {
+    let alen: u64 = a.len
+    let blen: u64 = b.len
+    let n: u64 = if alen < blen { alen } else { blen }
+    let i: u64 = 0u64
+    while i + 4096u64 <= n
+        && std.slice.eq(a[alen - i - 4096u64..alen - i], b[blen - i - 4096u64..blen - i])
+    {
+        i = i + 4096u64
+    }
+    while i + 64u64 <= n
+        && std.slice.eq(a[alen - i - 64u64..alen - i], b[blen - i - 64u64..blen - i])
+    {
+        i = i + 64u64
+    }
+    while i < n && a[alen - 1u64 - i] == b[blen - 1u64 - i] {
+        i = i + 1u64
+    }
+    let a_bound: bool = i == alen || a[alen - 1u64 - i] == 10u8
+    let b_bound: bool = i == blen || b[blen - 1u64 - i] == 10u8
+    if a_bound && b_bound {
+        return i
+    }
+    let start: u64 = alen - i
+    let nl: u64 = std.bytes.find_byte(a, start, alen, 10u8)
+    if nl < alen {
+        let k: u64 = nl - start
+        return i - k - 1u64
+    }
+    0u64
+}
+
+/// Returns 1 if `line` contains only Unicode whitespace (matching Go `strings.TrimSpace == ""`), else 0.
+priv fn blank_flag(line: [u8]) -> u8 {
+    let i: u64 = 0u64
+    while i < line.len {
+        let b: u8 = line[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 {
+            i = i + 1u64
+            continue
+        }
+        if b < 128u8 {
+            return 0u8
+        }
+        return blank_flag_unicode(line, i)
+    }
+    1u8
+}
+
+/// Checks whether `line[from..]` consists solely of UTF-8 encodings of Go `unicode.IsSpace` runes.
+priv fn blank_flag_unicode(line: [u8], from: u64) -> u8 {
+    let n: u64 = line.len
+    let i: u64 = from
+    while i < n {
+        let b0: u8 = line[i]
+        if b0 < 128u8 {
+            if b0 == 32u8 || b0 == 9u8 || b0 == 10u8 || b0 == 11u8 || b0 == 12u8 || b0 == 13u8 {
+                i = i + 1u64
+                continue
+            }
+            return 0u8
+        }
+        if b0 == 0xC2u8 {
+            if i + 2u64 <= n {
+                let b1: u8 = line[i + 1u64]
+                if b1 == 0x85u8 || b1 == 0xA0u8 {
+                    i = i + 2u64
+                    continue
+                }
+            }
+            return 0u8
+        }
+        if b0 == 0xE1u8 {
+            if i + 3u64 <= n && line[i + 1u64] == 0x9Au8 && line[i + 2u64] == 0x80u8 {
+                i = i + 3u64
+                continue
+            }
+            return 0u8
+        }
+        if b0 == 0xE2u8 {
+            if i + 3u64 <= n {
+                let b1: u8 = line[i + 1u64]
+                let b2: u8 = line[i + 2u64]
+                if b1 == 0x80u8 {
+                    if (b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8 {
+                        i = i + 3u64
+                        continue
+                    }
+                } else if b1 == 0x81u8 && b2 == 0x9Fu8 {
+                    i = i + 3u64
+                    continue
+                }
+            }
+            return 0u8
+        }
+        if b0 == 0xE3u8 {
+            if i + 3u64 <= n && line[i + 1u64] == 0x80u8 && line[i + 2u64] == 0x80u8 {
+                i = i + 3u64
+                continue
+            }
+            return 0u8
+        }
+        return 0u8
+    }
+    1u8
+}
+
+priv fn classify_lines(mut classes: Vec<u8>, lines: [u32], other: [u32]) {
+    let limit: u64 = 1u64
+    let n: u64 = lines.len
+    while n > 0u64 {
+        limit = limit << 1u64
+        n = n >> 2u64
+    }
+    if limit > 1024u64 {
+        limit = 1024u64
+    }
+    let limit32: u32 = limit.to_u32()
+    let i: u64 = 0u64
+    while i < lines.len {
+        let count: u32 = other[lines[i].to_u64()]
+        if count == 0u32 {
+            classes[i] = LINE_ABSENT
+        } else if count >= limit32 || classes[i] == 1u8 {
+            classes[i] = LINE_COMMON
+        } else {
+            classes[i] = LINE_MATCHED
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn searchable(classes: [u8], i: u64) -> bool {
+    if classes[i] != LINE_COMMON {
+        return classes[i] == LINE_MATCHED
+    }
+    let before: u64 = 0u64
+    let common_before: u64 = 1u64
+    let lo: u64 = if i > 100u64 { i - 100u64 } else { 0u64 }
+    let j: u64 = i
+    while j > lo {
+        j = j - 1u64
+        let c: u8 = classes[j]
+        if c == LINE_MATCHED {
+            break
+        }
+        if c == LINE_ABSENT {
+            before = before + 1u64
+        } else {
+            common_before = common_before + 1u64
+        }
+    }
+    if before == 0u64 {
+        return true
+    }
+    let after: u64 = 0u64
+    let common_after: u64 = 1u64
+    let hi: u64 = if i + 100u64 < classes.len { i + 100u64 } else { classes.len - 1u64 }
+    let k: u64 = i + 1u64
+    while k <= hi {
+        let c: u8 = classes[k]
+        if c == LINE_MATCHED {
+            break
+        }
+        if c == LINE_ABSENT {
+            after = after + 1u64
+        } else {
+            common_after = common_after + 1u64
+        }
+        k = k + 1u64
+    }
+    if after == 0u64 {
+        return true
+    }
+    let common: u64 = common_before + common_after
+    common * 4u64 >= common + before + after
+}
+
+// ============================================================================
+// Edit script (Myers O(ND) + half-match + cleanup-merge + Allison-Dix frontier)
+// ============================================================================
+
+@inline
+priv fn charge_budget(mut s: EditSearch, cost: u64) -> bool {
+    if s.stopped {
+        return true
+    }
+    s.steps = s.steps.saturating_add(cost)
+    if s.steps >= s.max_steps {
+        s.stopped = true
+        return true
+    }
+    false
+}
+
+priv fn edit_search_diff(
+    mut s: EditSearch,
+    text1: [u32],
+    text2: [u32],
+    max_steps: u64,
+) -> (Vec<Edit>, bool) {
+    s.stopped = false
+    s.steps = 0u64
+    s.max_steps = max_steps
+    let edits: Vec<Edit> = edit_main(mut s, text1, text2, -1i64)
+    if s.stopped {
+        return (Vec.new(), false)
+    }
+    (edits, true)
+}
+
+priv fn edit_main(mut s: EditSearch, text1: [u32], text2: [u32], distance: i64) -> Vec<Edit> {
+    if s.stopped {
+        return Vec.new()
+    }
+    if std.slice.eq(text1, text2) {
+        let out: Vec<Edit> = Vec.new()
+        if text1.len > 0u64 {
+            out.push(Edit { op: EDIT_EQUAL, n: text1.len })
+        }
+        return out
+    }
+    let prefix: u64 = common_token_prefix(text1, text2)
+    let a: [u32] = text1[prefix..text1.len]
+    let b: [u32] = text2[prefix..text2.len]
+    let suffix: u64 = common_token_suffix(a, b)
+    let middle: Vec<Edit> = edit_compute(
+        mut s,
+        a[0u64..a.len - suffix],
+        b[0u64..b.len - suffix],
+        distance,
+    )
+    if s.stopped {
+        return Vec.new()
+    }
+    let diffs: Vec<Edit> = Vec.with_capacity<Edit>(middle.len() + 3u64)
+    if prefix != 0u64 {
+        diffs.push(Edit { op: EDIT_EQUAL, n: prefix })
+    }
+    diffs.append_copy(middle)
+    if suffix != 0u64 {
+        diffs.push(Edit { op: EDIT_EQUAL, n: suffix })
+    }
+    cleanup_merge(mut s, move diffs, text1, text2)
+}
+
+priv fn edit_compute(mut s: EditSearch, text1: [u32], text2: [u32], distance: i64) -> Vec<Edit> {
+    if text1.len == 0u64 {
+        let out: Vec<Edit> = Vec.new()
+        out.push(Edit { op: EDIT_INSERT, n: text2.len })
+        return out
+    }
+    if text2.len == 0u64 {
+        let out: Vec<Edit> = Vec.new()
+        out.push(Edit { op: EDIT_DELETE, n: text1.len })
+        return out
+    }
+    let t1_longer: bool = text1.len > text2.len
+    let long: [u32] = if t1_longer { text1 } else { text2 }
+    let short: [u32] = if t1_longer { text2 } else { text1 }
+    let op: i8 = if t1_longer { EDIT_DELETE } else { EDIT_INSERT }
+
+    if index_tokens(mut s, long, short, 0u64) is .Some(idx) {
+        let out: Vec<Edit> = Vec.with_capacity<Edit>(3u64)
+        out.push(Edit { op: op, n: idx })
+        out.push(Edit { op: EDIT_EQUAL, n: short.len })
+        out.push(Edit { op: op, n: long.len - idx - short.len })
+        return out
+    }
+    if s.stopped {
+        return Vec.new()
+    }
+    if short.len == 1u64 {
+        let out: Vec<Edit> = Vec.with_capacity<Edit>(2u64)
+        out.push(Edit { op: EDIT_DELETE, n: text1.len })
+        out.push(Edit { op: EDIT_INSERT, n: text2.len })
+        return out
+    }
+    if half_match(mut s, text1, text2) is .Some(hm) {
+        let diffs: Vec<Edit> = edit_main(mut s, text1[0u64..hm.end1], text2[0u64..hm.end2], -1i64)
+        diffs.push(Edit { op: EDIT_EQUAL, n: hm.start1 - hm.end1 })
+        let tail: Vec<Edit> = edit_main(mut s, text1[hm.start1..text1.len], text2[hm.start2..text2.len], -1i64)
+        diffs.append_copy(tail)
+        return diffs
+    }
+    if s.stopped {
+        return Vec.new()
+    }
+    edit_bisect(mut s, text1, text2, distance, true)
+}
+
+priv fn half_match(mut s: EditSearch, text1: [u32], text2: [u32]) -> Option<HalfSplit> {
+    let t1_longer: bool = text1.len > text2.len
+    let long: [u32] = if t1_longer { text1 } else { text2 }
+    let short: [u32] = if t1_longer { text2 } else { text1 }
+    if long.len < 4u64 || short.len * 2u64 < long.len {
+        return .None
+    }
+    let hm1: Option<HalfSplit> = half_match_at(mut s, long, short, (long.len + 3u64) / 4u64)
+    if s.stopped {
+        return .None
+    }
+    let hm2: Option<HalfSplit> = half_match_at(mut s, long, short, (long.len + 1u64) / 2u64)
+    if s.stopped {
+        return .None
+    }
+    let chosen: HalfSplit = match (hm1, hm2) {
+        (.None, .None) => return .None,
+        (.Some(a), .None) => a,
+        (.None, .Some(b)) => b,
+        (.Some(a), .Some(b)) => {
+            if a.start1 - a.end1 > b.start1 - b.end1 { a } else { b }
+        },
+    }
+    if t1_longer {
+        .Some(chosen)
+    } else {
+        .Some(HalfSplit {
+            end1: chosen.end2,
+            start1: chosen.start2,
+            end2: chosen.end1,
+            start2: chosen.start1,
+        })
+    }
+}
+
+priv fn half_match_at(mut s: EditSearch, long: [u32], short: [u32], i: u64) -> Option<HalfSplit> {
+    let seed: [u32] = long[i..i + long.len / 4u64]
+    let best: HalfSplit = HalfSplit { end1: 0u64, start1: 0u64, end2: 0u64, start2: 0u64 }
+    let best_len: u64 = 0u64
+    let matches: u64 = 0u64
+    let search_from: u64 = 0u64
+    loop {
+        let .Some(j) = index_tokens(mut s, short, seed, search_from) else {
+            break
+        }
+        if (matches & 63u64) == 63u64 && charge_budget(mut s, 64u64) {
+            return .None
+        }
+        matches = matches + 1u64
+        let left_bound: u64 = if i < j { i } else { j }
+        let right_a: u64 = long.len - i
+        let right_b: u64 = short.len - j
+        let right_bound: u64 = if right_a < right_b { right_a } else { right_b }
+        if left_bound + right_bound <= best_len {
+            if j >= i {
+                break
+            }
+            search_from = j + 1u64
+            continue
+        }
+        let prefix: u64 = common_token_prefix(long[i..long.len], short[j..short.len])
+        let suffix: u64 = common_token_suffix(long[0u64..i], short[0u64..j])
+        if best_len < suffix + prefix {
+            best_len = suffix + prefix
+            best = HalfSplit {
+                end1: i - suffix,
+                start1: i + prefix,
+                end2: j - suffix,
+                start2: j + prefix,
+            }
+        }
+        search_from = j + 1u64
+    }
+    if s.stopped || best_len * 2u64 < long.len {
+        return .None
+    }
+    .Some(best)
+}
+
+@inline
+priv fn wide_frontier(depth: i64, n1: i64, n2: i64) -> bool {
+    depth >= 128i64 && depth * depth >= (n1 * n2) / 48i64
+}
+
+priv fn edit_bisect(
+    mut s: EditSearch,
+    text1: [u32],
+    text2: [u32],
+    distance: i64,
+    allow_wide: bool,
+) -> Vec<Edit> {
+    let n1: i64 = text1.len.to_i64()
+    let n2: i64 = text2.len.to_i64()
+    let abs_delta: i64 = if n1 >= n2 { n1 - n2 } else { n2 - n1 }
+    let max_dist: i64 = if distance > abs_delta { distance } else { abs_delta }
+    let depth: i64 = max_dist / 2i64
+    if allow_wide && wide_frontier(depth, n1, n2) {
+        return wide_split(mut s, text1, text2, distance)
+    }
+
+    let max_d: i64 = (n1 + n2 + 1i64) / 2i64
+    let v_offset: i64 = max_d
+    let v_length: i64 = 2i64 * max_d + 1i64
+    let v_total: u64 = (2i64 * v_length).to_u64()
+    resize_fill_i32(mut s.v, v_total, -1i32)
+
+    s.v[(v_offset + 1i64).to_u64()] = 0i32
+    s.v[(v_length + v_offset + 1i64).to_u64()] = 0i32
+    let delta: i64 = n1 - n2
+    let front: bool = (delta & 1i64) != 0i64
+    let k1start: i64 = 0i64
+    let k1end: i64 = 0i64
+    let k2start: i64 = 0i64
+    let k2end: i64 = 0i64
+
+    let d: i64 = 0i64
+    while d < max_d {
+        if allow_wide && distance < 0i64 && (d & 255i64) == 0i64 && wide_frontier(d, n1, n2) {
+            return wide_split(mut s, text1, text2, distance)
+        }
+        if (d & 15i64) == 0i64 && charge_budget(mut s, (16i64 * d + 16i64).to_u64()) {
+            return Vec.new()
+        }
+
+        let k1: i64 = -d + k1start
+        while k1 <= d - k1end {
+            let k1_offset: i64 = v_offset + k1
+            let va: i64 = s.v[(k1_offset - 1i64).to_u64()].to_i64() + 1i64
+            let vb: i64 = s.v[(k1_offset + 1i64).to_u64()].to_i64()
+            let x1: i64 = if va > vb { va } else { vb }
+            let y1: i64 = x1 - k1
+            while x1 < n1 && y1 < n2 && text1[x1.to_u64()] == text2[y1.to_u64()] {
+                x1 = x1 + 1i64
+                y1 = y1 + 1i64
+            }
+            s.v[k1_offset.to_u64()] = x1.to_i32()
+            if x1 > n1 {
+                k1end = k1end + 2i64
+            } else if y1 > n2 {
+                k1start = k1start + 2i64
+            } else if front {
+                let k2_offset: i64 = v_offset + delta - k1
+                if k2_offset >= 0i64 && k2_offset < v_length {
+                    let v2_val: i64 = s.v[(v_length + k2_offset).to_u64()].to_i64()
+                    if x1 >= n1 - v2_val {
+                        return edit_split(mut s, text1, text2, x1.to_u64(), y1.to_u64(), 2i64 * d - 1i64)
+                    }
+                }
+            }
+            k1 = k1 + 2i64
+        }
+
+        let k2: i64 = -d + k2start
+        while k2 <= d - k2end {
+            let k2_offset: i64 = v_offset + k2
+            let va: i64 = s.v[(v_length + k2_offset - 1i64).to_u64()].to_i64() + 1i64
+            let vb: i64 = s.v[(v_length + k2_offset + 1i64).to_u64()].to_i64()
+            let x2: i64 = if va > vb { va } else { vb }
+            let y2: i64 = x2 - k2
+            while x2 < n1 && y2 < n2 && text1[(n1 - x2 - 1i64).to_u64()] == text2[(n2 - y2 - 1i64).to_u64()] {
+                x2 = x2 + 1i64
+                y2 = y2 + 1i64
+            }
+            s.v[(v_length + k2_offset).to_u64()] = x2.to_i32()
+            if x2 > n1 {
+                k2end = k2end + 2i64
+            } else if y2 > n2 {
+                k2start = k2start + 2i64
+            } else if !front {
+                let k1_offset: i64 = v_offset + delta - k2
+                if k1_offset >= 0i64 && k1_offset < v_length {
+                    let x1: i64 = s.v[k1_offset.to_u64()].to_i64()
+                    let y1: i64 = v_offset + x1 - k1_offset
+                    if x1 >= n1 - x2 {
+                        return edit_split(mut s, text1, text2, x1.to_u64(), y1.to_u64(), 2i64 * d)
+                    }
+                }
+            }
+            k2 = k2 + 2i64
+        }
+
+        d = d + 1i64
+    }
+
+    let out: Vec<Edit> = Vec.with_capacity<Edit>(2u64)
+    out.push(Edit { op: EDIT_DELETE, n: text1.len })
+    out.push(Edit { op: EDIT_INSERT, n: text2.len })
+    out
+}
+
+priv fn edit_split(
+    mut s: EditSearch,
+    text1: [u32],
+    text2: [u32],
+    x: u64,
+    y: u64,
+    distance: i64,
+) -> Vec<Edit> {
+    let diffs: Vec<Edit> = edit_main(mut s, text1[0u64..x], text2[0u64..y], (distance + 1i64) / 2i64)
+    let tail: Vec<Edit> = edit_main(mut s, text1[x..text1.len], text2[y..text2.len], distance / 2i64)
+    diffs.append_copy(tail)
+    diffs
+}
+
+/// 64-bit bit-parallel Allison-Dix middle-snake split matching `sources/gogit/editfrontier.go`.
+priv fn wide_split(mut s: EditSearch, a: [u32], b: [u32], initial_distance: i64) -> Vec<Edit> {
+    let ids: Map<u32, u32> = Map.with_capacity<u32, u32>(b.len)
+    s.wide_cur.clear()
+    if s.wide_cur.cap() < b.len {
+        s.wide_cur.reserve(b.len)
+    }
+    let next_id: u32 = 0u32
+    let bi: u64 = 0u64
+    while bi < b.len {
+        if (bi & 16383u64) == 0u64 && charge_budget(mut s, 16384u64) {
+            return Vec.new()
+        }
+        let tok: u32 = b[bi]
+        let mapped: u32 = match ids.lookup(tok) {
+            .Some(v) => v,
+            .None => {
+                next_id = next_id + 1u32
+                ids.insert(tok, next_id)
+                next_id
+            },
+        }
+        s.wide_cur.push(mapped)
+        bi = bi + 1u64
+    }
+
+    s.wide_old.clear()
+    if s.wide_old.cap() < a.len {
+        s.wide_old.reserve(a.len)
+    }
+    let ai: u64 = 0u64
+    while ai < a.len {
+        if (ai & 16383u64) == 0u64 && charge_budget(mut s, 16384u64) {
+            return Vec.new()
+        }
+        let mapped: u32 = ids.lookup(a[ai]) ?? 0u32
+        s.wide_old.push(mapped)
+        ai = ai + 1u64
+    }
+
+    resize_fill_u64(mut s.wide_masks, next_id.to_u64() + 1u64, 0u64)
+
+    let distance: i64 = initial_distance
+    if distance < 0i64 {
+        let lcs: u64 = lcs_frontier(mut s, false, 0u64, 0u64)
+        if s.stopped {
+            return Vec.new()
+        }
+        distance = (a.len + b.len - 2u64 * lcs).to_i64()
+    }
+    let total_len: i64 = (a.len + b.len).to_i64()
+    if distance == total_len {
+        let out: Vec<Edit> = Vec.with_capacity<Edit>(2u64)
+        out.push(Edit { op: EDIT_DELETE, n: a.len })
+        out.push(Edit { op: EDIT_INSERT, n: b.len })
+        return out
+    }
+
+    let forward_depth: i64 = (distance + 1i64) / 2i64
+    let reverse_depth: i64 = distance / 2i64
+    let forward_len: u64 = (2i64 * forward_depth + 1i64).to_u64()
+    let reverse_len: u64 = (2i64 * reverse_depth + 1i64).to_u64()
+    let total_v: u64 = forward_len + reverse_len
+    resize_fill_i32(mut s.v, total_v, -1i32)
+
+    let _ = lcs_frontier(mut s, true, 0u64, forward_len)
+    if s.stopped {
+        return Vec.new()
+    }
+    s.wide_old.reverse()
+    s.wide_cur.reverse()
+    let _ = lcs_frontier(mut s, true, forward_len, reverse_len)
+    if s.stopped {
+        return Vec.new()
+    }
+
+    let even: bool = (distance & 1i64) == 0i64
+    let start: i64 = if even { forward_depth } else { -forward_depth }
+    let step: i64 = if even { -2i64 } else { 2i64 }
+    let alen_i: i64 = a.len.to_i64()
+    let blen_i: i64 = b.len.to_i64()
+    let rev_len_i: i64 = reverse_len.to_i64()
+
+    let k: i64 = start
+    while k >= -forward_depth && k <= forward_depth {
+        let back: i64 = alen_i - blen_i - k + reverse_depth
+        let x: i64 = s.v[(k + forward_depth).to_u64()].to_i64()
+        if back >= 0i64 && back < rev_len_i && x >= 0i64 {
+            let rev_x: i64 = s.v[forward_len + back.to_u64()].to_i64()
+            if rev_x >= alen_i - x {
+                return edit_split(mut s, a, b, x.to_u64(), (x - k).to_u64(), distance)
+            }
+        }
+        k = k + step
+    }
+
+    let out: Vec<Edit> = Vec.with_capacity<Edit>(2u64)
+    out.push(Edit { op: EDIT_DELETE, n: a.len })
+    out.push(Edit { op: EDIT_INSERT, n: b.len })
+    out
+}
+
+@overflow(wrap)
+priv fn lcs_frontier(mut s: EditSearch, record: bool, v_start: u64, v_len: u64) -> u64 {
+    let alen: u64 = s.wide_old.len()
+    let blen: u64 = s.wide_cur.len()
+    resize_fill_u8(mut s.wide_carry, alen, 1u8)
+
+    let depth: u64 = v_len / 2u64
+    let depth_i: i64 = depth.to_i64()
+    if record {
+        resize_fill_u64(mut s.wide_ranks, alen, 0u64)
+        let vi: u64 = 0u64
+        while vi < v_len {
+            s.v[v_start + vi] = -1i32
+            vi = vi + 1u64
+        }
+        if depth <= alen {
+            s.v[v_start + 2u64 * depth] = depth.to_i32()
+        }
+        if depth <= blen {
+            s.v[v_start] = 0i32
+        }
+    }
+
+    let lcs: u64 = 0u64
+    let col: u64 = 0u64
+    while col < blen {
+        let end_col: u64 = if col + 64u64 < blen { col + 64u64 } else { blen }
+        let width: u64 = end_col - col
+        let width_i: i64 = width.to_i64()
+        let col_i: i64 = col.to_i64()
+
+        let j: u64 = 0u64
+        while j < width {
+            let id: u64 = s.wide_cur[col + j].to_u64()
+            s.wide_masks[id] = s.wide_masks[id] | (1u64 << j)
+            j = j + 1u64
+        }
+
+        let row: u64 = 0u64
+        let i: u64 = 0u64
+        while i < alen {
+            if (i & 16383u64) == 0u64 && charge_budget(mut s, if alen - i < 16384u64 { alen - i } else { 16384u64 }) {
+                // Clear masks before returning so scratch remains zeroed.
+                let cj: u64 = 0u64
+                while cj < width {
+                    s.wide_masks[s.wide_cur[col + cj].to_u64()] = 0u64
+                    cj = cj + 1u64
+                }
+                return 0u64
+            }
+            let id: u64 = s.wide_old[i].to_u64()
+            let above: u64 = row
+            let x: u64 = above | s.wide_masks[id]
+            let c: u64 = s.wide_carry[i].to_u64()
+            let (diff, borrow) = std.u64.borrowing_sub(x, (above << 1u64) | c, false)
+            row = x & (0xFFFFFFFFFFFFFFFFu64 ^ diff)
+            let bw: u64 = if borrow { 1u64 } else { 0u64 }
+            s.wide_carry[i] = ((above >> 63u64) | bw).to_u8()
+
+            if record {
+                let ones: u64 = std.u64.popcount(row)
+                let ones_i: i64 = ones.to_i64()
+                let xpos: i64 = (i + 1u64).to_i64()
+                let dist: i64 = xpos + col_i - 2i64 * s.wide_ranks[i].to_i64()
+                s.wide_ranks[i] = s.wide_ranks[i] + ones
+                if dist - ones_i <= depth_i && dist + width_i - ones_i >= depth_i {
+                    record_frontier(mut s.v, v_start, depth_i, xpos, col_i, width, dist, row)
+                }
+            }
+            i = i + 1u64
+        }
+
+        lcs = lcs + std.u64.popcount(row)
+
+        let cj: u64 = 0u64
+        while cj < width {
+            s.wide_masks[s.wide_cur[col + cj].to_u64()] = 0u64
+            cj = cj + 1u64
+        }
+
+        col = col + 64u64
+    }
+    lcs
+}
+
+@inline
+@overflow(wrap)
+priv fn record_frontier(
+    mut v: Vec<i32>,
+    v_start: u64,
+    depth: i64,
+    x: i64,
+    col: i64,
+    width: u64,
+    init_dist: i64,
+    init_word: u64,
+) {
+    let dist: i64 = init_dist
+    let word: u64 = init_word
+    let x32: i32 = x.to_i32()
+    let j: u64 = 1u64
+    while j <= width {
+        dist = dist + 1i64 - 2i64 * (word & 1u64).to_i64()
+        word = word >> 1u64
+        if dist == depth {
+            let k: i64 = x - (col + j.to_i64())
+            let idx: u64 = v_start + (depth + k).to_u64()
+            if x32 > v[idx] {
+                v[idx] = x32
+            }
+        }
+        j = j + 1u64
+    }
+}
+
+priv fn vec_replace_edits(
+    mut v: Vec<Edit>,
+    start: u64,
+    end: u64,
+    rep_len: u64,
+    e0: Edit,
+    e1: Edit,
+) {
+    // Caller guarantees end - start >= 2 and rep_len is 1 or 2 (so rep_len <= end - start).
+    v[start] = e0
+    if rep_len == 2u64 {
+        v[start + 1u64] = e1
+    }
+    let tail_start: u64 = start + rep_len
+    if tail_start != end {
+        let count: u64 = v.len() - end
+        if count > 0u64 {
+            v.copy_within(tail_start, end, count)
+        }
+        v.truncate(tail_start + count)
+    }
+}
+
+priv fn vec_delete_edit(mut v: Vec<Edit>, idx: u64) {
+    let count: u64 = v.len() - idx - 1u64
+    if count > 0u64 {
+        v.copy_within(idx, idx + 1u64, count)
+    }
+    v.truncate(v.len() - 1u64)
+}
+
+priv fn vec_insert_front_edit(mut v: Vec<Edit>, e: Edit) {
+    let old_len: u64 = v.len()
+    v.push(e)
+    if old_len > 0u64 {
+        v.copy_within(1u64, 0u64, old_len)
+    }
+    v[0u64] = e
+}
+
+priv fn cleanup_merge(mut s: EditSearch, move diffs: Vec<Edit>, text1: [u32], text2: [u32]) -> Vec<Edit> {
+    let cur: Vec<Edit> = diffs
+    loop {
+        cur.push(Edit { op: EDIT_EQUAL, n: 0u64 })
+        let pointer: u64 = 0u64
+        let count_delete: u64 = 0u64
+        let count_insert: u64 = 0u64
+        let len_delete: u64 = 0u64
+        let len_insert: u64 = 0u64
+        let at1: u64 = 0u64
+        let at2: u64 = 0u64
+        let steps: u64 = 0u64
+
+        while pointer < cur.len() {
+            if (steps & 63u64) == 63u64 && charge_budget(mut s, 64u64) {
+                return Vec.new()
+            }
+            steps = steps + 1u64
+            let n: u64 = cur[pointer].n
+            let op: i8 = cur[pointer].op
+            if op == EDIT_INSERT {
+                count_insert = count_insert + 1u64
+                len_insert = len_insert + n
+                at2 = at2 + n
+                pointer = pointer + 1u64
+            } else if op == EDIT_DELETE {
+                count_delete = count_delete + 1u64
+                len_delete = len_delete + n
+                at1 = at1 + n
+                pointer = pointer + 1u64
+            } else {
+                if count_delete + count_insert > 1u64 {
+                    let del: u64 = at1 - len_delete
+                    let ins: u64 = at2 - len_insert
+                    if count_delete != 0u64 && count_insert != 0u64 {
+                        let cp: u64 = common_token_prefix(
+                            text2[ins..ins + len_insert],
+                            text1[del..del + len_delete],
+                        )
+                        if cp != 0u64 {
+                            let x: u64 = pointer - count_delete - count_insert
+                            if x > 0u64 && cur[x - 1u64].op == EDIT_EQUAL {
+                                cur[x - 1u64].n = cur[x - 1u64].n + cp
+                            } else {
+                                vec_insert_front_edit(mut cur, Edit { op: EDIT_EQUAL, n: cp })
+                                pointer = pointer + 1u64
+                            }
+                            del = del + cp
+                            ins = ins + cp
+                            len_delete = len_delete - cp
+                            len_insert = len_insert - cp
+                        }
+                        let cs: u64 = common_token_suffix(
+                            text2[ins..ins + len_insert],
+                            text1[del..del + len_delete],
+                        )
+                        if cs != 0u64 {
+                            cur[pointer].n = cur[pointer].n + cs
+                            len_delete = len_delete - cs
+                            len_insert = len_insert - cs
+                        }
+                    }
+                    let start: u64 = pointer - count_delete - count_insert
+                    let dummy: Edit = Edit { op: EDIT_EQUAL, n: 0u64 }
+                    if count_delete == 0u64 {
+                        vec_replace_edits(
+                            mut cur,
+                            start,
+                            pointer,
+                            1u64,
+                            Edit { op: EDIT_INSERT, n: len_insert },
+                            dummy,
+                        )
+                    } else if count_insert == 0u64 {
+                        vec_replace_edits(
+                            mut cur,
+                            start,
+                            pointer,
+                            1u64,
+                            Edit { op: EDIT_DELETE, n: len_delete },
+                            dummy,
+                        )
+                    } else {
+                        vec_replace_edits(
+                            mut cur,
+                            start,
+                            pointer,
+                            2u64,
+                            Edit { op: EDIT_DELETE, n: len_delete },
+                            Edit { op: EDIT_INSERT, n: len_insert },
+                        )
+                    }
+                    pointer = start + 1u64
+                    if count_delete != 0u64 {
+                        pointer = pointer + 1u64
+                    }
+                    if count_insert != 0u64 {
+                        pointer = pointer + 1u64
+                    }
+                } else if pointer != 0u64 && cur[pointer - 1u64].op == EDIT_EQUAL {
+                    cur[pointer - 1u64].n = cur[pointer - 1u64].n + n
+                    vec_delete_edit(mut cur, pointer)
+                } else {
+                    pointer = pointer + 1u64
+                }
+                at1 = at1 + n
+                at2 = at2 + n
+                count_delete = 0u64
+                count_insert = 0u64
+                len_delete = 0u64
+                len_insert = 0u64
+            }
+        }
+
+        if cur.len() > 0u64 && cur[cur.len() - 1u64].n == 0u64 {
+            cur.truncate(cur.len() - 1u64)
+        }
+
+        let changes: bool = false
+        at1 = 0u64
+        at2 = 0u64
+        pointer = 1u64
+        while pointer + 1u64 < cur.len() {
+            if (pointer & 63u64) == 63u64 && charge_budget(mut s, 64u64) {
+                return Vec.new()
+            }
+            let prev: Edit = cur[pointer - 1u64]
+            let mid: Edit = cur[pointer]
+            let next: Edit = cur[pointer + 1u64]
+            if prev.op == EDIT_EQUAL && next.op == EDIT_EQUAL {
+                let is_ins: bool = mid.op == EDIT_INSERT
+                let text: [u32] = if is_ins {
+                    text2[at2 + prev.n..at2 + prev.n + mid.n]
+                } else {
+                    text1[at1 + prev.n..at1 + prev.n + mid.n]
+                }
+                let before: [u32] = text1[at1..at1 + prev.n]
+                let after1: u64 = at1 + prev.n + if is_ins { 0u64 } else { mid.n }
+                let after: [u32] = text1[after1..after1 + next.n]
+                if has_token_suffix(text, before) {
+                    cur[pointer + 1u64].n = cur[pointer + 1u64].n + prev.n
+                    vec_delete_edit(mut cur, pointer - 1u64)
+                    changes = true
+                } else if has_token_prefix(text, after) {
+                    cur[pointer - 1u64].n = cur[pointer - 1u64].n + next.n
+                    vec_delete_edit(mut cur, pointer + 1u64)
+                    changes = true
+                }
+            }
+            let shifted: Edit = cur[pointer - 1u64]
+            if shifted.op == EDIT_EQUAL {
+                at1 = at1 + shifted.n
+                at2 = at2 + shifted.n
+            } else if shifted.op == EDIT_DELETE {
+                at1 = at1 + shifted.n
+            } else {
+                at2 = at2 + shifted.n
+            }
+            pointer = pointer + 1u64
+        }
+
+        if !changes {
+            return cur
+        }
+    }
+}
+
+@inline
+priv fn common_token_prefix(a: [u32], b: [u32]) -> u64 {
+    let lim: u64 = if a.len < b.len { a.len } else { b.len }
+    let n: u64 = 0u64
+    while n < lim && a[n] == b[n] {
+        n = n + 1u64
+    }
+    n
+}
+
+@inline
+priv fn common_token_suffix(a: [u32], b: [u32]) -> u64 {
+    let lim: u64 = if a.len < b.len { a.len } else { b.len }
+    let n: u64 = 0u64
+    while n < lim && a[a.len - 1u64 - n] == b[b.len - 1u64 - n] {
+        n = n + 1u64
+    }
+    n
+}
+
+@inline
+priv fn has_token_prefix(s: [u32], prefix: [u32]) -> bool {
+    s.len >= prefix.len && std.slice.eq(s[0u64..prefix.len], prefix)
+}
+
+@inline
+priv fn has_token_suffix(s: [u32], suffix: [u32]) -> bool {
+    s.len >= suffix.len && std.slice.eq(s[s.len - suffix.len..s.len], suffix)
+}
+
+priv fn index_tokens(mut s: EditSearch, target: [u32], pattern: [u32], from: u64) -> Option<u64> {
+    if target.len == 0u64 || from >= target.len {
+        return .None
+    }
+    if pattern.len == 0u64 {
+        return .Some(from)
+    }
+    if pattern.len > target.len {
+        return .None
+    }
+    let last_start: u64 = target.len - pattern.len
+    let first: u32 = pattern[0u64]
+    let rest: [u32] = pattern[1u64..pattern.len]
+    let i: u64 = from
+    while i <= last_start {
+        if (i & 63u64) == 63u64 && charge_budget(mut s, 64u64) {
+            return .None
+        }
+        if target[i] == first && std.slice.eq(target[i + 1u64..i + pattern.len], rest) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// ============================================================================
+// Package-internal test hooks (called from diff_tests.blood)
+// ============================================================================
+
+priv fn test_common_line_prefix(a: [u8], b: [u8]) -> u64 {
+    common_line_prefix(a, b)
+}
+
+priv fn test_common_line_suffix(a: [u8], b: [u8]) -> u64 {
+    common_line_suffix(a, b)
+}
+
+priv fn test_blank_flag(line: [u8]) -> u8 {
+    blank_flag(line)
+}
+
+priv fn edits_to_pairs(edits: Vec<Edit>) -> Vec<(i8, u64)> {
+    let out: Vec<(i8, u64)> = Vec.with_capacity< (i8, u64) >(edits.len())
+    let i: u64 = 0u64
+    while i < edits.len() {
+        out.push((edits[i].op, edits[i].n))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn test_scalar_bisect(a: [u32], b: [u32]) -> Vec<(i8, u64)> {
+    let s: EditSearch = edit_search_new(DEFAULT_MAX_STEPS)
+    let edits: Vec<Edit> = edit_bisect(mut s, a, b, -1i64, false)
+    edits_to_pairs(edits)
+}
+
+priv fn test_wide_split_only(a: [u32], b: [u32]) -> Vec<(i8, u64)> {
+    let s: EditSearch = edit_search_new(DEFAULT_MAX_STEPS)
+    let edits: Vec<Edit> = wide_split(mut s, a, b, -1i64)
+    edits_to_pairs(edits)
+}
+
+priv fn test_edit_search(a: [u32], b: [u32], max_steps: u64) -> (Vec<(i8, u64)>, bool) {
+    let s: EditSearch = edit_search_new(max_steps)
+    let (edits, complete) = edit_search_diff(mut s, a, b, max_steps)
+    (edits_to_pairs(edits), complete)
+}

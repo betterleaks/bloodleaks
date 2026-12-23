@@ -1,0 +1,896 @@
+namespace bl_container_core
+
+priv const MAX_JSON_DEPTH: u64 = 10_000u64
+
+/// Fast check matching Go `bytes.ContainsRune(raw, '\\')` in `sources/container/metadata.go`.
+pub fn json_has_backslash(raw: [u8]) -> bool {
+    std.bytes.find_byte(raw, 0u64, raw.len, 92u8) < raw.len
+}
+
+priv fn json_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn json_skip_ws(raw: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < raw.len && json_is_ws(raw[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn json_hex_nibble(b: u8) -> i64 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_i64() + 10i64
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_i64() + 10i64
+    }
+    -1i64
+}
+
+priv fn json_parse_hex4(raw: [u8], at: u64) -> u32 fails { CoreError } {
+    if at + 4u64 > raw.len {
+        fail CoreError { msg: "truncated \\uXXXX escape in JSON" }
+    }
+    let h0 = json_hex_nibble(raw[at])
+    let h1 = json_hex_nibble(raw[at + 1u64])
+    let h2 = json_hex_nibble(raw[at + 2u64])
+    let h3 = json_hex_nibble(raw[at + 3u64])
+    if h0 < 0i64 || h1 < 0i64 || h2 < 0i64 || h3 < 0i64 {
+        fail CoreError { msg: "invalid hex digit in \\uXXXX JSON escape" }
+    }
+    ((h0 << 12i64) | (h1 << 8i64) | (h2 << 4i64) | h3).to_u32()
+}
+
+priv fn json_checked_push_byte(
+    mut out: std.bytes.Bytes,
+    b: u8,
+    enforce_cap: bool,
+    max_out: u64,
+) fails { CoreError } {
+    if enforce_cap && out.len() >= max_out {
+        fail CoreError { msg: "decoded metadata exceeds limit" }
+    }
+    out.push_byte(b)
+}
+
+priv fn json_checked_push_bytes(
+    mut out: std.bytes.Bytes,
+    bs: [u8],
+    enforce_cap: bool,
+    max_out: u64,
+) fails { CoreError } {
+    if enforce_cap {
+        if out.len() > max_out || bs.len > max_out - out.len() {
+            fail CoreError { msg: "decoded metadata exceeds limit" }
+        }
+    }
+    out.push_bytes(bs)
+}
+
+priv fn json_checked_push_utf8(
+    mut out: std.bytes.Bytes,
+    cp: u32,
+    enforce_cap: bool,
+    max_out: u64,
+) fails { CoreError } {
+    if cp < 0x80u32 {
+        json_checked_push_byte(mut out, cp.to_u8(), enforce_cap, max_out)?
+        return
+    }
+    if cp < 0x800u32 {
+        let tmp: [u8; 2] = [
+            (0xc0u32 | (cp >> 6u32)).to_u8(),
+            (0x80u32 | (cp & 0x3fu32)).to_u8(),
+        ]
+        json_checked_push_bytes(mut out, tmp, enforce_cap, max_out)?
+        return
+    }
+    if cp < 0x10000u32 {
+        let tmp: [u8; 3] = [
+            (0xe0u32 | (cp >> 12u32)).to_u8(),
+            (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8(),
+            (0x80u32 | (cp & 0x3fu32)).to_u8(),
+        ]
+        json_checked_push_bytes(mut out, tmp, enforce_cap, max_out)?
+        return
+    }
+    if cp <= 0x10ffffu32 {
+        let tmp: [u8; 4] = [
+            (0xf0u32 | (cp >> 18u32)).to_u8(),
+            (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8(),
+            (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8(),
+            (0x80u32 | (cp & 0x3fu32)).to_u8(),
+        ]
+        json_checked_push_bytes(mut out, tmp, enforce_cap, max_out)?
+        return
+    }
+    let rep: [u8; 3] = [0xefu8, 0xbfu8, 0xbdu8]
+    json_checked_push_bytes(mut out, rep, enforce_cap, max_out)?
+}
+
+/// Validates a non-ASCII UTF-8 sequence starting at `at`. Returns byte width (2..4) or 0 if invalid.
+priv fn valid_utf8_seq_len(raw: [u8], at: u64) -> u64 {
+    let b0 = raw[at]
+    if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+        if at + 1u64 < raw.len {
+            let b1 = raw[at + 1u64]
+            if (b1 & 0xc0u8) == 0x80u8 {
+                return 2u64
+            }
+        }
+        return 0u64
+    }
+    if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+        if at + 2u64 < raw.len {
+            let b1 = raw[at + 1u64]
+            let b2 = raw[at + 2u64]
+            if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 {
+                // Reject overlong (E0 80..9F) and UTF-16 surrogates (ED A0..BF).
+                if (b0 == 0xe0u8 && b1 < 0xa0u8) || (b0 == 0xedu8 && b1 >= 0xa0u8) {
+                    return 0u64
+                }
+                return 3u64
+            }
+        }
+        return 0u64
+    }
+    if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+        if at + 3u64 < raw.len {
+            let b1 = raw[at + 1u64]
+            let b2 = raw[at + 2u64]
+            let b3 = raw[at + 3u64]
+            if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 && (b3 & 0xc0u8) == 0x80u8 {
+                // Reject overlong (F0 80..8F) and > U+10FFFF (F4 90..BF).
+                if (b0 == 0xf0u8 && b1 < 0x90u8) || (b0 == 0xf4u8 && b1 >= 0x90u8) {
+                    return 0u64
+                }
+                return 4u64
+            }
+        }
+        return 0u64
+    }
+    0u64
+}
+
+priv fn json_scan_string(raw: [u8], start: u64) -> u64 fails { CoreError } {
+    if start >= raw.len || raw[start] != '"' {
+        fail CoreError { msg: "expected JSON string" }
+    }
+    let i: u64 = start + 1u64
+    while i < raw.len {
+        let c = raw[i]
+        if c == '"' {
+            return i + 1u64
+        }
+        if c == '\\' {
+            i += 1u64
+            if i >= raw.len {
+                fail CoreError { msg: "unterminated escape in JSON string" }
+            }
+            let esc = raw[i]
+            if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' {
+                i += 1u64
+            } else if esc == 'u' {
+                let _ = json_parse_hex4(raw, i + 1u64)?
+                i += 5u64
+            } else {
+                fail CoreError { msg: "invalid escape sequence in JSON string" }
+            }
+        } else if c < 0x20u8 {
+            fail CoreError { msg: "unescaped control character in JSON string" }
+        } else {
+            i += 1u64
+        }
+    }
+    fail CoreError { msg: "unterminated JSON string" }
+}
+
+priv fn json_decode_string_into(
+    raw: [u8],
+    start: u64,
+    mut out: std.bytes.Bytes,
+    enforce_cap: bool,
+    max_out: u64,
+) -> u64 fails { CoreError } {
+    if start >= raw.len || raw[start] != '"' {
+        fail CoreError { msg: "expected JSON string" }
+    }
+    let i: u64 = start + 1u64
+    while i < raw.len {
+        let run_start: u64 = i
+        while i < raw.len {
+            let c = raw[i]
+            if c < 0x20u8 || c == '"' || c == '\\' || c >= 0x80u8 {
+                break
+            }
+            i += 1u64
+        }
+        if i > run_start {
+            json_checked_push_bytes(mut out, raw[run_start..i], enforce_cap, max_out)?
+        }
+        if i >= raw.len {
+            fail CoreError { msg: "unterminated JSON string" }
+        }
+        let c = raw[i]
+        if c == '"' {
+            return i + 1u64
+        }
+        if c < 0x20u8 {
+            fail CoreError { msg: "unescaped control character in JSON string" }
+        }
+        if c >= 0x80u8 {
+            let w = valid_utf8_seq_len(raw, i)
+            if w > 0u64 {
+                json_checked_push_bytes(mut out, raw[i..i + w], enforce_cap, max_out)?
+                i += w
+            } else {
+                let rep: [u8; 3] = [0xefu8, 0xbfu8, 0xbdu8]
+                json_checked_push_bytes(mut out, rep, enforce_cap, max_out)?
+                i += 1u64
+            }
+            continue
+        }
+        // Escape sequence starting with '\\'.
+        i += 1u64
+        if i >= raw.len {
+            fail CoreError { msg: "unterminated escape in JSON string" }
+        }
+        let esc = raw[i]
+        if esc == '"' {
+            json_checked_push_byte(mut out, '"', enforce_cap, max_out)?
+            i += 1u64
+        } else if esc == '\\' {
+            json_checked_push_byte(mut out, '\\', enforce_cap, max_out)?
+            i += 1u64
+        } else if esc == '/' {
+            json_checked_push_byte(mut out, '/', enforce_cap, max_out)?
+            i += 1u64
+        } else if esc == 'b' {
+            json_checked_push_byte(mut out, 0x08u8, enforce_cap, max_out)?
+            i += 1u64
+        } else if esc == 'f' {
+            json_checked_push_byte(mut out, 0x0cu8, enforce_cap, max_out)?
+            i += 1u64
+        } else if esc == 'n' {
+            json_checked_push_byte(mut out, '\n', enforce_cap, max_out)?
+            i += 1u64
+        } else if esc == 'r' {
+            json_checked_push_byte(mut out, '\r', enforce_cap, max_out)?
+            i += 1u64
+        } else if esc == 't' {
+            json_checked_push_byte(mut out, '\t', enforce_cap, max_out)?
+            i += 1u64
+        } else if esc == 'u' {
+            let u1 = json_parse_hex4(raw, i + 1u64)?
+            i += 5u64
+            if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+                // High surrogate: check for immediately following low surrogate \uDC00..\uDFFF.
+                if i + 6u64 <= raw.len && raw[i] == '\\' && raw[i + 1u64] == 'u' {
+                    let .Ok(u2) = (try json_parse_hex4(raw, i + 2u64)) else {
+                        json_checked_push_utf8(mut out, 0xfffdu32, enforce_cap, max_out)?
+                        continue
+                    }
+                    if u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                        let cp: u32 = 0x10000u32 + ((u1 - 0xd800u32) << 10u32) + (u2 - 0xdc00u32)
+                        json_checked_push_utf8(mut out, cp, enforce_cap, max_out)?
+                        i += 6u64
+                    } else {
+                        json_checked_push_utf8(mut out, 0xfffdu32, enforce_cap, max_out)?
+                    }
+                } else {
+                    json_checked_push_utf8(mut out, 0xfffdu32, enforce_cap, max_out)?
+                }
+            } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+                // Unpaired low surrogate -> U+FFFD matching Go `encoding/json`.
+                json_checked_push_utf8(mut out, 0xfffdu32, enforce_cap, max_out)?
+            } else {
+                json_checked_push_utf8(mut out, u1, enforce_cap, max_out)?
+            }
+        } else {
+            fail CoreError { msg: "invalid escape sequence in JSON string" }
+        }
+    }
+    fail CoreError { msg: "unterminated JSON string" }
+}
+
+priv fn json_decode_string(raw: [u8], start: u64) -> (str, u64) fails { CoreError } {
+    let buf = std.bytes.Bytes.new()
+    let end = json_decode_string_into(raw, start, mut buf, false, 0u64)?
+    let .Ok(s) = (try std.bytes.Bytes.into_str(move buf)) else {
+        fail CoreError { msg: "invalid UTF-8 in decoded JSON string" }
+    }
+    (move s, end)
+}
+
+priv fn json_scan_number(raw: [u8], start: u64) -> u64 fails { CoreError } {
+    let i: u64 = start
+    if i >= raw.len {
+        fail CoreError { msg: "expected JSON number" }
+    }
+    if raw[i] == '-' {
+        i += 1u64
+        if i >= raw.len {
+            fail CoreError { msg: "invalid JSON number" }
+        }
+    }
+    let c = raw[i]
+    if c == '0' {
+        i += 1u64
+    } else if c >= '1' && c <= '9' {
+        i += 1u64
+        while i < raw.len && raw[i] >= '0' && raw[i] <= '9' {
+            i += 1u64
+        }
+    } else {
+        fail CoreError { msg: "invalid JSON number" }
+    }
+    if i < raw.len && raw[i] == '.' {
+        i += 1u64
+        if i >= raw.len || raw[i] < '0' || raw[i] > '9' {
+            fail CoreError { msg: "invalid JSON number fraction" }
+        }
+        while i < raw.len && raw[i] >= '0' && raw[i] <= '9' {
+            i += 1u64
+        }
+    }
+    if i < raw.len && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1u64
+        if i < raw.len && (raw[i] == '+' || raw[i] == '-') {
+            i += 1u64
+        }
+        if i >= raw.len || raw[i] < '0' || raw[i] > '9' {
+            fail CoreError { msg: "invalid JSON number exponent" }
+        }
+        while i < raw.len && raw[i] >= '0' && raw[i] <= '9' {
+            i += 1u64
+        }
+    }
+    i
+}
+
+priv fn json_scan_literal(raw: [u8], start: u64, lit: [u8]) -> u64 fails { CoreError } {
+    if start + lit.len > raw.len {
+        fail CoreError { msg: "invalid JSON literal" }
+    }
+    for i in 0u64..lit.len {
+        if raw[start + i] != lit[i] {
+            fail CoreError { msg: "invalid JSON literal" }
+        }
+    }
+    start + lit.len
+}
+
+/// Iteratively validates and skips one complete JSON value starting at `start` (must point to
+/// first non-whitespace byte). Returns index immediately after the value.
+priv fn json_skip_value(raw: [u8], start: u64) -> u64 fails { CoreError } {
+    // Frame stack: true = object, false = array.
+    let stack: Vec<bool> = Vec.new<bool>()
+    let p: u64 = start
+    let expect_value: bool = true
+
+    loop {
+        if expect_value {
+            p = json_skip_ws(raw, p)
+            if p >= raw.len {
+                fail CoreError { msg: "unexpected end of JSON value" }
+            }
+            let c = raw[p]
+            if c == '{' {
+                if stack.len() >= MAX_JSON_DEPTH {
+                    fail CoreError { msg: "JSON nesting depth exceeded" }
+                }
+                p = json_skip_ws(raw, p + 1u64)
+                if p < raw.len && raw[p] == '}' {
+                    p += 1u64
+                    expect_value = false
+                } else {
+                    stack.push(true)
+                    p = json_scan_string(raw, p)?
+                    p = json_skip_ws(raw, p)
+                    if p >= raw.len || raw[p] != ':' {
+                        fail CoreError { msg: "expected ':' in JSON object" }
+                    }
+                    p += 1u64
+                    expect_value = true
+                }
+            } else if c == '[' {
+                if stack.len() >= MAX_JSON_DEPTH {
+                    fail CoreError { msg: "JSON nesting depth exceeded" }
+                }
+                p = json_skip_ws(raw, p + 1u64)
+                if p < raw.len && raw[p] == ']' {
+                    p += 1u64
+                    expect_value = false
+                } else {
+                    stack.push(false)
+                    expect_value = true
+                }
+            } else if c == '"' {
+                p = json_scan_string(raw, p)?
+                expect_value = false
+            } else if c == 't' {
+                p = json_scan_literal(raw, p, b"true")?
+                expect_value = false
+            } else if c == 'f' {
+                p = json_scan_literal(raw, p, b"false")?
+                expect_value = false
+            } else if c == 'n' {
+                p = json_scan_literal(raw, p, b"null")?
+                expect_value = false
+            } else if c == '-' || (c >= '0' && c <= '9') {
+                p = json_scan_number(raw, p)?
+                expect_value = false
+            } else {
+                fail CoreError { msg: "unexpected byte in JSON value" }
+            }
+        } else {
+            if stack.is_empty() {
+                return p
+            }
+            p = json_skip_ws(raw, p)
+            if p >= raw.len {
+                fail CoreError { msg: "unterminated JSON container" }
+            }
+            let is_obj = stack[stack.len() - 1u64]
+            if is_obj {
+                if raw[p] == ',' {
+                    p = json_skip_ws(raw, p + 1u64)
+                    p = json_scan_string(raw, p)?
+                    p = json_skip_ws(raw, p)
+                    if p >= raw.len || raw[p] != ':' {
+                        fail CoreError { msg: "expected ':' in JSON object" }
+                    }
+                    p += 1u64
+                    expect_value = true
+                } else if raw[p] == '}' {
+                    p += 1u64
+                    stack.truncate(stack.len() - 1u64)
+                    expect_value = false
+                } else {
+                    fail CoreError { msg: "expected ',' or '}' in JSON object" }
+                }
+            } else {
+                if raw[p] == ',' {
+                    p += 1u64
+                    expect_value = true
+                } else if raw[p] == ']' {
+                    p += 1u64
+                    stack.truncate(stack.len() - 1u64)
+                    expect_value = false
+                } else {
+                    fail CoreError { msg: "expected ',' or ']' in JSON array" }
+                }
+            }
+        }
+    }
+}
+
+/// Strict RFC-8259 JSON validator matching Go `encoding/json.Valid`.
+pub fn is_valid_json(raw: [u8]) -> bool {
+    let start = json_skip_ws(raw, 0u64)
+    if start >= raw.len {
+        return false
+    }
+    let .Ok(end) = (try json_skip_value(raw, start)) else {
+        return false
+    }
+    json_skip_ws(raw, end) == raw.len
+}
+
+priv fn escape_rfc6901_segment(raw_key: str) -> str {
+    let kb: [u8] = raw_key
+    let has_tilde = std.bytes.find_byte(kb, 0u64, kb.len, '~') < kb.len
+    let has_slash = std.bytes.find_byte(kb, 0u64, kb.len, '/') < kb.len
+    if !has_tilde && !has_slash {
+        return raw_key.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(kb.len + 4u64)
+    for i in 0u64..kb.len {
+        let c = kb[i]
+        if c == '~' {
+            out.push_byte('~')
+            out.push_byte('0')
+        } else if c == '/' {
+            out.push_byte('~')
+            out.push_byte('1')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn u64_to_decimal_str(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_u64(n)
+    std.bytes.Bytes.into_str(move b) ?? "0"
+}
+
+priv fn emit_pointer_prefix(
+    pointer_segs: Vec<str>,
+    mut out: std.bytes.Bytes,
+    max_out: u64,
+) fails { CoreError } {
+    for i in 0u64..pointer_segs.len() {
+        json_checked_push_byte(mut out, '/', true, max_out)?
+        let seg_bytes: [u8] = pointer_segs[i]
+        json_checked_push_bytes(mut out, seg_bytes, true, max_out)?
+    }
+    json_checked_push_byte(mut out, '=', true, max_out)?
+}
+
+@derive(Copy)
+priv struct PointerFrame {
+    is_object: bool,
+    index: u64,
+}
+
+/// Exact port of Go `sources/container/metadata.go:64-146` (`decodedMetadata`).
+/// Emits RFC-6901 `<pointer>=<value>\n` records in document order, preserving duplicate keys,
+/// exact JSON number text, surrogate pairs (lone surrogates -> U+FFFD), and enforcing `max_out`.
+pub fn decode_json_pointers(raw: [u8], max_out: u64) -> Vec<u8> fails { CoreError } {
+    let out = std.bytes.Bytes.new()
+    let frames: Vec<PointerFrame> = Vec.new<PointerFrame>()
+    let pointer_segs: Vec<str> = Vec.new<str>()
+    let p: u64 = json_skip_ws(raw, 0u64)
+    if p >= raw.len {
+        fail CoreError { msg: "invalid container JSON metadata" }
+    }
+    let expect_value: bool = true
+
+    loop {
+        if expect_value {
+            p = json_skip_ws(raw, p)
+            if p >= raw.len {
+                fail CoreError { msg: "unexpected end of JSON value" }
+            }
+            let c = raw[p]
+            if c == '{' {
+                if frames.len() >= MAX_JSON_DEPTH {
+                    fail CoreError { msg: "JSON nesting depth exceeded" }
+                }
+                p = json_skip_ws(raw, p + 1u64)
+                if p < raw.len && raw[p] == '}' {
+                    p += 1u64
+                    expect_value = false
+                } else {
+                    frames.push(PointerFrame { is_object: true, index: 0u64 })
+                    let (k, after_k) = json_decode_string(raw, p)?
+                    let seg = escape_rfc6901_segment(k)
+                    pointer_segs.push(move seg)
+                    p = json_skip_ws(raw, after_k)
+                    if p >= raw.len || raw[p] != ':' {
+                        fail CoreError { msg: "expected ':' in JSON object" }
+                    }
+                    p += 1u64
+                    expect_value = true
+                }
+            } else if c == '[' {
+                if frames.len() >= MAX_JSON_DEPTH {
+                    fail CoreError { msg: "JSON nesting depth exceeded" }
+                }
+                p = json_skip_ws(raw, p + 1u64)
+                if p < raw.len && raw[p] == ']' {
+                    p += 1u64
+                    expect_value = false
+                } else {
+                    frames.push(PointerFrame { is_object: false, index: 1u64 })
+                    pointer_segs.push("0")
+                    expect_value = true
+                }
+            } else if c == '"' {
+                emit_pointer_prefix(pointer_segs, mut out, max_out)?
+                p = json_decode_string_into(raw, p, mut out, true, max_out)?
+                json_checked_push_byte(mut out, '\n', true, max_out)?
+                expect_value = false
+            } else if c == 't' {
+                p = json_scan_literal(raw, p, b"true")?
+                emit_pointer_prefix(pointer_segs, mut out, max_out)?
+                json_checked_push_bytes(mut out, b"true\n", true, max_out)?
+                expect_value = false
+            } else if c == 'f' {
+                p = json_scan_literal(raw, p, b"false")?
+                emit_pointer_prefix(pointer_segs, mut out, max_out)?
+                json_checked_push_bytes(mut out, b"false\n", true, max_out)?
+                expect_value = false
+            } else if c == 'n' {
+                p = json_scan_literal(raw, p, b"null")?
+                emit_pointer_prefix(pointer_segs, mut out, max_out)?
+                json_checked_push_byte(mut out, '\n', true, max_out)?
+                expect_value = false
+            } else if c == '-' || (c >= '0' && c <= '9') {
+                let num_end = json_scan_number(raw, p)?
+                emit_pointer_prefix(pointer_segs, mut out, max_out)?
+                json_checked_push_bytes(mut out, raw[p..num_end], true, max_out)?
+                json_checked_push_byte(mut out, '\n', true, max_out)?
+                p = num_end
+                expect_value = false
+            } else {
+                fail CoreError { msg: "unexpected byte in JSON value" }
+            }
+        } else {
+            p = json_skip_ws(raw, p)
+            if frames.is_empty() {
+                if p != raw.len {
+                    fail CoreError { msg: "trailing data after JSON value" }
+                }
+                return std.bytes.Bytes.into_vec(move out)
+            }
+            // Pop segment belonging to the finished child value.
+            if !pointer_segs.is_empty() {
+                pointer_segs.truncate(pointer_segs.len() - 1u64)
+            }
+            if p >= raw.len {
+                fail CoreError { msg: "unterminated JSON container" }
+            }
+            let top_idx = frames.len() - 1u64
+            let is_obj = frames[top_idx].is_object
+            if is_obj {
+                if raw[p] == ',' {
+                    p = json_skip_ws(raw, p + 1u64)
+                    let (k, after_k) = json_decode_string(raw, p)?
+                    let seg = escape_rfc6901_segment(k)
+                    pointer_segs.push(move seg)
+                    p = json_skip_ws(raw, after_k)
+                    if p >= raw.len || raw[p] != ':' {
+                        fail CoreError { msg: "expected ':' in JSON object" }
+                    }
+                    p += 1u64
+                    expect_value = true
+                } else if raw[p] == '}' {
+                    p += 1u64
+                    frames.truncate(top_idx)
+                    expect_value = false
+                } else {
+                    fail CoreError { msg: "expected ',' or '}' in JSON object" }
+                }
+            } else {
+                if raw[p] == ',' {
+                    p += 1u64
+                    let idx = frames[top_idx].index
+                    frames[top_idx].index = idx + 1u64
+                    let seg = u64_to_decimal_str(idx)
+                    pointer_segs.push(move seg)
+                    expect_value = true
+                } else if raw[p] == ']' {
+                    p += 1u64
+                    frames.truncate(top_idx)
+                    expect_value = false
+                } else {
+                    fail CoreError { msg: "expected ',' or ']' in JSON array" }
+                }
+            }
+        }
+    }
+}
+
+priv fn hex_lower_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Encodes `s` as a JSON string matching Go's `encoding/json.Marshal` (`escapeHTML = true`).
+priv fn push_json_str_go_html(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_byte('"')
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c < 0x80u8 {
+            if c >= 0x20u8 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+                i += 1u64
+                continue
+            }
+            if start < i {
+                out.push_bytes(b[start..i])
+            }
+            if c == '"' {
+                out.push_bytes(b"\\\"")
+            } else if c == '\\' {
+                out.push_bytes(b"\\\\")
+            } else if c == '\n' {
+                out.push_bytes(b"\\n")
+            } else if c == '\r' {
+                out.push_bytes(b"\\r")
+            } else if c == '\t' {
+                out.push_bytes(b"\\t")
+            } else if c == '<' {
+                out.push_bytes(b"\\u003c")
+            } else if c == '>' {
+                out.push_bytes(b"\\u003e")
+            } else if c == '&' {
+                out.push_bytes(b"\\u0026")
+            } else {
+                // Control char < 0x20: Go emits \u00xx
+                out.push_bytes(b"\\u00")
+                out.push_byte(hex_lower_digit(c >> 4u8))
+                out.push_byte(hex_lower_digit(c & 0x0fu8))
+            }
+            i += 1u64
+            start = i
+        } else {
+            // Check UTF-8 U+2028 (E2 80 A8) and U+2029 (E2 80 A9) -> \u2028 / \u2029
+            if c == 0xe2u8 && i + 2u64 < b.len && b[i + 1u64] == 0x80u8
+                && (b[i + 2u64] == 0xa8u8 || b[i + 2u64] == 0xa9u8)
+            {
+                if start < i {
+                    out.push_bytes(b[start..i])
+                }
+                if b[i + 2u64] == 0xa8u8 {
+                    out.push_bytes(b"\\u2028")
+                } else {
+                    out.push_bytes(b"\\u2029")
+                }
+                i += 3u64
+                start = i
+                continue
+            }
+            let w = valid_utf8_seq_len(b, i)
+            if w > 0u64 {
+                i += w
+            } else {
+                if start < i {
+                    out.push_bytes(b[start..i])
+                }
+                let rep: [u8; 3] = [0xefu8, 0xbfu8, 0xbdu8]
+                out.push_bytes(rep)
+                i += 1u64
+                start = i
+            }
+        }
+    }
+    if start < b.len {
+        out.push_bytes(b[start..b.len])
+    }
+    out.push_byte('"')
+}
+
+/// Compacts valid JSON `raw` matching Go `encoding/json.compact(dst, src, escape=true)`
+/// (used by `json.Marshal` on `json.RawMessage`): strips whitespace outside strings and
+/// HTML-escapes `<`, `>`, `&`, U+2028, and U+2029 inside string literals.
+priv fn push_json_compact_go_html(mut out: std.bytes.Bytes, raw: [u8]) {
+    let in_str: bool = false
+    let esc: bool = false
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        let c = raw[i]
+        if in_str {
+            if esc {
+                esc = false
+                i += 1u64
+                continue
+            }
+            if c == '\\' {
+                esc = true
+                i += 1u64
+                continue
+            }
+            if c == '"' {
+                in_str = false
+                i += 1u64
+                continue
+            }
+            if c == '<' || c == '>' || c == '&' {
+                if start < i {
+                    out.push_bytes(raw[start..i])
+                }
+                if c == '<' {
+                    out.push_bytes(b"\\u003c")
+                } else if c == '>' {
+                    out.push_bytes(b"\\u003e")
+                } else {
+                    out.push_bytes(b"\\u0026")
+                }
+                i += 1u64
+                start = i
+                continue
+            }
+            if c == 0xe2u8 && i + 2u64 < raw.len && raw[i + 1u64] == 0x80u8
+                && (raw[i + 2u64] == 0xa8u8 || raw[i + 2u64] == 0xa9u8)
+            {
+                if start < i {
+                    out.push_bytes(raw[start..i])
+                }
+                if raw[i + 2u64] == 0xa8u8 {
+                    out.push_bytes(b"\\u2028")
+                } else {
+                    out.push_bytes(b"\\u2029")
+                }
+                i += 3u64
+                start = i
+                continue
+            }
+            i += 1u64
+        } else {
+            if c == '"' {
+                in_str = true
+                i += 1u64
+                continue
+            }
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+                if start < i {
+                    out.push_bytes(raw[start..i])
+                }
+                i += 1u64
+                start = i
+                continue
+            }
+            i += 1u64
+        }
+    }
+    if start < raw.len {
+        out.push_bytes(raw[start..raw.len])
+    }
+}
+
+/// Encodes tar entry metadata JSON matching Go `sources/container/content.go:167-184`.
+/// Keys are sorted alphabetically (`gname`, `linkname`, `name`, `pax`, `uname`), omitting empty fields,
+/// with `pax` keys also sorted alphabetically and HTML characters escaped like Go `encoding/json.Marshal`.
+pub fn encode_layer_entry_metadata_json(
+    name: str,
+    linkname: str,
+    uname: str,
+    gname: str,
+    pax: Map<str, str>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first: bool = true
+
+    if !gname.is_empty() {
+        out.push_str("\"gname\":")
+        push_json_str_go_html(mut out, gname)
+        first = false
+    }
+    if !linkname.is_empty() {
+        if !first {
+            out.push_byte(',')
+        }
+        out.push_str("\"linkname\":")
+        push_json_str_go_html(mut out, linkname)
+        first = false
+    }
+    if !first {
+        out.push_byte(',')
+    }
+    out.push_str("\"name\":")
+    push_json_str_go_html(mut out, name)
+
+    if pax.len() > 0u64 {
+        let ks_slice: [str] = pax.keys_view()
+        let sorted: Vec<str> = Vec.with_capacity(ks_slice.len)
+        for i in 0u64..ks_slice.len {
+            sorted.push(ks_slice[i].clone())
+        }
+        sorted.sort()
+        out.push_str(",\"pax\":{")
+        for i in 0u64..sorted.len() {
+            if i > 0u64 {
+                out.push_byte(',')
+            }
+            let k = sorted[i]
+            push_json_str_go_html(mut out, k)
+            out.push_byte(':')
+            if pax.get_view(k) is .Some(v) {
+                push_json_str_go_html(mut out, v)
+            } else {
+                out.push_str("\"\"")
+            }
+        }
+        out.push_byte('}')
+    }
+
+    if !uname.is_empty() {
+        out.push_str(",\"uname\":")
+        push_json_str_go_html(mut out, uname)
+    }
+
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}

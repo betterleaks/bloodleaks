@@ -1,0 +1,3853 @@
+namespace bl_expr
+
+@derive(std.Eq, std.Show)
+pub struct ExprError {
+    pub msg: str,
+}
+
+/// Finding and environment context exposed to Betterleaks filter expressions.
+pub struct FilterContext {
+    pub secret: str,
+    pub match_full: str,
+    pub line: str,
+    pub rule_id: str,
+    pub description: str,
+    pub confidence: str,
+    pub context: str,
+    pub captures: Map<str, str>,
+    pub entropy_str: str,
+    pub fragment_raw: str,
+    pub match_start_idx: u64,
+    pub match_end_idx: u64,
+    pub match_line_start_idx: u64,
+    pub match_line_end_idx: u64,
+    pub path: str,
+    pub attributes: Map<str, str>,
+}
+
+pub fn FilterContext.empty() -> FilterContext {
+    FilterContext {
+        secret: "",
+        match_full: "",
+        line: "",
+        rule_id: "",
+        description: "",
+        confidence: "",
+        context: "",
+        captures: Map.new<str, str>(),
+        entropy_str: "",
+        fragment_raw: "",
+        match_start_idx: 0u64,
+        match_end_idx: 0u64,
+        match_line_start_idx: 0u64,
+        match_line_end_idx: 0u64,
+        path: "",
+        attributes: Map.new<str, str>(),
+    }
+}
+
+/// Reusable per-worker runtime holding lazy tokenizer/word-dictionary instances
+/// and regex execution scratch space.
+pub struct EvalRuntime {
+    pub tok: Option<TokenCounter>,
+    pub words: Option<WordDict>,
+    pub scratch: regex.Scratch,
+}
+
+pub fn EvalRuntime.new() -> EvalRuntime {
+    EvalRuntime {
+        tok: Option.None,
+        words: Option.None,
+        scratch: regex.Scratch.new(),
+    }
+}
+
+pub fn EvalRuntime.with_loaded(move tok: TokenCounter, move words: WordDict) -> EvalRuntime {
+    EvalRuntime {
+        tok: Option.Some(move tok),
+        words: Option.Some(move words),
+        scratch: regex.Scratch.new(),
+    }
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()) }
+}
+
+pub fn EvalRuntime.ensure_tokenizer(mut rt: EvalRuntime) -> bool {
+    if rt.tok is .Some { return true }
+    let loaded: Option<TokenCounter> = try { Option.Some(TokenCounter.load_embedded()?) } catch { ExprError { .. } => Option.None }
+    match loaded {
+        .Some(c) => {
+            rt.tok = Option.Some(move c)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn EvalRuntime.ensure_words(mut rt: EvalRuntime) -> bool {
+    if rt.words is .Some { return true }
+    let loaded: Option<WordDict> = try { Option.Some(WordDict.load_embedded()?) } catch { ExprError { .. } => Option.None }
+    match loaded {
+        .Some(w) => {
+            rt.words = Option.Some(move w)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Byte-level Shannon entropy matching Go Betterleaks' `exprruntime.ShannonEntropy`.
+pub fn shannon_entropy(s: str) -> f64 {
+    let d: [u8] = s
+    let n: u64 = d.len
+    if n == 0u64 { return 0.0 }
+    let freq: [u64; 256] = [0u64; 256]
+    let i: u64 = 0u64
+    while i < n {
+        let b: u64 = d[i].to_u64()
+        freq[b] = freq[b] + 1u64
+        i = i + 1u64
+    }
+    let nf: f64 = n.to_f64()
+    let h: f64 = 0.0
+    let k: u64 = 0u64
+    while k < 256u64 {
+        let f: u64 = freq[k]
+        if f > 0u64 {
+            let p: f64 = f.to_f64() / nf
+            h = h - p * std.f64.log2(p)
+        }
+        k = k + 1u64
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Precompiled regex & case-insensitive multi-literal matchers
+// ---------------------------------------------------------------------------
+
+priv const EXPR_REGEX_OPTS: regex.CompileOptions = regex.CompileOptions {
+    unicode: false,
+    budget: regex.BudgetMode.Runtime,
+}
+
+priv enum CompiledRegex {
+    Empty,
+    Single { m: regex.Matcher },
+    Multi { ms: Vec<regex.Matcher> },
+    GuardedTeddy {
+        teddy: regex.Teddy,
+        lit_rules: Vec<Vec<u64>>,
+        guarded: Vec<regex.Matcher>,
+        always_check: Vec<regex.Matcher>,
+    },
+    GuardedSingle {
+        needle: Vec<u8>,
+        pair: regex.FastIcasePair,
+        guarded: Vec<regex.Matcher>,
+        always_check: Vec<regex.Matcher>,
+    },
+    GuardedAho {
+        aho: regex.AhoCorasick,
+        guarded: Vec<regex.Matcher>,
+        always_check: Vec<regex.Matcher>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Sound Required-Literal Extraction for `matchesAny` SIMD Pre-Filtering
+// ---------------------------------------------------------------------------
+
+priv const REQ_MAX_SET: u64 = 16u64
+
+priv struct ReqNode {
+    exact: bool,
+    zero_width: bool,
+    lits: Option<Vec<str>>,
+}
+
+priv fn req_unknown() -> ReqNode {
+    ReqNode { exact: false, zero_width: false, lits: Option.None }
+}
+
+priv fn req_zero_width() -> ReqNode {
+    ReqNode { exact: false, zero_width: true, lits: Option.None }
+}
+
+priv fn req_lit_byte(b: u8) -> ReqNode {
+    if b < 0x20u8 || b > 0x7eu8 {
+        return req_unknown()
+    }
+    let lb: u8 = std.text.ascii_lower(b)
+    let tmp: [u8; 1] = [lb]
+    let s: str = std.text.from_utf8_lossy(tmp)
+    let v: Vec<str> = Vec.with_capacity(1u64)
+    v.push(move s)
+    ReqNode { exact: true, zero_width: false, lits: Option.Some(move v) }
+}
+
+priv fn req_has_empty(xs: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].is_empty() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn req_min_len(xs: Vec<str>) -> u64 {
+    if xs.is_empty() { return 0u64 }
+    let best: u64 = xs[0].len()
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let l: u64 = xs[i].len()
+        if l < best { best = l }
+        i = i + 1u64
+    }
+    best
+}
+
+priv fn req_dedup_push(mut dst: Vec<str>, move s: str) {
+    let i: u64 = 0u64
+    while i < dst.len() {
+        if dst[i] == s { return }
+        i = i + 1u64
+    }
+    dst.push(move s)
+}
+
+priv fn req_cartesian(a: Vec<str>, b: Vec<str>) -> Option<Vec<str>> {
+    if a.is_empty() || b.is_empty() { return Option.None }
+    if a.len() > REQ_MAX_SET || b.len() > REQ_MAX_SET || a.len() * b.len() > REQ_MAX_SET {
+        return Option.None
+    }
+    let out: Vec<str> = Vec.with_capacity(a.len() * b.len())
+    let i: u64 = 0u64
+    while i < a.len() {
+        let j: u64 = 0u64
+        while j < b.len() {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a[i].len() + b[j].len())
+            buf.push_str(a[i])
+            buf.push_str(b[j])
+            let s: str = bytes_to_str_lossy(buf)
+            req_dedup_push(mut out, move s)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    Option.Some(move out)
+}
+
+@derive(Copy)
+priv struct ReLitParser {
+    d: [u8],
+    pos: u64,
+    depth: u64,
+    aborted: bool,
+}
+
+priv fn re_parse_alt(mut p: ReLitParser) -> ReqNode {
+    if p.depth > 64u64 || p.aborted {
+        p.aborted = true
+        return req_unknown()
+    }
+    let first: ReqNode = re_parse_concat(mut p)
+    if p.pos >= p.d.len || p.d[p.pos] != 124u8 { // '|'
+        return first
+    }
+    let all_exact: bool = first.exact
+    let union_opt: Option<Vec<str>> = match move first.lits {
+        .Some(v) => Option.Some(move v),
+        .None => Option.None,
+    }
+    while p.pos < p.d.len && p.d[p.pos] == 124u8 {
+        p.pos = p.pos + 1u64
+        let branch: ReqNode = re_parse_concat(mut p)
+        if !branch.exact { all_exact = false }
+        match (move union_opt, move branch.lits) {
+            (.Some(acc), .Some(bl)) => {
+                let k: u64 = 0u64
+                while k < bl.len() {
+                    req_dedup_push(mut acc, bl[k].clone())
+                    k = k + 1u64
+                }
+                if acc.len() <= REQ_MAX_SET {
+                    union_opt = Option.Some(move acc)
+                } else {
+                    union_opt = Option.None
+                    all_exact = false
+                }
+            },
+            _ => {
+                union_opt = Option.None
+                all_exact = false
+            },
+        }
+    }
+    ReqNode { exact: all_exact, zero_width: false, lits: move union_opt }
+}
+
+priv fn re_parse_concat(mut p: ReLitParser) -> ReqNode {
+    let items: Vec<ReqNode> = Vec.new()
+    while p.pos < p.d.len && !p.aborted {
+        let b: u8 = p.d[p.pos]
+        if b == 41u8 || b == 124u8 { // ')' or '|'
+            break
+        }
+        let atom: ReqNode = re_parse_atom(mut p)
+        let quantified: ReqNode = re_apply_quantifiers(mut p, move atom)
+        if !quantified.zero_width {
+            items.push(move quantified)
+        }
+    }
+    if items.is_empty() {
+        let v: Vec<str> = Vec.with_capacity(1u64)
+        v.push("")
+        return ReqNode { exact: true, zero_width: false, lits: Option.Some(move v) }
+    }
+
+    // Merge consecutive exact runs while cartesian product stays <= REQ_MAX_SET.
+    let merged: Vec<ReqNode> = Vec.with_capacity(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        let cur_exact: bool = items[i].exact
+        let cur_lits: Option<Vec<str>> = match items[i].lits {
+            .Some(v) => Option.Some(v.clone()),
+            .None => Option.None,
+        }
+        let merged_into_prev: bool = false
+        if cur_exact && !merged.is_empty() {
+            let last_idx: u64 = merged.len() - 1u64
+            if merged[last_idx].exact {
+                if merged[last_idx].lits is .Some(prev_l) && cur_lits is .Some(cur_l) {
+                    if req_cartesian(prev_l, cur_l) is .Some(prod) {
+                        merged[last_idx].lits = Option.Some(move prod)
+                        merged_into_prev = true
+                    }
+                }
+            }
+        }
+        if !merged_into_prev {
+            merged.push(ReqNode { exact: cur_exact, zero_width: false, lits: move cur_lits })
+        }
+        i = i + 1u64
+    }
+
+    if merged.len() == 1u64 {
+        let only_exact: bool = merged[0].exact
+        let only_lits: Option<Vec<str>> = match merged[0].lits {
+            .Some(v) => Option.Some(v.clone()),
+            .None => Option.None,
+        }
+        return ReqNode { exact: only_exact, zero_width: false, lits: move only_lits }
+    }
+
+    // Pick the single strongest required literal set across the sequence.
+    let best_idx: u64 = std.u64.MAX
+    let best_min_len: u64 = 0u64
+    let best_count: u64 = std.u64.MAX
+    let k: u64 = 0u64
+    while k < merged.len() {
+        if merged[k].lits is .Some(xs) {
+            if !xs.is_empty() && !req_has_empty(xs) {
+                let ml: u64 = req_min_len(xs)
+                let cnt: u64 = xs.len()
+                if ml > best_min_len || (ml == best_min_len && cnt < best_count) {
+                    best_min_len = ml
+                    best_count = cnt
+                    best_idx = k
+                }
+            }
+        }
+        k = k + 1u64
+    }
+    if best_idx == std.u64.MAX {
+        return req_unknown()
+    }
+    let chosen: Vec<str> = match merged[best_idx].lits {
+        .Some(v) => v.clone(),
+        .None => return req_unknown(),
+    }
+    ReqNode { exact: false, zero_width: false, lits: Option.Some(move chosen) }
+}
+
+priv fn re_parse_char_class(mut p: ReLitParser) -> ReqNode {
+    // Assumes p.d[p.pos] == '['
+    p.pos = p.pos + 1u64
+    let n: u64 = p.d.len
+    let negated: bool = p.pos < n && p.d[p.pos] == 94u8 // '^'
+    if negated { p.pos = p.pos + 1u64 }
+    let start_pos: u64 = p.pos
+    let simple: bool = !negated
+    let chars: Vec<str> = Vec.new()
+
+    while p.pos < n {
+        let c: u8 = p.d[p.pos]
+        if c == 93u8 && p.pos > start_pos { // ']'
+            p.pos = p.pos + 1u64
+            if simple && !chars.is_empty() && chars.len() <= 4u64 {
+                return ReqNode { exact: true, zero_width: false, lits: Option.Some(move chars) }
+            }
+            return req_unknown()
+        }
+        if c == 91u8 && p.pos + 1u64 < n && p.d[p.pos + 1u64] == 58u8 { // POSIX [:...:]
+            simple = false
+            p.pos = p.pos + 2u64
+            while p.pos + 1u64 < n {
+                if p.d[p.pos] == 58u8 && p.d[p.pos + 1u64] == 93u8 {
+                    p.pos = p.pos + 2u64
+                    break
+                }
+                p.pos = p.pos + 1u64
+            }
+            continue
+        }
+        if c == 92u8 { // '\\'
+            simple = false
+            p.pos = p.pos + 1u64
+            if p.pos < n { p.pos = p.pos + 1u64 }
+            continue
+        }
+        if c == 45u8 && p.pos > start_pos && p.pos + 1u64 < n && p.d[p.pos + 1u64] != 93u8 {
+            // Range like a-z
+            simple = false
+            p.pos = p.pos + 1u64
+            continue
+        }
+        if simple {
+            if c < 0x20u8 || c > 0x7eu8 || chars.len() >= 4u64 {
+                simple = false
+            } else {
+                let lb: u8 = std.text.ascii_lower(c)
+                let tmp: [u8; 1] = [lb]
+                req_dedup_push(mut chars, std.text.from_utf8_lossy(tmp))
+            }
+        }
+        p.pos = p.pos + 1u64
+    }
+    p.aborted = true
+    req_unknown()
+}
+
+priv fn re_parse_escape(mut p: ReLitParser) -> ReqNode {
+    // Assumes p.d[p.pos] == '\\'
+    p.pos = p.pos + 1u64
+    let n: u64 = p.d.len
+    if p.pos >= n {
+        p.aborted = true
+        return req_unknown()
+    }
+    let esc: u8 = p.d[p.pos]
+    p.pos = p.pos + 1u64
+    if esc == 81u8 { // \Q ... \E
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ok: bool = true
+        while p.pos < n {
+            if p.d[p.pos] == 92u8 && p.pos + 1u64 < n && p.d[p.pos + 1u64] == 69u8 {
+                p.pos = p.pos + 2u64
+                break
+            }
+            let c: u8 = p.d[p.pos]
+            if c < 0x20u8 || c > 0x7eu8 { ok = false } else { buf.push_byte(std.text.ascii_lower(c)) }
+            p.pos = p.pos + 1u64
+        }
+        if !ok || buf.len() == 0u64 { return req_unknown() }
+        let v: Vec<str> = Vec.with_capacity(1u64)
+        v.push(bytes_to_str_lossy(buf))
+        return ReqNode { exact: true, zero_width: false, lits: Option.Some(move v) }
+    }
+    if (esc == 112u8 || esc == 80u8 || esc == 120u8) && p.pos < n && p.d[p.pos] == 123u8 {
+        while p.pos < n {
+            let cb: u8 = p.d[p.pos]
+            p.pos = p.pos + 1u64
+            if cb == 125u8 { break }
+        }
+        return req_unknown()
+    }
+    if esc == 120u8 && p.pos + 2u64 <= n {
+        let h1: u64 = hex_val(p.d[p.pos])
+        let h2: u64 = hex_val(p.d[p.pos + 1u64])
+        if h1 < 16u64 && h2 < 16u64 {
+            p.pos = p.pos + 2u64
+            let bv: u8 = ((h1 << 4u64) | h2).to_u8()
+            return req_lit_byte(bv)
+        }
+        return req_unknown()
+    }
+    // Character classes, anchors, control escapes, digits -> Unknown
+    if (esc >= 65u8 && esc <= 90u8) || (esc >= 97u8 && esc <= 122u8) || (esc >= 48u8 && esc <= 57u8) {
+        return req_unknown()
+    }
+    req_lit_byte(esc)
+}
+
+priv fn re_parse_atom(mut p: ReLitParser) -> ReqNode {
+    let n: u64 = p.d.len
+    if p.pos >= n { return req_unknown() }
+    let b: u8 = p.d[p.pos]
+    if b == 92u8 { // '\\'
+        return re_parse_escape(mut p)
+    }
+    if b == 91u8 { // '['
+        return re_parse_char_class(mut p)
+    }
+    if b == 46u8 || b == 94u8 || b == 36u8 { // '.', '^', '$'
+        p.pos = p.pos + 1u64
+        return req_unknown()
+    }
+    if b == 40u8 { // '('
+        p.pos = p.pos + 1u64
+        p.depth = p.depth + 1u64
+        if p.pos < n && p.d[p.pos] == 63u8 { // '(?'
+            p.pos = p.pos + 1u64
+            if p.pos < n && p.d[p.pos] == 80u8 && p.pos + 1u64 < n && p.d[p.pos + 1u64] == 60u8 {
+                // (?P<name>...)
+                p.pos = p.pos + 2u64
+                while p.pos < n && p.d[p.pos] != 62u8 {
+                    p.pos = p.pos + 1u64
+                }
+                if p.pos < n { p.pos = p.pos + 1u64 }
+            } else {
+                // Flags [imsU-]+ followed by ')' or ':'
+                while p.pos < n {
+                    let fc: u8 = p.d[p.pos]
+                    if fc == 105u8 || fc == 109u8 || fc == 115u8 || fc == 85u8 || fc == 45u8 {
+                        p.pos = p.pos + 1u64
+                    } else {
+                        break
+                    }
+                }
+                if p.pos < n && p.d[p.pos] == 41u8 { // standalone flag (?i)
+                    p.pos = p.pos + 1u64
+                    p.depth = p.depth - 1u64
+                    return req_zero_width()
+                }
+                if p.pos < n && p.d[p.pos] == 58u8 { // ':'
+                    p.pos = p.pos + 1u64
+                } else {
+                    p.aborted = true
+                    p.depth = p.depth - 1u64
+                    return req_unknown()
+                }
+            }
+        }
+        let inner: ReqNode = re_parse_alt(mut p)
+        if p.pos < n && p.d[p.pos] == 41u8 {
+            p.pos = p.pos + 1u64
+        } else {
+            p.aborted = true
+        }
+        p.depth = p.depth - 1u64
+        return inner
+    }
+    p.pos = p.pos + 1u64
+    req_lit_byte(b)
+}
+
+priv fn re_parse_uint(d: [u8], mut pos: u64) -> (u64, bool) {
+    let start: u64 = pos
+    let val: u64 = 0u64
+    while pos < d.len && d[pos] >= 48u8 && d[pos] <= 57u8 {
+        if val < 1_000_000u64 {
+            val = val * 10u64 + (d[pos] - 48u8).to_u64()
+        }
+        pos = pos + 1u64
+    }
+    (val, pos > start)
+}
+
+priv fn re_apply_quantifiers(mut p: ReLitParser, move node: ReqNode) -> ReqNode {
+    let cur: ReqNode = move node
+    let n: u64 = p.d.len
+    while p.pos < n {
+        let q: u8 = p.d[p.pos]
+        if q == 42u8 { // '*'
+            p.pos = p.pos + 1u64
+            if p.pos < n && p.d[p.pos] == 63u8 { p.pos = p.pos + 1u64 }
+            cur = req_unknown()
+            continue
+        }
+        if q == 63u8 { // '?'
+            p.pos = p.pos + 1u64
+            if p.pos < n && p.d[p.pos] == 63u8 { p.pos = p.pos + 1u64 }
+            if cur.exact {
+                if move cur.lits is .Some(xs) {
+                    if xs.len() + 1u64 <= 4u64 {
+                        req_dedup_push(mut xs, "")
+                        cur = ReqNode { exact: true, zero_width: false, lits: Option.Some(move xs) }
+                        continue
+                    }
+                }
+            }
+            cur = req_unknown()
+            continue
+        }
+        if q == 43u8 { // '+'
+            p.pos = p.pos + 1u64
+            if p.pos < n && p.d[p.pos] == 63u8 { p.pos = p.pos + 1u64 }
+            cur = match move cur.lits {
+                .Some(xs) => if !xs.is_empty() && !req_has_empty(xs) {
+                    ReqNode { exact: false, zero_width: false, lits: Option.Some(move xs) }
+                } else {
+                    req_unknown()
+                },
+                .None => req_unknown(),
+            }
+            continue
+        }
+        if q == 123u8 && is_re2_quantifier_brace(p.d, p.pos) {
+            p.pos = p.pos + 1u64
+            let (min_q, _) = re_parse_uint(p.d, mut p.pos)
+            let max_q: u64 = min_q
+            let has_max: bool = true
+            if p.pos < n && p.d[p.pos] == 44u8 {
+                p.pos = p.pos + 1u64
+                if p.pos < n && p.d[p.pos] == 125u8 {
+                    has_max = false
+                } else {
+                    let (mx, _) = re_parse_uint(p.d, mut p.pos)
+                    max_q = mx
+                }
+            }
+            if p.pos < n && p.d[p.pos] == 125u8 { p.pos = p.pos + 1u64 }
+            if p.pos < n && p.d[p.pos] == 63u8 { p.pos = p.pos + 1u64 }
+            if min_q == 0u64 {
+                if has_max && max_q == 0u64 {
+                    cur = req_zero_width()
+                } else if has_max && max_q == 1u64 && cur.exact {
+                    if move cur.lits is .Some(xs) {
+                        if xs.len() + 1u64 <= 4u64 {
+                            req_dedup_push(mut xs, "")
+                            cur = ReqNode { exact: true, zero_width: false, lits: Option.Some(move xs) }
+                            continue
+                        }
+                    }
+                    cur = req_unknown()
+                } else {
+                    cur = req_unknown()
+                }
+            } else if has_max && min_q == 1u64 && max_q == 1u64 {
+                // {1} leaves node unchanged
+            } else {
+                cur = match move cur.lits {
+                    .Some(xs) => if !xs.is_empty() && !req_has_empty(xs) {
+                        ReqNode { exact: false, zero_width: false, lits: Option.Some(move xs) }
+                    } else {
+                        req_unknown()
+                    },
+                    .None => req_unknown(),
+                }
+            }
+            continue
+        }
+        break
+    }
+    cur
+}
+
+priv fn extract_required_literals(pattern: str) -> Option<Vec<str>> {
+    let p: ReLitParser = ReLitParser { d: pattern, pos: 0u64, depth: 0u64, aborted: false }
+    let root: ReqNode = re_parse_alt(mut p)
+    if p.aborted || p.pos != p.d.len {
+        return Option.None
+    }
+    let .Some(xs) = move root.lits else { return Option.None }
+    if xs.is_empty() || req_has_empty(xs) || req_min_len(xs) < 2u64 {
+        return Option.None
+    }
+    // Remove within-pattern superstrings so a shorter required literal covers longer ones.
+    let kept: Vec<str> = Vec.with_capacity(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let cand: str = xs[i]
+        let subsumed: bool = false
+        let j: u64 = 0u64
+        while j < xs.len() {
+            if j != i && xs[j].len() <= cand.len() && cand.contains(xs[j]) {
+                if xs[j].len() < cand.len() || j < i {
+                    subsumed = true
+                    break
+                }
+            }
+            j = j + 1u64
+        }
+        if !subsumed {
+            kept.push(cand.clone())
+        }
+        i = i + 1u64
+    }
+    if kept.is_empty() { Option.None } else { Option.Some(move kept) }
+}
+
+priv fn push_u64_unique(mut v: Vec<u64>, x: u64) {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == x { return }
+        i = i + 1u64
+    }
+    v.push(x)
+}
+
+priv fn is_re2_quantifier_brace(d: [u8], pos: u64) -> bool {
+    // Matches `{[0-9]+(?:,[0-9]*)?}` starting at `d[pos] == '{'`.
+    let n: u64 = d.len
+    let i: u64 = pos + 1u64
+    let d1: u64 = 0u64
+    while i < n && d[i] >= 48u8 && d[i] <= 57u8 {
+        d1 = d1 + 1u64
+        i = i + 1u64
+    }
+    if d1 == 0u64 || i >= n { return false }
+    if d[i] == 125u8 { return true } // '}'
+    if d[i] != 44u8 { return false } // ','
+    i = i + 1u64
+    while i < n && d[i] >= 48u8 && d[i] <= 57u8 {
+        i = i + 1u64
+    }
+    i < n && d[i] == 125u8
+}
+
+/// Normalizes Go/RE2 regex syntax for Blood's `regex` engine: outside character classes and
+/// `\p{...}` / `\P{...}` / `\x{...}` / `\Q...\E`, RE2 treats any unescaped `{` that does not
+/// begin a `{m}`, `{m,}`, or `{m,n}` quantifier as a literal `{`.
+priv fn normalize_re2_pattern(pattern: str) -> str {
+    let d: [u8] = pattern
+    let n: u64 = d.len
+    if std.bytes.find_byte(d, 0u64, n, 123u8) >= n {
+        return pattern.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    let in_class: bool = false
+    let class_start: u64 = 0u64
+    while i < n {
+        let b: u8 = d[i]
+        if b == 92u8 && i + 1u64 < n { // '\\'
+            let next: u8 = d[i + 1u64]
+            if next == 81u8 { // \Q ... \E literal quote
+                out.push_byte(92u8)
+                out.push_byte(81u8)
+                i = i + 2u64
+                while i < n {
+                    if d[i] == 92u8 && i + 1u64 < n && d[i + 1u64] == 69u8 {
+                        out.push_byte(92u8)
+                        out.push_byte(69u8)
+                        i = i + 2u64
+                        break
+                    }
+                    out.push_byte(d[i])
+                    i = i + 1u64
+                }
+                continue
+            }
+            out.push_byte(92u8)
+            out.push_byte(next)
+            i = i + 2u64
+            if (next == 112u8 || next == 80u8 || next == 120u8) && i < n && d[i] == 123u8 {
+                // \p{...}, \P{...}, \x{...}
+                while i < n {
+                    let cb: u8 = d[i]
+                    out.push_byte(cb)
+                    i = i + 1u64
+                    if cb == 125u8 { break }
+                }
+            }
+            continue
+        }
+        if in_class {
+            if b == 91u8 && i + 1u64 < n && d[i + 1u64] == 58u8 { // POSIX [:...:]
+                out.push_byte(91u8)
+                out.push_byte(58u8)
+                i = i + 2u64
+                while i < n {
+                    if d[i] == 58u8 && i + 1u64 < n && d[i + 1u64] == 93u8 {
+                        out.push_byte(58u8)
+                        out.push_byte(93u8)
+                        i = i + 2u64
+                        break
+                    }
+                    out.push_byte(d[i])
+                    i = i + 1u64
+                }
+                continue
+            }
+            out.push_byte(b)
+            let is_first_after_open: bool = i == class_start
+                || (i == class_start + 1u64 && d[class_start] == 94u8)
+            if b == 93u8 && !is_first_after_open {
+                in_class = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 91u8 { // '['
+            in_class = true
+            class_start = i + 1u64
+            out.push_byte(91u8)
+            i = i + 1u64
+            continue
+        }
+        if b == 123u8 && !is_re2_quantifier_brace(d, i) {
+            out.push_byte(92u8)
+            out.push_byte(123u8)
+            i = i + 1u64
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn compile_single_regex(pattern: str) -> regex.Matcher fails { ExprError } {
+    let norm: str = normalize_re2_pattern(pattern)
+    try {
+        regex.Matcher.compile(norm, EXPR_REGEX_OPTS)?
+    } catch {
+        regex.Refused { why, .. } => fail ExprError { msg: "invalid regex '$pattern': $why" },
+    }
+}
+
+priv fn compile_joined_regex(patterns: Vec<str>) -> CompiledRegex fails { ExprError } {
+    let n: u64 = patterns.len()
+    if n == 0u64 { return CompiledRegex.Empty }
+    if n == 1u64 {
+        let m: regex.Matcher = compile_single_regex(patterns[0])?
+        return CompiledRegex.Single { m: move m }
+    }
+
+    // Compile each pattern individually and extract sound required ASCII literals.
+    // Every pattern is compiled up front so syntax errors are always reported accurately.
+    let guarded: Vec<regex.Matcher> = Vec.new()
+    let always_check: Vec<regex.Matcher> = Vec.new()
+    let raw_lits: Vec<str> = Vec.new()
+    let raw_lit_rules: Vec<Vec<u64>> = Vec.new()
+
+    let pi: u64 = 0u64
+    while pi < n {
+        let m: regex.Matcher = compile_single_regex(patterns[pi])?
+        if extract_required_literals(patterns[pi]) is .Some(lits) {
+            let g_idx: u64 = guarded.len()
+            guarded.push(move m)
+            let li: u64 = 0u64
+            while li < lits.len() {
+                let lit: str = lits[li]
+                let found_idx: u64 = std.u64.MAX
+                let ri: u64 = 0u64
+                while ri < raw_lits.len() {
+                    if raw_lits[ri] == lit {
+                        found_idx = ri
+                        break
+                    }
+                    ri = ri + 1u64
+                }
+                if found_idx == std.u64.MAX {
+                    raw_lits.push(lit.clone())
+                    let rs: Vec<u64> = Vec.with_capacity(1u64)
+                    rs.push(g_idx)
+                    raw_lit_rules.push(move rs)
+                } else {
+                    push_u64_unique(mut raw_lit_rules[found_idx], g_idx)
+                }
+                li = li + 1u64
+            }
+        } else {
+            always_check.push(move m)
+        }
+        pi = pi + 1u64
+    }
+
+    // Build a substring antichain over `raw_lits` (ordered by length ascending) so no literal in
+    // Teddy is a prefix/substring of another; any dropped superstring merges its rule indices into
+    // the shorter covering literal.
+    if !raw_lits.is_empty() {
+        let order: Vec<u64> = Vec.with_capacity(raw_lits.len())
+        let oi: u64 = 0u64
+        while oi < raw_lits.len() {
+            order.push(oi)
+            oi = oi + 1u64
+        }
+        // Simple insertion sort by (len ASC, index ASC) — tiny list (typically <= 64).
+        let si: u64 = 1u64
+        while si < order.len() {
+            let key_idx: u64 = order[si]
+            let key_len: u64 = raw_lits[key_idx].len()
+            let sj: u64 = si
+            while sj > 0u64 && raw_lits[order[sj - 1u64]].len() > key_len {
+                order[sj] = order[sj - 1u64]
+                sj = sj - 1u64
+            }
+            order[sj] = key_idx
+            si = si + 1u64
+        }
+
+        let anti_lits: Vec<str> = Vec.new()
+        let anti_rules: Vec<Vec<u64>> = Vec.new()
+        let ai: u64 = 0u64
+        while ai < order.len() {
+            let idx: u64 = order[ai]
+            let lit: str = raw_lits[idx]
+            let covered_by: u64 = std.u64.MAX
+            let ci: u64 = 0u64
+            while ci < anti_lits.len() {
+                if lit.contains(anti_lits[ci]) {
+                    covered_by = ci
+                    break
+                }
+                ci = ci + 1u64
+            }
+            if covered_by != std.u64.MAX {
+                let k: u64 = 0u64
+                while k < raw_lit_rules[idx].len() {
+                    push_u64_unique(mut anti_rules[covered_by], raw_lit_rules[idx][k])
+                    k = k + 1u64
+                }
+            } else {
+                anti_lits.push(lit.clone())
+                anti_rules.push(raw_lit_rules[idx].clone())
+            }
+            ai = ai + 1u64
+        }
+
+        if anti_lits.len() >= 2u64 && anti_lits.len() <= 64u64 {
+            if regex.Teddy.from_strs(anti_lits.view_of(), true) is .Some(td) {
+                return CompiledRegex.GuardedTeddy {
+                    teddy: move td,
+                    lit_rules: move anti_rules,
+                    guarded: move guarded,
+                    always_check: move always_check,
+                }
+            }
+        } else if anti_lits.len() == 1u64 {
+            let d: [u8] = anti_lits[0]
+            let needle: Vec<u8> = Vec.with_capacity(d.len)
+            let k: u64 = 0u64
+            while k < d.len {
+                needle.push(std.text.ascii_lower(d[k]))
+                k = k + 1u64
+            }
+            let pair: regex.FastIcasePair = regex.fast_icase_pair_new(needle.view_of())
+            return CompiledRegex.GuardedSingle {
+                needle: move needle,
+                pair,
+                guarded: move guarded,
+                always_check: move always_check,
+            }
+        } else if anti_lits.len() > 64u64 {
+            if regex.aho_build_fold(anti_lits, true) is .Some(ac) {
+                return CompiledRegex.GuardedAho {
+                    aho: move ac,
+                    guarded: move guarded,
+                    always_check: move always_check,
+                }
+            }
+        }
+    }
+
+    // Fallback: join all patterns if no guarded prefilter applied.
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { joined.push_byte(124u8) } // '|'
+        joined.push_str("(?:")
+        joined.push_str(normalize_re2_pattern(patterns[i]))
+        joined.push_byte(41u8) // ')'
+        i = i + 1u64
+    }
+    let joined_str: str = try { joined.to_str()? } catch { std.Malformed { .. } => fail ExprError { msg: "invalid UTF-8 in regex patterns" } }
+    let compiled_opt: Option<regex.Matcher> = try { Option.Some(regex.Matcher.compile(joined_str, EXPR_REGEX_OPTS)?) } catch { regex.Refused { .. } => Option.None }
+    match compiled_opt {
+        .Some(m) => CompiledRegex.Single { m: move m },
+        .None => {
+            let ms: Vec<regex.Matcher> = Vec.with_capacity(guarded.len() + always_check.len())
+            for gm in move guarded { ms.push(move gm) }
+            for am in move always_check { ms.push(move am) }
+            CompiledRegex.Multi { ms: move ms }
+        },
+    }
+}
+
+priv fn compiled_regex_is_match(re: CompiledRegex, s: str, mut scratch: regex.Scratch) -> bool {
+    match re {
+        CompiledRegex.Empty => false,
+        CompiledRegex.Single { m } => m.is_match_bytes_at_scratch(s, 0u64, mut scratch),
+        CompiledRegex.Multi { ms } => {
+            let i: u64 = 0u64
+            while i < ms.len() {
+                if ms[i].is_match_bytes_at_scratch(s, 0u64, mut scratch) {
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        },
+        CompiledRegex.GuardedTeddy { teddy, lit_rules, guarded, always_check } => {
+            let hay: [u8] = s
+            let pos: u64 = 0u64
+            let checked_mask: u64 = 0u64
+            let checked_extra: Vec<bool> = Vec.new()
+            while pos < hay.len {
+                match teddy.find_at(hay, pos) {
+                    .Some(mm) => {
+                        let rules = lit_rules[mm.pattern]
+                        let k: u64 = 0u64
+                        while k < rules.len() {
+                            let ridx: u64 = rules[k]
+                            let already: bool = if ridx < 64u64 {
+                                (checked_mask & (1u64 << ridx)) != 0u64
+                            } else {
+                                if checked_extra.is_empty() {
+                                    false
+                                } else {
+                                    checked_extra[ridx - 64u64]
+                                }
+                            }
+                            if !already {
+                                if ridx < 64u64 {
+                                    checked_mask = checked_mask | (1u64 << ridx)
+                                } else {
+                                    if checked_extra.is_empty() {
+                                        let extra_len: u64 = guarded.len() - 64u64
+                                        let ei: u64 = 0u64
+                                        while ei < extra_len {
+                                            checked_extra.push(false)
+                                            ei = ei + 1u64
+                                        }
+                                    }
+                                    checked_extra[ridx - 64u64] = true
+                                }
+                                if guarded[ridx].is_match_bytes_at_scratch(hay, 0u64, mut scratch) {
+                                    return true
+                                }
+                            }
+                            k = k + 1u64
+                        }
+                        pos = mm.lo + 1u64
+                    },
+                    .None => break,
+                }
+            }
+            let ai: u64 = 0u64
+            while ai < always_check.len() {
+                if always_check[ai].is_match_bytes_at_scratch(hay, 0u64, mut scratch) {
+                    return true
+                }
+                ai = ai + 1u64
+            }
+            false
+        },
+        CompiledRegex.GuardedSingle { needle, pair, guarded, always_check } => {
+            let hay: [u8] = s
+            let nlen: u64 = needle.len()
+            if hay.len >= nlen {
+                let starts: u64 = hay.len - nlen + 1u64
+                if regex.fast_icase_find_from(hay, 0u64, starts, needle.view_of(), pair) < starts {
+                    let gi: u64 = 0u64
+                    while gi < guarded.len() {
+                        if guarded[gi].is_match_bytes_at_scratch(hay, 0u64, mut scratch) {
+                            return true
+                        }
+                        gi = gi + 1u64
+                    }
+                }
+            }
+            let ai: u64 = 0u64
+            while ai < always_check.len() {
+                if always_check[ai].is_match_bytes_at_scratch(hay, 0u64, mut scratch) {
+                    return true
+                }
+                ai = ai + 1u64
+            }
+            false
+        },
+        CompiledRegex.GuardedAho { aho, guarded, always_check } => {
+            let hay: [u8] = s
+            if aho.find_bytes_at(hay, 0u64) is .Some {
+                let gi: u64 = 0u64
+                while gi < guarded.len() {
+                    if guarded[gi].is_match_bytes_at_scratch(hay, 0u64, mut scratch) {
+                        return true
+                    }
+                    gi = gi + 1u64
+                }
+            }
+            let ai: u64 = 0u64
+            while ai < always_check.len() {
+                if always_check[ai].is_match_bytes_at_scratch(hay, 0u64, mut scratch) {
+                    return true
+                }
+                ai = ai + 1u64
+            }
+            false
+        },
+    }
+}
+
+priv fn compiled_regex_find(re: CompiledRegex, s: str, mut scratch: regex.Scratch) -> str {
+    match re {
+        CompiledRegex.Empty => "",
+        CompiledRegex.Single { m } => {
+            match m.find_bytes_at_scratch(s, 0u64, mut scratch) {
+                .Some(sp) => slice_str_bytes(s, sp.lo, sp.hi),
+                .None => "",
+            }
+        },
+        CompiledRegex.Multi { ms } => {
+            let best_lo: u64 = std.u64.MAX
+            let best_hi: u64 = 0u64
+            let i: u64 = 0u64
+            while i < ms.len() {
+                if ms[i].find_bytes_at_scratch(s, 0u64, mut scratch) is .Some(sp) {
+                    if sp.lo < best_lo {
+                        best_lo = sp.lo
+                        best_hi = sp.hi
+                    }
+                }
+                i = i + 1u64
+            }
+            if best_lo == std.u64.MAX { "" } else { slice_str_bytes(s, best_lo, best_hi) }
+        },
+        _ => "",
+    }
+}
+
+priv enum IcaseMultiMatcher {
+    AlwaysFalse,
+    AlwaysTrue,
+    Single { needle: Vec<u8>, pair: regex.FastIcasePair },
+    MultiTeddy { teddy: regex.Teddy },
+    MultiAho { aho: regex.AhoCorasick },
+    Fallback { needles: Vec<str> },
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    let d: [u8] = s
+    std.bytes.is_ascii(d)
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let d: [u8] = s
+    let n: u64 = d.len
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = d[i]
+        if b >= 65u8 && b <= 90u8 {
+            changed = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !changed { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        out.push_byte(std.text.ascii_lower(d[j]))
+        j = j + 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let d: [u8] = s
+    let n: u64 = d.len
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = d[i]
+        if b >= 97u8 && b <= 122u8 {
+            changed = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !changed { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        out.push_byte(std.text.ascii_upper(d[j]))
+        j = j + 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn compile_icase_multi(terms: Vec<str>) -> IcaseMultiMatcher {
+    let n: u64 = terms.len()
+    if n == 0u64 { return IcaseMultiMatcher.AlwaysFalse }
+    let all_ascii: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        if terms[i].is_empty() { return IcaseMultiMatcher.AlwaysTrue }
+        if !is_ascii_str(terms[i]) { all_ascii = false }
+        i = i + 1u64
+    }
+    if all_ascii {
+        if n == 1u64 {
+            let d: [u8] = terms[0]
+            let needle: Vec<u8> = Vec.with_capacity(d.len)
+            let k: u64 = 0u64
+            while k < d.len {
+                needle.push(std.text.ascii_lower(d[k]))
+                k = k + 1u64
+            }
+            let pair: regex.FastIcasePair = regex.fast_icase_pair_new(needle.view_of())
+            return IcaseMultiMatcher.Single { needle: move needle, pair }
+        }
+        if n <= 64u64 {
+            if regex.Teddy.from_strs(terms.view_of(), true) is .Some(td) {
+                return IcaseMultiMatcher.MultiTeddy { teddy: move td }
+            }
+        }
+        if regex.aho_build_fold(terms, true) is .Some(ac) {
+            return IcaseMultiMatcher.MultiAho { aho: move ac }
+        }
+    }
+    let lowered: Vec<str> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        lowered.push(ascii_lower_str(terms[k]))
+        k = k + 1u64
+    }
+    IcaseMultiMatcher.Fallback { needles: move lowered }
+}
+
+priv fn icase_multi_contains(m: IcaseMultiMatcher, text: str) -> bool {
+    match m {
+        IcaseMultiMatcher.AlwaysFalse => false,
+        IcaseMultiMatcher.AlwaysTrue => true,
+        IcaseMultiMatcher.Single { needle, pair } => {
+            let hay: [u8] = text
+            let nlen: u64 = needle.len()
+            if hay.len < nlen { return false }
+            let starts: u64 = hay.len - nlen + 1u64
+            regex.fast_icase_find_from(hay, 0u64, starts, needle.view_of(), pair) < starts
+        },
+        IcaseMultiMatcher.MultiTeddy { teddy } => teddy.is_match(text),
+        IcaseMultiMatcher.MultiAho { aho } => aho.find_bytes_at(text, 0u64) is .Some,
+        IcaseMultiMatcher.Fallback { needles } => {
+            let hay_l: str = ascii_lower_str(text)
+            let i: u64 = 0u64
+            while i < needles.len() {
+                if hay_l.contains(needles[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv enum TokKind {
+    Eof,
+    Int,
+    Float,
+    Str,
+    Bool,
+    Nil,
+    Ident,
+    Hash,
+    HashAcc,
+    HashIndex,
+    Let,
+    Contains,
+    StartsWith,
+    EndsWith,
+    Matches,
+    In,
+    And,
+    Or,
+    Not,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Semi,
+    Dot,
+    QuestionDot,
+    QuestionQuestion,
+    Colon,
+    Question,
+    Assign,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+    Bang,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+}
+
+priv struct Token {
+    priv kind: TokKind,
+    priv text: str,
+    priv int_val: i64,
+    priv float_val: f64,
+    priv bool_val: bool,
+    priv pos: u64,
+}
+
+priv fn tok_simple(kind: TokKind, text: str, pos: u64) -> Token {
+    Token { kind, text: text.clone(), int_val: 0i64, float_val: 0.0, bool_val: false, pos }
+}
+
+@inline
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+@inline
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+priv fn hex_val(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_u64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_u64() }
+    255u64
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) fails { ExprError } {
+    let tmp: [u8; 4] = [0u8; 4]
+    let w: u64 = try {
+        std.bytes.encode_utf8_at(mut tmp, 0u64, cp)?
+    } catch {
+        std.Malformed { .. } => fail ExprError { msg: "invalid unicode escape in string literal" },
+    }
+    out.push_bytes(tmp[0u64..w])
+}
+
+priv fn parse_hex_digits(d: [u8], pos: u64, count: u64) -> u64 fails { ExprError } {
+    if pos + count > d.len {
+        fail ExprError { msg: "truncated hex escape in string literal" }
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let hv: u64 = hex_val(d[pos + i])
+        if hv >= 16u64 {
+            fail ExprError { msg: "invalid hex digit in string escape" }
+        }
+        val = (val << 4u64) | hv
+        i = i + 1u64
+    }
+    val
+}
+
+priv fn lex_quoted_str(d: [u8], mut pos: u64, quote: u8) -> str fails { ExprError } {
+    let n: u64 = d.len
+    pos = pos + 1u64 // skip opening quote
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while pos < n {
+        let b: u8 = d[pos]
+        if b == quote {
+            pos = pos + 1u64
+            return bytes_to_str_lossy(out)
+        }
+        if b == 92u8 { // '\\'
+            pos = pos + 1u64
+            if pos >= n {
+                fail ExprError { msg: "unterminated escape in string literal" }
+            }
+            let esc: u8 = d[pos]
+            pos = pos + 1u64
+            if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 39u8 { out.push_byte(39u8) }
+            else if esc == 110u8 { out.push_byte(10u8) } // \n
+            else if esc == 114u8 { out.push_byte(13u8) } // \r
+            else if esc == 116u8 { out.push_byte(9u8) }  // \t
+            else if esc == 98u8 { out.push_byte(8u8) }   // \b
+            else if esc == 102u8 { out.push_byte(12u8) } // \f
+            else if esc == 118u8 { out.push_byte(11u8) } // \v
+            else if esc == 97u8 { out.push_byte(7u8) }   // \a
+            else if esc == 48u8 { out.push_byte(0u8) }   // \0
+            else if esc == 47u8 { out.push_byte(47u8) }  // \/
+            else if esc == 120u8 { // \xHH
+                let byte_val: u64 = parse_hex_digits(d, pos, 2u64)?
+                pos = pos + 2u64
+                out.push_byte(byte_val.to_u8())
+            } else if esc == 117u8 { // \uHHHH
+                let cp: u64 = parse_hex_digits(d, pos, 4u64)?
+                pos = pos + 4u64
+                push_utf8_scalar(mut out, cp.to_u32())?
+            } else if esc == 85u8 { // \UHHHHHHHH
+                let cp: u64 = parse_hex_digits(d, pos, 8u64)?
+                pos = pos + 8u64
+                push_utf8_scalar(mut out, cp.to_u32())?
+            } else {
+                fail ExprError { msg: "unknown escape sequence in string literal" }
+            }
+        } else {
+            out.push_byte(b)
+            pos = pos + 1u64
+        }
+    }
+    fail ExprError { msg: "unterminated string literal" }
+}
+
+priv fn tokenize(source: str) -> Vec<Token> fails { ExprError } {
+    let d: [u8] = source
+    let n: u64 = d.len
+    let out: Vec<Token> = Vec.new()
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let b: u8 = d[pos]
+        // Whitespace
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            pos = pos + 1u64
+            continue
+        }
+        // Line comment //
+        if b == 47u8 && pos + 1u64 < n && d[pos + 1u64] == 47u8 {
+            pos = std.bytes.find_byte(d, pos + 2u64, n, 10u8)
+            continue
+        }
+        // Block comment /* ... */
+        if b == 47u8 && pos + 1u64 < n && d[pos + 1u64] == 42u8 {
+            pos = pos + 2u64
+            let closed: bool = false
+            while pos + 1u64 < n {
+                if d[pos] == 42u8 && d[pos + 1u64] == 47u8 {
+                    pos = pos + 2u64
+                    closed = true
+                    break
+                }
+                pos = pos + 1u64
+            }
+            if !closed {
+                fail ExprError { msg: "unterminated block comment" }
+            }
+            continue
+        }
+
+        let start: u64 = pos
+
+        // Raw backtick string `...`
+        if b == 96u8 {
+            let end_bt: u64 = std.bytes.find_byte(d, pos + 1u64, n, 96u8)
+            if end_bt >= n {
+                fail ExprError { msg: "unterminated raw string literal" }
+            }
+            let s: str = source[pos + 1u64..end_bt].clone()
+            out.push(Token { kind: TokKind.Str, text: move s, int_val: 0i64, float_val: 0.0, bool_val: false, pos: start })
+            pos = end_bt + 1u64
+            continue
+        }
+
+        // Quoted strings "..." or '...'
+        if b == 34u8 || b == 39u8 {
+            let s: str = lex_quoted_str(d, mut pos, b)?
+            out.push(Token { kind: TokKind.Str, text: move s, int_val: 0i64, float_val: 0.0, bool_val: false, pos: start })
+            continue
+        }
+
+        // Numbers
+        if is_digit(b) {
+            if b == 48u8 && pos + 1u64 < n && (d[pos + 1u64] == 120u8 || d[pos + 1u64] == 88u8) {
+                pos = pos + 2u64
+                let hstart: u64 = pos
+                let hv_acc: i64 = 0i64
+                while pos < n {
+                    let c: u8 = d[pos]
+                    if c == 95u8 { pos = pos + 1u64; continue }
+                    let hv: u64 = hex_val(c)
+                    if hv >= 16u64 { break }
+                    hv_acc = (hv_acc * 16i64) + hv.to_i64()
+                    pos = pos + 1u64
+                }
+                if pos == hstart {
+                    fail ExprError { msg: "invalid hex literal" }
+                }
+                out.push(Token {
+                    kind: TokKind.Int,
+                    text: source[start..pos].clone(),
+                    int_val: hv_acc,
+                    float_val: 0.0,
+                    bool_val: false,
+                    pos: start,
+                })
+                continue
+            }
+            let num_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let is_float: bool = false
+            while pos < n && (is_digit(d[pos]) || d[pos] == 95u8) {
+                if d[pos] != 95u8 { num_buf.push_byte(d[pos]) }
+                pos = pos + 1u64
+            }
+            if pos + 1u64 < n && d[pos] == 46u8 && is_digit(d[pos + 1u64]) {
+                is_float = true
+                num_buf.push_byte(46u8)
+                pos = pos + 1u64
+                while pos < n && (is_digit(d[pos]) || d[pos] == 95u8) {
+                    if d[pos] != 95u8 { num_buf.push_byte(d[pos]) }
+                    pos = pos + 1u64
+                }
+            }
+            if pos < n && (d[pos] == 101u8 || d[pos] == 69u8) {
+                is_float = true
+                num_buf.push_byte(d[pos])
+                pos = pos + 1u64
+                if pos < n && (d[pos] == 43u8 || d[pos] == 45u8) {
+                    num_buf.push_byte(d[pos])
+                    pos = pos + 1u64
+                }
+                let exp_digits: u64 = 0u64
+                while pos < n && (is_digit(d[pos]) || d[pos] == 95u8) {
+                    if d[pos] != 95u8 {
+                        num_buf.push_byte(d[pos])
+                        exp_digits = exp_digits + 1u64
+                    }
+                    pos = pos + 1u64
+                }
+                if exp_digits == 0u64 {
+                    fail ExprError { msg: "invalid float exponent" }
+                }
+            }
+            let num_str: str = try { num_buf.to_str()? } catch { std.Malformed { .. } => fail ExprError { msg: "invalid number" } }
+            if is_float {
+                let fv: f64 = try {
+                    std.num.parse_f64(num_str)?
+                } catch {
+                    std.Malformed { .. } => fail ExprError { msg: "invalid float literal '$num_str'" },
+                }
+                out.push(Token {
+                    kind: TokKind.Float,
+                    text: move num_str,
+                    int_val: 0i64,
+                    float_val: fv,
+                    bool_val: false,
+                    pos: start,
+                })
+            } else {
+                let iv: i64 = try {
+                    std.num.parse_i64(num_str)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ExprError { msg: "invalid integer literal '$num_str'" },
+                }
+                out.push(Token {
+                    kind: TokKind.Int,
+                    text: move num_str,
+                    int_val: iv,
+                    float_val: 0.0,
+                    bool_val: false,
+                    pos: start,
+                })
+            }
+            continue
+        }
+
+        // Identifiers & keywords
+        if is_ident_start(b) {
+            pos = pos + 1u64
+            while pos < n && is_ident_cont(d[pos]) {
+                pos = pos + 1u64
+            }
+            let word: str = source[start..pos].clone()
+            if word == "true" {
+                out.push(Token { kind: TokKind.Bool, text: move word, int_val: 0i64, float_val: 0.0, bool_val: true, pos: start })
+            } else if word == "false" {
+                out.push(Token { kind: TokKind.Bool, text: move word, int_val: 0i64, float_val: 0.0, bool_val: false, pos: start })
+            } else if word == "nil" {
+                out.push(tok_simple(TokKind.Nil, word, start))
+            } else if word == "let" {
+                out.push(tok_simple(TokKind.Let, word, start))
+            } else if word == "contains" {
+                out.push(tok_simple(TokKind.Contains, word, start))
+            } else if word == "startsWith" {
+                out.push(tok_simple(TokKind.StartsWith, word, start))
+            } else if word == "endsWith" {
+                out.push(tok_simple(TokKind.EndsWith, word, start))
+            } else if word == "matches" {
+                out.push(tok_simple(TokKind.Matches, word, start))
+            } else if word == "in" {
+                out.push(tok_simple(TokKind.In, word, start))
+            } else if word == "and" {
+                out.push(tok_simple(TokKind.And, word, start))
+            } else if word == "or" {
+                out.push(tok_simple(TokKind.Or, word, start))
+            } else if word == "not" {
+                out.push(tok_simple(TokKind.Not, word, start))
+            } else {
+                out.push(Token { kind: TokKind.Ident, text: move word, int_val: 0i64, float_val: 0.0, bool_val: false, pos: start })
+            }
+            continue
+        }
+
+        // Hash `#`, `#acc`, `#index` (lambda element / accumulator / index)
+        if b == 35u8 {
+            pos = pos + 1u64
+            let hstart: u64 = pos
+            while pos < n && is_ident_cont(d[pos]) {
+                pos = pos + 1u64
+            }
+            if pos == hstart {
+                out.push(tok_simple(TokKind.Hash, "#", start))
+            } else {
+                let hword: str = source[hstart..pos].clone()
+                if hword == "acc" {
+                    out.push(tok_simple(TokKind.HashAcc, "#acc", start))
+                } else if hword == "index" {
+                    out.push(tok_simple(TokKind.HashIndex, "#index", start))
+                } else {
+                    fail ExprError { msg: "unknown lambda variable '#$hword' at byte $start" }
+                }
+            }
+            continue
+        }
+
+        // Two-character operators
+        if pos + 1u64 < n {
+            let b1: u8 = d[pos + 1u64]
+            if b == 38u8 && b1 == 38u8 { pos = pos + 2u64; out.push(tok_simple(TokKind.AndAnd, "&&", start)); continue }
+            if b == 124u8 && b1 == 124u8 { pos = pos + 2u64; out.push(tok_simple(TokKind.OrOr, "||", start)); continue }
+            if b == 61u8 && b1 == 61u8 { pos = pos + 2u64; out.push(tok_simple(TokKind.Eq, "==", start)); continue }
+            if b == 33u8 && b1 == 61u8 { pos = pos + 2u64; out.push(tok_simple(TokKind.Ne, "!=", start)); continue }
+            if b == 60u8 && b1 == 61u8 { pos = pos + 2u64; out.push(tok_simple(TokKind.Le, "<=", start)); continue }
+            if b == 62u8 && b1 == 61u8 { pos = pos + 2u64; out.push(tok_simple(TokKind.Ge, ">=", start)); continue }
+            if b == 63u8 && b1 == 46u8 { pos = pos + 2u64; out.push(tok_simple(TokKind.QuestionDot, "?.", start)); continue }
+            if b == 63u8 && b1 == 63u8 { pos = pos + 2u64; out.push(tok_simple(TokKind.QuestionQuestion, "??", start)); continue }
+        }
+
+        // Single-character punctuation & operators
+        pos = pos + 1u64
+        if b == 40u8 { out.push(tok_simple(TokKind.LParen, "(", start)) }
+        else if b == 41u8 { out.push(tok_simple(TokKind.RParen, ")", start)) }
+        else if b == 91u8 { out.push(tok_simple(TokKind.LBracket, "[", start)) }
+        else if b == 93u8 { out.push(tok_simple(TokKind.RBracket, "]", start)) }
+        else if b == 123u8 { out.push(tok_simple(TokKind.LBrace, "{", start)) }
+        else if b == 125u8 { out.push(tok_simple(TokKind.RBrace, "}", start)) }
+        else if b == 44u8 { out.push(tok_simple(TokKind.Comma, ",", start)) }
+        else if b == 59u8 { out.push(tok_simple(TokKind.Semi, ";", start)) }
+        else if b == 46u8 { out.push(tok_simple(TokKind.Dot, ".", start)) }
+        else if b == 58u8 { out.push(tok_simple(TokKind.Colon, ":", start)) }
+        else if b == 63u8 { out.push(tok_simple(TokKind.Question, "?", start)) }
+        else if b == 61u8 { out.push(tok_simple(TokKind.Assign, "=", start)) }
+        else if b == 60u8 { out.push(tok_simple(TokKind.Lt, "<", start)) }
+        else if b == 62u8 { out.push(tok_simple(TokKind.Gt, ">", start)) }
+        else if b == 33u8 { out.push(tok_simple(TokKind.Bang, "!", start)) }
+        else if b == 43u8 { out.push(tok_simple(TokKind.Plus, "+", start)) }
+        else if b == 45u8 { out.push(tok_simple(TokKind.Minus, "-", start)) }
+        else if b == 42u8 { out.push(tok_simple(TokKind.Star, "*", start)) }
+        else if b == 47u8 { out.push(tok_simple(TokKind.Slash, "/", start)) }
+        else if b == 37u8 { out.push(tok_simple(TokKind.Percent, "%", start)) }
+        else {
+            fail ExprError { msg: "unexpected character at byte $start" }
+        }
+    }
+
+    out.push(tok_simple(TokKind.Eof, "", n))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// AST & Compiler
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv enum UnOp {
+    Not,
+    Neg,
+    Pos,
+}
+
+@derive(Copy, std.Eq)
+priv enum BinOp {
+    Or,
+    And,
+    NullCoalesce,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Contains,
+    StartsWith,
+    EndsWith,
+    Matches,
+    In,
+    NotIn,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+priv enum ExprNode {
+    LitBool { v: bool },
+    LitInt { v: i64 },
+    LitFloat { v: f64 },
+    LitStr { v: str },
+    LitNil,
+    Ident { name: str },
+    HashItem,
+    HashAcc,
+    HashIndex,
+    List { items: Vec<u32> },
+    MapLit { keys: Vec<u32>, vals: Vec<u32> },
+    Unary { op: UnOp, expr: u32 },
+    Binary { op: BinOp, lhs: u32, rhs: u32 },
+    Ternary { cond: u32, then_e: u32, else_e: u32 },
+    Let { name: str, val: u32, body: u32 },
+    Member { obj: u32, field: str, optional: bool },
+    Index { obj: u32, idx: u32, optional: bool },
+    Slice { obj: u32, lo: Option<u32>, hi: Option<u32> },
+    Call { callee: u32, args: Vec<u32> },
+    Lambda { body: u32 },
+    MatchesConst { target: u32, re_idx: u32 },
+    MatchesAnyConst { target: u32, re_idx: u32 },
+    FindMatchConst { target: u32, re_idx: u32 },
+    ContainsAnyConst { target: u32, cm_idx: u32 },
+    StartsWithAnyConst { target: u32, list_idx: u32 },
+    IntersectsConst { target: u32, list_idx: u32 },
+}
+
+priv enum CompiledKind {
+    Empty,
+    PrefilterAttrRegex { attr_key: str, re_idx: u32 },
+    EntropyLt { threshold: f64 },
+    EntropyLe { threshold: f64 },
+    EntropyLtOrTokGe { ent: f64, tok: f64 },
+    EntropyLeOrTokGe { ent: f64, tok: f64 },
+    Ast,
+}
+
+/// Compiled Betterleaks prefilter or filter expression.
+pub struct CompiledExpr {
+    priv kind: CompiledKind,
+    priv root: u32,
+    priv nodes: Vec<ExprNode>,
+    priv regexes: Vec<CompiledRegex>,
+    priv contains_matchers: Vec<IcaseMultiMatcher>,
+    priv str_lists: Vec<Vec<str>>,
+    priv needs_tok: bool,
+}
+
+priv struct Parser {
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+    priv nodes: Vec<ExprNode>,
+    priv regexes: Vec<CompiledRegex>,
+    priv contains_matchers: Vec<IcaseMultiMatcher>,
+    priv str_lists: Vec<Vec<str>>,
+    priv needs_tok: bool,
+}
+
+priv fn Parser.peek(p: Parser) -> TokKind {
+    p.tokens[p.pos].kind
+}
+
+priv fn Parser.peek_at(p: Parser, offset: u64) -> TokKind {
+    let idx: u64 = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { TokKind.Eof }
+}
+
+priv fn Parser.advance(mut p: Parser) -> u64 {
+    let idx: u64 = p.pos
+    if p.pos + 1u64 < p.tokens.len() {
+        p.pos = p.pos + 1u64
+    }
+    idx
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokKind, what: str) fails { ExprError } {
+    if p.peek() != kind {
+        let at: u64 = p.tokens[p.pos].pos
+        fail ExprError { msg: "expected $what at byte $at" }
+    }
+    let _ = p.advance()
+}
+
+priv fn Parser.push_node(mut p: Parser, move node: ExprNode) -> u32 {
+    let id: u32 = p.nodes.len().to_u32()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn is_member_name_tok(k: TokKind) -> bool {
+    k == TokKind.Ident
+        || k == TokKind.Let
+        || k == TokKind.Contains
+        || k == TokKind.StartsWith
+        || k == TokKind.EndsWith
+        || k == TokKind.Matches
+        || k == TokKind.In
+        || k == TokKind.And
+        || k == TokKind.Or
+        || k == TokKind.Not
+        || k == TokKind.Bool
+        || k == TokKind.Nil
+}
+
+priv fn extract_const_str_list(nodes: Vec<ExprNode>, id: u32) -> Option<Vec<str>> {
+    match nodes[id.to_u64()] {
+        ExprNode.List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                match nodes[items[i].to_u64()] {
+                    ExprNode.LitStr { v } => out.push(v.clone()),
+                    _ => return Option.None,
+                }
+                i = i + 1u64
+            }
+            Option.Some(move out)
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn parse_expr(mut p: Parser) -> u32 fails { ExprError } {
+    if p.peek() == TokKind.Let {
+        let _ = p.advance()
+        if p.peek() != TokKind.Ident {
+            let at: u64 = p.tokens[p.pos].pos
+            fail ExprError { msg: "expected identifier after 'let' at byte $at" }
+        }
+        let name_idx: u64 = p.advance()
+        let name: str = p.tokens[name_idx].text.clone()
+        p.expect(TokKind.Assign, "'='")?
+        let val: u32 = parse_ternary(mut p)?
+        p.expect(TokKind.Semi, "';'")?
+        let body: u32 = parse_expr(mut p)?
+        return p.push_node(ExprNode.Let { name: move name, val, body })
+    }
+    parse_ternary(mut p)?
+}
+
+priv fn parse_ternary(mut p: Parser) -> u32 fails { ExprError } {
+    let cond: u32 = parse_null_coalesce(mut p)?
+    if p.peek() == TokKind.Question {
+        let _ = p.advance()
+        let then_e: u32 = parse_expr(mut p)?
+        p.expect(TokKind.Colon, "':'")?
+        let else_e: u32 = parse_expr(mut p)?
+        return p.push_node(ExprNode.Ternary { cond, then_e, else_e })
+    }
+    cond
+}
+
+priv fn parse_null_coalesce(mut p: Parser) -> u32 fails { ExprError } {
+    let lhs: u32 = parse_or(mut p)?
+    if p.peek() == TokKind.QuestionQuestion {
+        let _ = p.advance()
+        let rhs: u32 = parse_null_coalesce(mut p)?
+        return p.push_node(ExprNode.Binary { op: BinOp.NullCoalesce, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_or(mut p: Parser) -> u32 fails { ExprError } {
+    let lhs: u32 = parse_and(mut p)?
+    while p.peek() == TokKind.OrOr || p.peek() == TokKind.Or {
+        let _ = p.advance()
+        let rhs: u32 = parse_and(mut p)?
+        lhs = p.push_node(ExprNode.Binary { op: BinOp.Or, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_and(mut p: Parser) -> u32 fails { ExprError } {
+    let lhs: u32 = parse_cmp(mut p)?
+    while p.peek() == TokKind.AndAnd || p.peek() == TokKind.And {
+        let _ = p.advance()
+        let rhs: u32 = parse_cmp(mut p)?
+        lhs = p.push_node(ExprNode.Binary { op: BinOp.And, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_cmp(mut p: Parser) -> u32 fails { ExprError } {
+    let lhs: u32 = parse_add(mut p)?
+    loop {
+        let k: TokKind = p.peek()
+        let op_opt: Option<BinOp> = if k == TokKind.Eq { Option.Some(BinOp.Eq) }
+            else if k == TokKind.Ne { Option.Some(BinOp.Ne) }
+            else if k == TokKind.Lt { Option.Some(BinOp.Lt) }
+            else if k == TokKind.Le { Option.Some(BinOp.Le) }
+            else if k == TokKind.Gt { Option.Some(BinOp.Gt) }
+            else if k == TokKind.Ge { Option.Some(BinOp.Ge) }
+            else if k == TokKind.Contains { Option.Some(BinOp.Contains) }
+            else if k == TokKind.StartsWith { Option.Some(BinOp.StartsWith) }
+            else if k == TokKind.EndsWith { Option.Some(BinOp.EndsWith) }
+            else if k == TokKind.Matches { Option.Some(BinOp.Matches) }
+            else if k == TokKind.In { Option.Some(BinOp.In) }
+            else if k == TokKind.Not && p.peek_at(1u64) == TokKind.In { Option.Some(BinOp.NotIn) }
+            else { Option.None }
+        let .Some(op) = op_opt else { break }
+        let _ = p.advance()
+        if op == BinOp.NotIn {
+            let _ = p.advance()
+        }
+        let rhs: u32 = parse_add(mut p)?
+        if op == BinOp.Matches {
+            let const_pat: Option<str> = match p.nodes[rhs.to_u64()] {
+                ExprNode.LitStr { v } => Option.Some(v.clone()),
+                _ => Option.None,
+            }
+            if const_pat is .Some(pat) {
+                let m: regex.Matcher = compile_single_regex(pat)?
+                let re_idx: u32 = p.regexes.len().to_u32()
+                p.regexes.push(CompiledRegex.Single { m: move m })
+                lhs = p.push_node(ExprNode.MatchesConst { target: lhs, re_idx })
+                continue
+            }
+        }
+        lhs = p.push_node(ExprNode.Binary { op, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn parse_add(mut p: Parser) -> u32 fails { ExprError } {
+    let lhs: u32 = parse_mul(mut p)?
+    loop {
+        let k: TokKind = p.peek()
+        if k == TokKind.Plus {
+            let _ = p.advance()
+            let rhs: u32 = parse_mul(mut p)?
+            lhs = p.push_node(ExprNode.Binary { op: BinOp.Add, lhs, rhs })
+        } else if k == TokKind.Minus {
+            let _ = p.advance()
+            let rhs: u32 = parse_mul(mut p)?
+            lhs = p.push_node(ExprNode.Binary { op: BinOp.Sub, lhs, rhs })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_mul(mut p: Parser) -> u32 fails { ExprError } {
+    let lhs: u32 = parse_unary(mut p)?
+    loop {
+        let k: TokKind = p.peek()
+        if k == TokKind.Star {
+            let _ = p.advance()
+            let rhs: u32 = parse_unary(mut p)?
+            lhs = p.push_node(ExprNode.Binary { op: BinOp.Mul, lhs, rhs })
+        } else if k == TokKind.Slash {
+            let _ = p.advance()
+            let rhs: u32 = parse_unary(mut p)?
+            lhs = p.push_node(ExprNode.Binary { op: BinOp.Div, lhs, rhs })
+        } else if k == TokKind.Percent {
+            let _ = p.advance()
+            let rhs: u32 = parse_unary(mut p)?
+            lhs = p.push_node(ExprNode.Binary { op: BinOp.Mod, lhs, rhs })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_unary(mut p: Parser) -> u32 fails { ExprError } {
+    let k: TokKind = p.peek()
+    if k == TokKind.Bang || k == TokKind.Not {
+        let _ = p.advance()
+        let inner: u32 = parse_unary(mut p)?
+        return p.push_node(ExprNode.Unary { op: UnOp.Not, expr: inner })
+    }
+    if k == TokKind.Minus {
+        let _ = p.advance()
+        let inner: u32 = parse_unary(mut p)?
+        return p.push_node(ExprNode.Unary { op: UnOp.Neg, expr: inner })
+    }
+    if k == TokKind.Plus {
+        let _ = p.advance()
+        let inner: u32 = parse_unary(mut p)?
+        return p.push_node(ExprNode.Unary { op: UnOp.Pos, expr: inner })
+    }
+    parse_postfix(mut p)?
+}
+
+priv fn specialize_call(mut p: Parser, callee: u32, move args: Vec<u32>) -> u32 fails { ExprError } {
+    let cname_opt: Option<str> = match p.nodes[callee.to_u64()] {
+        ExprNode.Ident { name } => Option.Some(name.clone()),
+        _ => Option.None,
+    }
+    if cname_opt is .Some(cname) {
+        if cname == "tokenRatio" || cname == "failsTokenEfficiency" {
+            p.needs_tok = true
+        }
+        if args.len() == 2u64 {
+            let target: u32 = args[0]
+            let arg1: u32 = args[1]
+            if cname == "matchesAny" {
+                if extract_const_str_list(p.nodes, arg1) is .Some(pats) {
+                    let re: CompiledRegex = compile_joined_regex(pats)?
+                    let re_idx: u32 = p.regexes.len().to_u32()
+                    p.regexes.push(move re)
+                    return p.push_node(ExprNode.MatchesAnyConst { target, re_idx })
+                }
+            } else if cname == "findMatch" {
+                let pat_opt: Option<str> = match p.nodes[arg1.to_u64()] {
+                    ExprNode.LitStr { v } => Option.Some(v.clone()),
+                    _ => Option.None,
+                }
+                if pat_opt is .Some(pat) {
+                    let m: regex.Matcher = compile_single_regex(pat)?
+                    let re_idx: u32 = p.regexes.len().to_u32()
+                    p.regexes.push(CompiledRegex.Single { m: move m })
+                    return p.push_node(ExprNode.FindMatchConst { target, re_idx })
+                }
+            } else if cname == "containsAny" {
+                if extract_const_str_list(p.nodes, arg1) is .Some(terms) {
+                    let cm: IcaseMultiMatcher = compile_icase_multi(terms)
+                    let cm_idx: u32 = p.contains_matchers.len().to_u32()
+                    p.contains_matchers.push(move cm)
+                    return p.push_node(ExprNode.ContainsAnyConst { target, cm_idx })
+                }
+            } else if cname == "startsWithAny" {
+                if extract_const_str_list(p.nodes, arg1) is .Some(prefixes) {
+                    let list_idx: u32 = p.str_lists.len().to_u32()
+                    p.str_lists.push(move prefixes)
+                    return p.push_node(ExprNode.StartsWithAnyConst { target, list_idx })
+                }
+            } else if cname == "intersects" {
+                if extract_const_str_list(p.nodes, arg1) is .Some(cands) {
+                    let list_idx: u32 = p.str_lists.len().to_u32()
+                    p.str_lists.push(move cands)
+                    return p.push_node(ExprNode.IntersectsConst { target, list_idx })
+                }
+            }
+        }
+    }
+    p.push_node(ExprNode.Call { callee, args: move args })
+}
+
+priv fn parse_postfix(mut p: Parser) -> u32 fails { ExprError } {
+    let expr: u32 = parse_primary(mut p)?
+    loop {
+        let k: TokKind = p.peek()
+        if k == TokKind.LParen {
+            let _ = p.advance()
+            let args: Vec<u32> = Vec.new()
+            if p.peek() != TokKind.RParen {
+                loop {
+                    let a: u32 = parse_expr(mut p)?
+                    args.push(a)
+                    if p.peek() == TokKind.Comma {
+                        let _ = p.advance()
+                        if p.peek() == TokKind.RParen { break }
+                    } else {
+                        break
+                    }
+                }
+            }
+            p.expect(TokKind.RParen, "')'")?
+            expr = specialize_call(mut p, expr, move args)?
+        } else if k == TokKind.Dot || k == TokKind.QuestionDot {
+            let optional: bool = k == TokKind.QuestionDot
+            let _ = p.advance()
+            if optional && p.peek() == TokKind.LBracket {
+                let _ = p.advance()
+                let idx_expr: u32 = parse_expr(mut p)?
+                p.expect(TokKind.RBracket, "']'")?
+                expr = p.push_node(ExprNode.Index { obj: expr, idx: idx_expr, optional: true })
+                continue
+            }
+            if !is_member_name_tok(p.peek()) {
+                let at: u64 = p.tokens[p.pos].pos
+                fail ExprError { msg: "expected member name after '.' at byte $at" }
+            }
+            let fidx: u64 = p.advance()
+            let field: str = p.tokens[fidx].text.clone()
+            expr = p.push_node(ExprNode.Member { obj: expr, field: move field, optional })
+        } else if k == TokKind.LBracket {
+            let _ = p.advance()
+            if p.peek() == TokKind.Colon {
+                let _ = p.advance()
+                let hi: Option<u32> = if p.peek() == TokKind.RBracket {
+                    Option.None
+                } else {
+                    Option.Some(parse_expr(mut p)?)
+                }
+                p.expect(TokKind.RBracket, "']'")?
+                expr = p.push_node(ExprNode.Slice { obj: expr, lo: Option.None, hi })
+            } else {
+                let first: u32 = parse_expr(mut p)?
+                if p.peek() == TokKind.Colon {
+                    let _ = p.advance()
+                    let hi: Option<u32> = if p.peek() == TokKind.RBracket {
+                        Option.None
+                    } else {
+                        Option.Some(parse_expr(mut p)?)
+                    }
+                    p.expect(TokKind.RBracket, "']'")?
+                    expr = p.push_node(ExprNode.Slice { obj: expr, lo: Option.Some(first), hi })
+                } else {
+                    p.expect(TokKind.RBracket, "']'")?
+                    expr = p.push_node(ExprNode.Index { obj: expr, idx: first, optional: false })
+                }
+            }
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn parse_primary(mut p: Parser) -> u32 fails { ExprError } {
+    let k: TokKind = p.peek()
+    if k == TokKind.Bool {
+        let idx: u64 = p.advance()
+        return p.push_node(ExprNode.LitBool { v: p.tokens[idx].bool_val })
+    }
+    if k == TokKind.Int {
+        let idx: u64 = p.advance()
+        return p.push_node(ExprNode.LitInt { v: p.tokens[idx].int_val })
+    }
+    if k == TokKind.Float {
+        let idx: u64 = p.advance()
+        return p.push_node(ExprNode.LitFloat { v: p.tokens[idx].float_val })
+    }
+    if k == TokKind.Str {
+        let idx: u64 = p.advance()
+        let s: str = p.tokens[idx].text.clone()
+        return p.push_node(ExprNode.LitStr { v: move s })
+    }
+    if k == TokKind.Nil {
+        let _ = p.advance()
+        return p.push_node(ExprNode.LitNil)
+    }
+    if k == TokKind.Ident {
+        let idx: u64 = p.advance()
+        let name: str = p.tokens[idx].text.clone()
+        return p.push_node(ExprNode.Ident { name: move name })
+    }
+    if k == TokKind.Hash {
+        let _ = p.advance()
+        return p.push_node(ExprNode.HashItem)
+    }
+    if k == TokKind.HashAcc {
+        let _ = p.advance()
+        return p.push_node(ExprNode.HashAcc)
+    }
+    if k == TokKind.HashIndex {
+        let _ = p.advance()
+        return p.push_node(ExprNode.HashIndex)
+    }
+    if k == TokKind.LParen {
+        let _ = p.advance()
+        let inner: u32 = parse_expr(mut p)?
+        p.expect(TokKind.RParen, "')'")?
+        return inner
+    }
+    if k == TokKind.LBracket {
+        let _ = p.advance()
+        let items: Vec<u32> = Vec.new()
+        if p.peek() != TokKind.RBracket {
+            loop {
+                let it: u32 = parse_expr(mut p)?
+                items.push(it)
+                if p.peek() == TokKind.Comma {
+                    let _ = p.advance()
+                    if p.peek() == TokKind.RBracket { break }
+                } else {
+                    break
+                }
+            }
+        }
+        p.expect(TokKind.RBracket, "']'")?
+        return p.push_node(ExprNode.List { items: move items })
+    }
+    if k == TokKind.LBrace {
+        if is_map_literal_ahead(p) {
+            let _ = p.advance() // '{'
+            let keys: Vec<u32> = Vec.new()
+            let vals: Vec<u32> = Vec.new()
+            if p.peek() != TokKind.RBrace {
+                loop {
+                    let key_id: u32 = if is_member_name_tok(p.peek()) && p.peek_at(1u64) == TokKind.Colon {
+                        let kidx: u64 = p.advance()
+                        let ks: str = p.tokens[kidx].text.clone()
+                        p.push_node(ExprNode.LitStr { v: move ks })
+                    } else {
+                        parse_expr(mut p)?
+                    }
+                    p.expect(TokKind.Colon, "':'")?
+                    let val_id: u32 = parse_expr(mut p)?
+                    keys.push(key_id)
+                    vals.push(val_id)
+                    if p.peek() == TokKind.Comma {
+                        let _ = p.advance()
+                        if p.peek() == TokKind.RBrace { break }
+                    } else {
+                        break
+                    }
+                }
+            }
+            p.expect(TokKind.RBrace, "'}'")?
+            return p.push_node(ExprNode.MapLit { keys: move keys, vals: move vals })
+        }
+        let _ = p.advance()
+        let body: u32 = parse_expr(mut p)?
+        p.expect(TokKind.RBrace, "'}'")?
+        return p.push_node(ExprNode.Lambda { body })
+    }
+    let at: u64 = p.tokens[p.pos].pos
+    fail ExprError { msg: "unexpected token at byte $at" }
+}
+
+// ---------------------------------------------------------------------------
+// Fast-Path Specialization Recognition
+// ---------------------------------------------------------------------------
+
+/// Lookahead disambiguator between `{}` / `{"k": v}` map literals and `{ expr }` lambdas.
+priv fn is_map_literal_ahead(p: Parser) -> bool {
+    let idx: u64 = p.pos + 1u64
+    let n: u64 = p.tokens.len()
+    if idx < n && p.tokens[idx].kind == TokKind.RBrace {
+        return true
+    }
+    let brace_d: u64 = 0u64
+    let paren_d: u64 = 0u64
+    let brack_d: u64 = 0u64
+    let tern_d: u64 = 0u64
+    while idx < n {
+        let tk: TokKind = p.tokens[idx].kind
+        if tk == TokKind.Eof { return false }
+        if brace_d == 0u64 && paren_d == 0u64 && brack_d == 0u64 {
+            if tk == TokKind.RBrace { return false }
+            if tk == TokKind.Question {
+                tern_d = tern_d + 1u64
+            } else if tk == TokKind.Colon {
+                if tern_d > 0u64 {
+                    tern_d = tern_d - 1u64
+                } else {
+                    return true
+                }
+            } else if tk == TokKind.Comma {
+                return true
+            }
+        }
+        if tk == TokKind.LBrace { brace_d = brace_d + 1u64 }
+        else if tk == TokKind.RBrace { if brace_d > 0u64 { brace_d = brace_d - 1u64 } }
+        else if tk == TokKind.LParen { paren_d = paren_d + 1u64 }
+        else if tk == TokKind.RParen { if paren_d > 0u64 { paren_d = paren_d - 1u64 } }
+        else if tk == TokKind.LBracket { brack_d = brack_d + 1u64 }
+        else if tk == TokKind.RBracket { if brack_d > 0u64 { brack_d = brack_d - 1u64 } }
+        idx = idx + 1u64
+    }
+    false
+}
+
+priv fn node_is_ident(nodes: Vec<ExprNode>, id: u32, want: str) -> bool {
+    match nodes[id.to_u64()] {
+        ExprNode.Ident { name } => name == want,
+        _ => false,
+    }
+}
+
+priv fn node_is_finding_secret(nodes: Vec<ExprNode>, id: u32) -> bool {
+    match nodes[id.to_u64()] {
+        ExprNode.Index { obj, idx, .. } => {
+            if !node_is_ident(nodes, obj, "finding") { return false }
+            match nodes[idx.to_u64()] {
+                ExprNode.LitStr { v } => v == "secret",
+                _ => false,
+            }
+        },
+        ExprNode.Member { obj, field, optional } => {
+            !optional && node_is_ident(nodes, obj, "finding") && field == "secret"
+        },
+        _ => false,
+    }
+}
+
+priv fn node_as_number(nodes: Vec<ExprNode>, id: u32) -> Option<f64> {
+    match nodes[id.to_u64()] {
+        ExprNode.LitFloat { v } => Option.Some(v),
+        ExprNode.LitInt { v } => Option.Some(v.to_f64()),
+        ExprNode.Unary { op, expr } => {
+            if op == UnOp.Neg {
+                match node_as_number(nodes, expr) {
+                    .Some(v) => Option.Some(0.0 - v),
+                    .None => Option.None,
+                }
+            } else if op == UnOp.Pos {
+                node_as_number(nodes, expr)
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn node_is_secret_call(nodes: Vec<ExprNode>, id: u32, fn_name: str) -> bool {
+    match nodes[id.to_u64()] {
+        ExprNode.Call { callee, args } => {
+            args.len() == 1u64
+                && node_is_ident(nodes, callee, fn_name)
+                && node_is_finding_secret(nodes, args[0])
+        },
+        _ => false,
+    }
+}
+
+priv fn match_entropy_cmp(nodes: Vec<ExprNode>, id: u32) -> Option<(bool, f64)> {
+    match nodes[id.to_u64()] {
+        ExprNode.Binary { op, lhs, rhs } => {
+            if (op == BinOp.Lt || op == BinOp.Le) && node_is_secret_call(nodes, lhs, "entropy") {
+                if node_as_number(nodes, rhs) is .Some(th) {
+                    return Option.Some((op == BinOp.Le, th))
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn match_tok_ratio_ge(nodes: Vec<ExprNode>, id: u32) -> Option<f64> {
+    match nodes[id.to_u64()] {
+        ExprNode.Binary { op, lhs, rhs } => {
+            if op == BinOp.Ge && node_is_secret_call(nodes, lhs, "tokenRatio") {
+                return node_as_number(nodes, rhs)
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn match_prefilter_attr_regex(nodes: Vec<ExprNode>, root: u32) -> Option<(str, u32)> {
+    match nodes[root.to_u64()] {
+        ExprNode.MatchesAnyConst { target, re_idx } => {
+            match nodes[target.to_u64()] {
+                ExprNode.Index { obj, idx, .. } => {
+                    if !node_is_ident(nodes, obj, "attributes") { return Option.None }
+                    match nodes[idx.to_u64()] {
+                        ExprNode.LitStr { v } => Option.Some((v.clone(), re_idx)),
+                        _ => Option.None,
+                    }
+                },
+                ExprNode.Member { obj, field, optional } => {
+                    if !optional && node_is_ident(nodes, obj, "attributes") {
+                        Option.Some((field.clone(), re_idx))
+                    } else {
+                        Option.None
+                    }
+                },
+                _ => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn compile_expr_inner(source: str, is_prefilter: bool) -> CompiledExpr fails { ExprError } {
+    let tokens: Vec<Token> = tokenize(source)?
+    if tokens.len() <= 1u64 || tokens[0].kind == TokKind.Eof {
+        return CompiledExpr {
+            kind: CompiledKind.Empty,
+            root: 0u32,
+            nodes: Vec.new(),
+            regexes: Vec.new(),
+            contains_matchers: Vec.new(),
+            str_lists: Vec.new(),
+            needs_tok: false,
+        }
+    }
+    let p: Parser = Parser {
+        tokens: move tokens,
+        pos: 0u64,
+        nodes: Vec.new(),
+        regexes: Vec.new(),
+        contains_matchers: Vec.new(),
+        str_lists: Vec.new(),
+        needs_tok: false,
+    }
+    let root: u32 = parse_expr(mut p)?
+    if p.peek() != TokKind.Eof {
+        let at: u64 = p.tokens[p.pos].pos
+        fail ExprError { msg: "unexpected trailing token at byte $at" }
+    }
+
+    let kind: CompiledKind = CompiledKind.Ast
+    if is_prefilter {
+        if match_prefilter_attr_regex(p.nodes, root) is .Some((attr_key, re_idx)) {
+            kind = CompiledKind.PrefilterAttrRegex { attr_key: move attr_key, re_idx }
+        }
+    } else {
+        if match_entropy_cmp(p.nodes, root) is .Some((is_le, th)) {
+            kind = if is_le {
+                CompiledKind.EntropyLe { threshold: th }
+            } else {
+                CompiledKind.EntropyLt { threshold: th }
+            }
+        } else {
+            match p.nodes[root.to_u64()] {
+                ExprNode.Binary { op, lhs, rhs } => {
+                    if op == BinOp.Or {
+                        if match_entropy_cmp(p.nodes, lhs) is .Some((is_le, ent)) {
+                            if match_tok_ratio_ge(p.nodes, rhs) is .Some(tok) {
+                                kind = if is_le {
+                                    CompiledKind.EntropyLeOrTokGe { ent, tok }
+                                } else {
+                                    CompiledKind.EntropyLtOrTokGe { ent, tok }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    CompiledExpr {
+        kind: move kind,
+        root,
+        nodes: move p.nodes,
+        regexes: move p.regexes,
+        contains_matchers: move p.contains_matchers,
+        str_lists: move p.str_lists,
+        needs_tok: p.needs_tok,
+    }
+}
+
+pub fn compile_prefilter(source: str) -> CompiledExpr fails { ExprError } {
+    compile_expr_inner(source, true)?
+}
+
+pub fn compile_filter(source: str) -> CompiledExpr fails { ExprError } {
+    compile_expr_inner(source, false)?
+}
+
+pub fn compile_validation(source: str) -> CompiledExpr fails { ExprError } {
+    compile_expr_inner(source, false)?
+}
+
+pub fn compile_analysis(source: str) -> CompiledExpr fails { ExprError } {
+    compile_expr_inner(source, false)?
+}
+
+pub fn CompiledExpr.is_empty(e: CompiledExpr) -> bool {
+    e.kind is CompiledKind.Empty
+}
+
+pub fn CompiledExpr.needs_tokenizer(e: CompiledExpr) -> bool {
+    e.needs_tok
+}
+
+// ---------------------------------------------------------------------------
+// Runtime Evaluation
+// ---------------------------------------------------------------------------
+
+priv enum Val {
+    Nil,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    List { items: Vec<Val> },
+    FindingRef,
+    AttributesRef,
+    CapturesRef,
+    CryptoNs,
+}
+
+priv struct VarBinding {
+    priv name: str,
+    priv val: Val,
+}
+
+priv fn val_clone(v: Val) -> Val {
+    match v {
+        Val.Nil => Val.Nil,
+        Val.Bool { v: b } => Val.Bool { v: b },
+        Val.Int { v: n } => Val.Int { v: n },
+        Val.Float { v: f } => Val.Float { v: f },
+        Val.Str { v: s } => Val.Str { v: s.clone() },
+        Val.List { items } => {
+            let out: Vec<Val> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(val_clone(items[i]))
+                i = i + 1u64
+            }
+            Val.List { items: move out }
+        },
+        Val.FindingRef => Val.FindingRef,
+        Val.AttributesRef => Val.AttributesRef,
+        Val.CapturesRef => Val.CapturesRef,
+        Val.CryptoNs => Val.CryptoNs,
+    }
+}
+
+priv fn val_to_bool(v: Val) -> bool {
+    match v {
+        Val.Bool { v: b } => b,
+        Val.Int { v: n } => n != 0i64,
+        Val.Float { v: f } => f != 0.0,
+        Val.Str { v: s } => !s.is_empty(),
+        Val.List { items } => !items.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn val_as_str(v: Val) -> Option<str> {
+    match v {
+        Val.Str { v: s } => Option.Some(s.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn val_as_i64(v: Val) -> Option<i64> {
+    match v {
+        Val.Int { v: n } => Option.Some(n),
+        Val.Float { v: f } => Option.Some(f.to_i64()),
+        _ => Option.None,
+    }
+}
+
+priv fn val_as_f64(v: Val) -> Option<f64> {
+    match v {
+        Val.Float { v: f } => Option.Some(f),
+        Val.Int { v: n } => Option.Some(n.to_f64()),
+        _ => Option.None,
+    }
+}
+
+priv fn val_eq(a: Val, b: Val) -> bool {
+    match a {
+        Val.Nil => b is Val.Nil,
+        Val.Bool { v: av } => match b { Val.Bool { v: bv } => av == bv, _ => false },
+        Val.Int { v: av } => match b {
+            Val.Int { v: bv } => av == bv,
+            Val.Float { v: bv } => av.to_f64() == bv,
+            _ => false,
+        },
+        Val.Float { v: av } => match b {
+            Val.Float { v: bv } => av == bv,
+            Val.Int { v: bv } => av == bv.to_f64(),
+            _ => false,
+        },
+        Val.Str { v: av } => match b { Val.Str { v: bv } => av == bv, _ => false },
+        Val.List { items: ai } => match b {
+            Val.List { items: bi } => {
+                if ai.len() != bi.len() { return false }
+                let i: u64 = 0u64
+                while i < ai.len() {
+                    if !val_eq(ai[i], bi[i]) { return false }
+                    i = i + 1u64
+                }
+                true
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn val_cmp(a: Val, b: Val) -> Option<i64> {
+    match a {
+        Val.Int { v: av } => match b {
+            Val.Int { v: bv } => {
+                if av < bv { Option.Some(-1i64) } else if av > bv { Option.Some(1i64) } else { Option.Some(0i64) }
+            },
+            Val.Float { v: bv } => {
+                let af: f64 = av.to_f64()
+                if af < bv { Option.Some(-1i64) } else if af > bv { Option.Some(1i64) } else if af == bv { Option.Some(0i64) } else { Option.None }
+            },
+            _ => Option.None,
+        },
+        Val.Float { v: av } => match b {
+            Val.Float { v: bv } => {
+                if av < bv { Option.Some(-1i64) } else if av > bv { Option.Some(1i64) } else if av == bv { Option.Some(0i64) } else { Option.None }
+            },
+            Val.Int { v: bv } => {
+                let bf: f64 = bv.to_f64()
+                if av < bf { Option.Some(-1i64) } else if av > bf { Option.Some(1i64) } else if av == bf { Option.Some(0i64) } else { Option.None }
+            },
+            _ => Option.None,
+        },
+        Val.Str { v: av } => match b {
+            Val.Str { v: bv } => {
+                match std.bytes.cmp(av, bv) {
+                    std.Ordering.Less => Option.Some(-1i64),
+                    std.Ordering.Greater => Option.Some(1i64),
+                    std.Ordering.Equal => Option.Some(0i64),
+                }
+            },
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+/// Safe UTF-8 byte-range slice matching Go's `s[lo:hi]` without ever trapping on
+/// mid-codepoint boundaries.
+priv fn slice_str_bytes(s: str, lo_in: u64, hi_in: u64) -> str {
+    let d: [u8] = s
+    let n: u64 = d.len
+    let lo: u64 = if lo_in > n { n } else { lo_in }
+    let hi: u64 = if hi_in > n { n } else { hi_in }
+    if lo >= hi { return "" }
+    if s.is_char_boundary(lo) && s.is_char_boundary(hi) {
+        return s[lo..hi].clone()
+    }
+    std.text.from_utf8_lossy(d[lo..hi])
+}
+
+priv fn clamp_slice_idx(v: i64, n: u64) -> u64 {
+    if v <= 0i64 { return 0u64 }
+    let u: u64 = v.to_u64()
+    if u > n { n } else { u }
+}
+
+priv fn replace_n(s: str, old: str, new_s: str, limit: i64) -> str {
+    if limit == 0i64 { return s.clone() }
+    if limit < 0i64 {
+        if old.is_empty() { return s.clone() }
+        return s.replace(old, new_s)
+    }
+    let old_len: u64 = old.len()
+    if old_len == 0u64 { return s.clone() }
+    let n: u64 = s.len()
+    if old_len > n { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let sb: [u8] = s
+    let pos: u64 = 0u64
+    let done: i64 = 0i64
+    while pos < n && done < limit {
+        let hit: u64 = std.bytes.find(sb, pos, n, old)
+        if hit >= n { break }
+        out.push_bytes(sb[pos..hit])
+        out.push_str(new_s)
+        pos = hit + old_len
+        done = done + 1i64
+    }
+    if done == 0i64 { return s.clone() }
+    out.push_bytes(sb[pos..n])
+    bytes_to_str_lossy(out)
+}
+
+priv fn split_go(s: str, sep: str) -> Vec<str> {
+    if !sep.is_empty() {
+        return s.split(sep)
+    }
+    // Go `strings.Split(s, "")` splits into individual UTF-8 scalars.
+    let d: [u8] = s
+    let n: u64 = d.len
+    let out: Vec<str> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < n {
+        let (_, w) = decode_utf8_at(d, pos)
+        out.push(slice_str_bytes(s, pos, pos + w))
+        pos = pos + w
+    }
+    out
+}
+
+priv fn trim_cutset(s: str, cutset: str) -> str {
+    if s.is_empty() || cutset.is_empty() { return s.clone() }
+    let d: [u8] = s
+    let n: u64 = d.len
+    let lo: u64 = 0u64
+    while lo < n {
+        let (_, w) = decode_utf8_at(d, lo)
+        let ch: str = slice_str_bytes(s, lo, lo + w)
+        if !cutset.contains(ch) { break }
+        lo = lo + w
+    }
+    let hi: u64 = n
+    while hi > lo {
+        // step back to UTF-8 scalar boundary
+        let prev: u64 = hi - 1u64
+        while prev > lo && (d[prev] & 0xC0u8) == 0x80u8 {
+            prev = prev - 1u64
+        }
+        let ch: str = slice_str_bytes(s, prev, hi)
+        if !cutset.contains(ch) { break }
+        hi = prev
+    }
+    slice_str_bytes(s, lo, hi)
+}
+
+priv fn repeat_str(s: str, count: i64) -> str {
+    if count <= 0i64 || s.is_empty() { return "" }
+    let c: u64 = count.to_u64()
+    let slen: u64 = s.len()
+    // Cap at 16 MiB to guard against pathological repeat sizes.
+    if c > 16777216u64 / slen { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c * slen)
+    let i: u64 = 0u64
+    while i < c {
+        out.push_str(s)
+        i = i + 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn decode_from_base64(s: str) -> str {
+    let raw_opt: Option<Vec<u8>> = try { Option.Some(std.enc.base64_decode_vec(s, std.enc.Base64.Standard)?) } catch { std.Malformed { .. } => Option.None }
+    match raw_opt {
+        .Some(raw) => {
+            try {
+                std.text.from_utf8_slice(raw.view_of())?
+            } catch {
+                std.Malformed { .. } => std.text.from_utf8_lossy(raw.view_of()),
+            }
+        },
+        .None => "",
+    }
+}
+
+priv fn lookup_attr(key: str, path: str, confidence: str, attributes: Map<str, str>) -> str {
+    if key == "confidence" && !confidence.is_empty() {
+        return confidence.clone()
+    }
+    if attributes.get_view(key) is .Some(v) {
+        if key == "path" && v.is_empty() && !path.is_empty() {
+            return path.clone()
+        }
+        return v.to_owned()
+    }
+    if key == "path" { return path.clone() }
+    ""
+}
+
+priv fn lookup_finding_field(ctx: FilterContext, key: str) -> Val {
+    if key == "secret" { return Val.Str { v: ctx.secret.clone() } }
+    if key == "match" { return Val.Str { v: ctx.match_full.clone() } }
+    if key == "line" { return Val.Str { v: ctx.line.clone() } }
+    if key == "rule_id" { return Val.Str { v: ctx.rule_id.clone() } }
+    if key == "description" { return Val.Str { v: ctx.description.clone() } }
+    if key == "confidence" { return Val.Str { v: ctx.confidence.clone() } }
+    if key == "context" { return Val.Str { v: ctx.context.clone() } }
+    if key == "captures" { return Val.CapturesRef }
+    if key == "entropy" { return Val.Str { v: ctx.entropy_str.clone() } }
+    if key == "fragment_raw" { return Val.Str { v: ctx.fragment_raw.clone() } }
+    if key == "match_start_idx" { return Val.Int { v: ctx.match_start_idx.to_i64() } }
+    if key == "match_end_idx" { return Val.Int { v: ctx.match_end_idx.to_i64() } }
+    if key == "match_line_start_idx" { return Val.Int { v: ctx.match_line_start_idx.to_i64() } }
+    if key == "match_line_end_idx" { return Val.Int { v: ctx.match_line_end_idx.to_i64() } }
+    Val.Nil
+}
+
+priv fn val_to_str_slice(v: Val) -> Option<Vec<str>> {
+    match v {
+        Val.List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    Val.Str { v: s } => out.push(s.clone()),
+                    _ => return Option.None,
+                }
+                i = i + 1u64
+            }
+            Option.Some(move out)
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn val_is_all_strings(items: Vec<Val>) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if !(items[i] is Val.Str) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn eval_token_ratio_shared(
+    s: str,
+    shared_tok: Option<TokenCounter>,
+    mut local_tok: Option<TokenCounter>,
+) -> f64 {
+    if shared_tok is .Some(t) {
+        return token_ratio(t, s)
+    }
+    if local_tok is .None {
+        local_tok = try { Option.Some(TokenCounter.load_embedded()?) } catch { ExprError { .. } => Option.None }
+    }
+    match local_tok {
+        .Some(t) => token_ratio(t, s),
+        .None => 0.0,
+    }
+}
+
+priv fn eval_fails_tok_eff_shared(
+    s: str,
+    shared_tok: Option<TokenCounter>,
+    shared_words: Option<WordDict>,
+    mut local_tok: Option<TokenCounter>,
+    mut local_words: Option<WordDict>,
+) -> bool {
+    if shared_tok is .Some(t) && shared_words is .Some(w) {
+        return fails_token_efficiency(t, w, s)
+    }
+    if shared_tok is .Some(t) {
+        if local_words is .None {
+            local_words = try { Option.Some(WordDict.load_embedded()?) } catch { ExprError { .. } => Option.None }
+        }
+        return match local_words {
+            .Some(w) => fails_token_efficiency(t, w, s),
+            .None => false,
+        }
+    }
+    if local_tok is .None {
+        local_tok = try { Option.Some(TokenCounter.load_embedded()?) } catch { ExprError { .. } => Option.None }
+    }
+    if shared_words is .Some(w) {
+        return match local_tok {
+            .Some(t) => fails_token_efficiency(t, w, s),
+            .None => false,
+        }
+    }
+    if local_words is .None {
+        local_words = try { Option.Some(WordDict.load_embedded()?) } catch { ExprError { .. } => Option.None }
+    }
+    match local_tok {
+        .Some(t) => match local_words {
+            .Some(w) => fails_token_efficiency(t, w, s),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn eval_matches_any_re(target: Val, re: CompiledRegex, mut scratch: regex.Scratch) -> bool {
+    match target {
+        Val.Str { v: s } => compiled_regex_is_match(re, s, mut scratch),
+        Val.List { items } => {
+            if !val_is_all_strings(items) { return false }
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i] is Val.Str { v: s } {
+                    if compiled_regex_is_match(re, s, mut scratch) { return true }
+                }
+                i = i + 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn eval_contains_any_cm(target: Val, cm: IcaseMultiMatcher) -> bool {
+    match target {
+        Val.Str { v: s } => icase_multi_contains(cm, s),
+        Val.List { items } => {
+            if !val_is_all_strings(items) { return false }
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i] is Val.Str { v: s } {
+                    if icase_multi_contains(cm, s) { return true }
+                }
+                i = i + 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn eval_starts_with_any_list(target: Val, prefixes: Vec<str>) -> bool {
+    if prefixes.is_empty() { return false }
+    match target {
+        Val.Str { v: s } => {
+            let k: u64 = 0u64
+            while k < prefixes.len() {
+                if s.starts_with(prefixes[k]) { return true }
+                k = k + 1u64
+            }
+            false
+        },
+        Val.List { items } => {
+            if !val_is_all_strings(items) { return false }
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i] is Val.Str { v: s } {
+                    let k: u64 = 0u64
+                    while k < prefixes.len() {
+                        if s.starts_with(prefixes[k]) { return true }
+                        k = k + 1u64
+                    }
+                }
+                i = i + 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn eval_intersects_list(target: Val, candidates: Vec<str>) -> bool {
+    if candidates.is_empty() { return false }
+    match target {
+        Val.Str { v: s } => {
+            let k: u64 = 0u64
+            while k < candidates.len() {
+                if s == candidates[k] { return true }
+                k = k + 1u64
+            }
+            false
+        },
+        Val.List { items } => {
+            if !val_is_all_strings(items) { return false }
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i] is Val.Str { v: s } {
+                    let k: u64 = 0u64
+                    while k < candidates.len() {
+                        if s == candidates[k] { return true }
+                        k = k + 1u64
+                    }
+                }
+                i = i + 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn eval_node(
+    e: CompiledExpr,
+    node_id: u32,
+    mut ctx: FilterContext,
+    shared_tok: Option<TokenCounter>,
+    shared_words: Option<WordDict>,
+    mut local_tok: Option<TokenCounter>,
+    mut local_words: Option<WordDict>,
+    mut scratch: regex.Scratch,
+    mut vars: Vec<VarBinding>,
+    mut hash_stack: Vec<Val>,
+) -> Val {
+    match e.nodes[node_id.to_u64()] {
+        ExprNode.LitBool { v } => Val.Bool { v },
+        ExprNode.LitInt { v } => Val.Int { v },
+        ExprNode.LitFloat { v } => Val.Float { v },
+        ExprNode.LitStr { v } => Val.Str { v: v.clone() },
+        ExprNode.LitNil => Val.Nil,
+        ExprNode.Ident { name } => {
+            // Scan lexical let-bindings from innermost to outermost first.
+            let i: u64 = vars.len()
+            while i > 0u64 {
+                i = i - 1u64
+                if vars[i].name == name {
+                    return val_clone(vars[i].val)
+                }
+            }
+            if name == "finding" { return Val.FindingRef }
+            if name == "attributes" { return Val.AttributesRef }
+            if name == "crypto" { return Val.CryptoNs }
+            Val.Nil
+        },
+        ExprNode.HashItem => {
+            if hash_stack.is_empty() { Val.Nil } else { val_clone(hash_stack[hash_stack.len() - 1u64]) }
+        },
+        ExprNode.HashAcc => Val.Nil,
+        ExprNode.HashIndex => Val.Nil,
+        ExprNode.List { items } => {
+            let out: Vec<Val> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(eval_node(e, items[i], mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack))
+                i = i + 1u64
+            }
+            Val.List { items: move out }
+        },
+        ExprNode.MapLit { .. } => Val.Nil,
+        ExprNode.Lambda { .. } => Val.Nil,
+        ExprNode.Unary { op, expr } => {
+            let v: Val = eval_node(e, expr, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            if op == UnOp.Not {
+                return Val.Bool { v: !val_to_bool(v) }
+            }
+            if op == UnOp.Neg {
+                return match v {
+                    Val.Int { v: n } => Val.Int { v: 0i64 - n },
+                    Val.Float { v: f } => Val.Float { v: 0.0 - f },
+                    _ => Val.Int { v: 0i64 },
+                }
+            }
+            v
+        },
+        ExprNode.Binary { op, lhs, rhs } => {
+            // Short-circuiting operators first!
+            if op == BinOp.Or {
+                let lv: Val = eval_node(e, lhs, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+                if val_to_bool(lv) { return Val.Bool { v: true } }
+                let rv: Val = eval_node(e, rhs, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+                return Val.Bool { v: val_to_bool(rv) }
+            }
+            if op == BinOp.And {
+                let lv: Val = eval_node(e, lhs, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+                if !val_to_bool(lv) { return Val.Bool { v: false } }
+                let rv: Val = eval_node(e, rhs, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+                return Val.Bool { v: val_to_bool(rv) }
+            }
+            if op == BinOp.NullCoalesce {
+                let lv: Val = eval_node(e, lhs, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+                if !(lv is Val.Nil) { return lv }
+                return eval_node(e, rhs, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            }
+            let lv: Val = eval_node(e, lhs, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            let rv: Val = eval_node(e, rhs, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            eval_binary_vals(op, move lv, move rv, ctx, mut scratch)
+        },
+        ExprNode.Ternary { cond, then_e, else_e } => {
+            let cv: Val = eval_node(e, cond, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            if val_to_bool(cv) {
+                eval_node(e, then_e, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            } else {
+                eval_node(e, else_e, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            }
+        },
+        ExprNode.Let { name, val, body } => {
+            let v: Val = eval_node(e, val, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            if name == "_" {
+                return eval_node(e, body, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            }
+            vars.push(VarBinding { name: name.clone(), val: move v })
+            let res: Val = eval_node(e, body, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            vars.truncate(vars.len() - 1u64)
+            res
+        },
+        ExprNode.Member { obj, field, optional } => {
+            let ov: Val = eval_node(e, obj, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            if optional && (ov is Val.Nil) { return Val.Nil }
+            eval_field_access(ov, field, ctx)
+        },
+        ExprNode.Index { obj, idx, optional } => {
+            let ov: Val = eval_node(e, obj, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            if optional && (ov is Val.Nil) { return Val.Nil }
+            let iv: Val = eval_node(e, idx, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            eval_index_access(ov, iv, ctx)
+        },
+        ExprNode.Slice { obj, lo, hi } => {
+            let ov: Val = eval_node(e, obj, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            let lo_opt: Option<i64> = match lo {
+                .Some(lid) => val_as_i64(eval_node(e, lid, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)),
+                .None => Option.None,
+            }
+            let hi_opt: Option<i64> = match hi {
+                .Some(hid) => val_as_i64(eval_node(e, hid, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)),
+                .None => Option.None,
+            }
+            eval_slice_access(ov, lo_opt, hi_opt)
+        },
+        ExprNode.MatchesConst { target, re_idx } => {
+            let tv: Val = eval_node(e, target, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            match tv {
+                Val.Str { v: s } => Val.Bool { v: compiled_regex_is_match(e.regexes[re_idx.to_u64()], s, mut scratch) },
+                _ => Val.Bool { v: false },
+            }
+        },
+        ExprNode.MatchesAnyConst { target, re_idx } => {
+            let tv: Val = eval_node(e, target, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            Val.Bool { v: eval_matches_any_re(tv, e.regexes[re_idx.to_u64()], mut scratch) }
+        },
+        ExprNode.FindMatchConst { target, re_idx } => {
+            let tv: Val = eval_node(e, target, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            match tv {
+                Val.Str { v: s } => Val.Str { v: compiled_regex_find(e.regexes[re_idx.to_u64()], s, mut scratch) },
+                _ => Val.Str { v: "" },
+            }
+        },
+        ExprNode.ContainsAnyConst { target, cm_idx } => {
+            let tv: Val = eval_node(e, target, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            Val.Bool { v: eval_contains_any_cm(tv, e.contains_matchers[cm_idx.to_u64()]) }
+        },
+        ExprNode.StartsWithAnyConst { target, list_idx } => {
+            let tv: Val = eval_node(e, target, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            Val.Bool { v: eval_starts_with_any_list(tv, e.str_lists[list_idx.to_u64()]) }
+        },
+        ExprNode.IntersectsConst { target, list_idx } => {
+            let tv: Val = eval_node(e, target, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            Val.Bool { v: eval_intersects_list(tv, e.str_lists[list_idx.to_u64()]) }
+        },
+        ExprNode.Call { callee, args } => {
+            eval_call(e, callee, args, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+        },
+    }
+}
+
+priv fn eval_field_access(ov: Val, field: str, ctx: FilterContext) -> Val {
+    match ov {
+        Val.FindingRef => lookup_finding_field(ctx, field),
+        Val.AttributesRef => Val.Str { v: lookup_attr(field, ctx.path, ctx.confidence, ctx.attributes) },
+        Val.CapturesRef => {
+            match ctx.captures.get_view(field) {
+                .Some(v) => Val.Str { v: v.to_owned() },
+                .None => Val.Str { v: "" },
+            }
+        },
+        _ => Val.Nil,
+    }
+}
+
+priv fn eval_index_access(ov: Val, iv: Val, ctx: FilterContext) -> Val {
+    match ov {
+        Val.FindingRef => match iv {
+            Val.Str { v: k } => lookup_finding_field(ctx, k),
+            _ => Val.Nil,
+        },
+        Val.AttributesRef => match iv {
+            Val.Str { v: k } => Val.Str { v: lookup_attr(k, ctx.path, ctx.confidence, ctx.attributes) },
+            _ => Val.Str { v: "" },
+        },
+        Val.CapturesRef => match iv {
+            Val.Str { v: k } => match ctx.captures.get_view(k) {
+                .Some(v) => Val.Str { v: v.to_owned() },
+                .None => Val.Str { v: "" },
+            },
+            _ => Val.Str { v: "" },
+        },
+        Val.List { items } => match val_as_i64(iv) {
+            .Some(idx_i) => {
+                let n: i64 = items.len().to_i64()
+                let resolved: i64 = if idx_i < 0i64 { n + idx_i } else { idx_i }
+                if resolved >= 0i64 && resolved < n {
+                    val_clone(items[resolved.to_u64()])
+                } else {
+                    Val.Nil
+                }
+            },
+            .None => Val.Nil,
+        },
+        Val.Str { v: s } => match val_as_i64(iv) {
+            .Some(idx_i) => {
+                let n: i64 = s.len().to_i64()
+                let resolved: i64 = if idx_i < 0i64 { n + idx_i } else { idx_i }
+                if resolved >= 0i64 && resolved < n {
+                    let u: u64 = resolved.to_u64()
+                    Val.Str { v: slice_str_bytes(s, u, u + 1u64) }
+                } else {
+                    Val.Str { v: "" }
+                }
+            },
+            .None => Val.Str { v: "" },
+        },
+        _ => Val.Nil,
+    }
+}
+
+priv fn eval_slice_access(ov: Val, lo_opt: Option<i64>, hi_opt: Option<i64>) -> Val {
+    match ov {
+        Val.Str { v: s } => {
+            let n: u64 = s.len()
+            let lo: u64 = match lo_opt { .Some(v) => clamp_slice_idx(v, n), .None => 0u64 }
+            let hi: u64 = match hi_opt { .Some(v) => clamp_slice_idx(v, n), .None => n }
+            Val.Str { v: slice_str_bytes(s, lo, hi) }
+        },
+        Val.List { items } => {
+            let n: u64 = items.len()
+            let lo: u64 = match lo_opt { .Some(v) => clamp_slice_idx(v, n), .None => 0u64 }
+            let hi: u64 = match hi_opt { .Some(v) => clamp_slice_idx(v, n), .None => n }
+            let out: Vec<Val> = Vec.new()
+            if lo < hi {
+                let i: u64 = lo
+                while i < hi {
+                    out.push(val_clone(items[i]))
+                    i = i + 1u64
+                }
+            }
+            Val.List { items: move out }
+        },
+        _ => Val.Nil,
+    }
+}
+
+priv fn eval_in_op(lv: Val, rv: Val, ctx: FilterContext) -> bool {
+    match rv {
+        Val.List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if val_eq(lv, items[i]) { return true }
+                i = i + 1u64
+            }
+            false
+        },
+        Val.Str { v: hay } => match lv {
+            Val.Str { v: needle } => hay.contains(needle),
+            _ => false,
+        },
+        Val.AttributesRef => match lv {
+            Val.Str { v: k } => ctx.attributes.contains(k) || (k == "path" && !ctx.path.is_empty()),
+            _ => false,
+        },
+        Val.CapturesRef => match lv {
+            Val.Str { v: k } => ctx.captures.contains(k),
+            _ => false,
+        },
+        Val.FindingRef => match lv {
+            Val.Str { v: k } => !(lookup_finding_field(ctx, k) is Val.Nil),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn eval_binary_vals(op: BinOp, move lv: Val, move rv: Val, ctx: FilterContext, mut scratch: regex.Scratch) -> Val {
+    if op == BinOp.Eq { return Val.Bool { v: val_eq(lv, rv) } }
+    if op == BinOp.Ne { return Val.Bool { v: !val_eq(lv, rv) } }
+    if op == BinOp.Lt {
+        return Val.Bool { v: match val_cmp(lv, rv) { .Some(c) => c < 0i64, .None => false } }
+    }
+    if op == BinOp.Le {
+        return Val.Bool { v: match val_cmp(lv, rv) { .Some(c) => c <= 0i64, .None => false } }
+    }
+    if op == BinOp.Gt {
+        return Val.Bool { v: match val_cmp(lv, rv) { .Some(c) => c > 0i64, .None => false } }
+    }
+    if op == BinOp.Ge {
+        return Val.Bool { v: match val_cmp(lv, rv) { .Some(c) => c >= 0i64, .None => false } }
+    }
+    if op == BinOp.Contains {
+        return match (lv, rv) {
+            (Val.Str { v: a }, Val.Str { v: b }) => Val.Bool { v: a.contains(b) },
+            _ => Val.Bool { v: false },
+        }
+    }
+    if op == BinOp.StartsWith {
+        return match (lv, rv) {
+            (Val.Str { v: a }, Val.Str { v: b }) => Val.Bool { v: a.starts_with(b) },
+            _ => Val.Bool { v: false },
+        }
+    }
+    if op == BinOp.EndsWith {
+        return match (lv, rv) {
+            (Val.Str { v: a }, Val.Str { v: b }) => Val.Bool { v: a.ends_with(b) },
+            _ => Val.Bool { v: false },
+        }
+    }
+    if op == BinOp.Matches {
+        return match (lv, rv) {
+            (Val.Str { v: s }, Val.Str { v: pat }) => {
+                let re_opt: Option<regex.Matcher> = try { Option.Some(compile_single_regex(pat)?) } catch { ExprError { .. } => Option.None }
+                match re_opt {
+                    .Some(m) => Val.Bool { v: m.is_match_bytes_at_scratch(s, 0u64, mut scratch) },
+                    .None => Val.Bool { v: false },
+                }
+            },
+            _ => Val.Bool { v: false },
+        }
+    }
+    if op == BinOp.In { return Val.Bool { v: eval_in_op(lv, rv, ctx) } }
+    if op == BinOp.NotIn { return Val.Bool { v: !eval_in_op(lv, rv, ctx) } }
+
+    if op == BinOp.Add {
+        return match (lv, rv) {
+            (Val.Int { v: a }, Val.Int { v: b }) => Val.Int { v: a + b },
+            (Val.Float { v: a }, Val.Float { v: b }) => Val.Float { v: a + b },
+            (Val.Int { v: a }, Val.Float { v: b }) => Val.Float { v: a.to_f64() + b },
+            (Val.Float { v: a }, Val.Int { v: b }) => Val.Float { v: a + b.to_f64() },
+            (Val.Str { v: a }, Val.Str { v: b }) => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len())
+                out.push_str(a)
+                out.push_str(b)
+                Val.Str { v: bytes_to_str_lossy(out) }
+            },
+            _ => Val.Nil,
+        }
+    }
+    if op == BinOp.Sub {
+        return match (lv, rv) {
+            (Val.Int { v: a }, Val.Int { v: b }) => Val.Int { v: a - b },
+            (Val.Float { v: a }, Val.Float { v: b }) => Val.Float { v: a - b },
+            (Val.Int { v: a }, Val.Float { v: b }) => Val.Float { v: a.to_f64() - b },
+            (Val.Float { v: a }, Val.Int { v: b }) => Val.Float { v: a - b.to_f64() },
+            _ => Val.Nil,
+        }
+    }
+    if op == BinOp.Mul {
+        return match (lv, rv) {
+            (Val.Int { v: a }, Val.Int { v: b }) => Val.Int { v: a * b },
+            (Val.Float { v: a }, Val.Float { v: b }) => Val.Float { v: a * b },
+            (Val.Int { v: a }, Val.Float { v: b }) => Val.Float { v: a.to_f64() * b },
+            (Val.Float { v: a }, Val.Int { v: b }) => Val.Float { v: a * b.to_f64() },
+            _ => Val.Nil,
+        }
+    }
+    if op == BinOp.Div {
+        if val_as_f64(lv) is .Some(a) && val_as_f64(rv) is .Some(b) {
+            if b == 0.0 { return Val.Float { v: 0.0 } }
+            return Val.Float { v: a / b }
+        }
+        return Val.Nil
+    }
+    if op == BinOp.Mod {
+        if val_as_i64(lv) is .Some(a) && val_as_i64(rv) is .Some(b) {
+            if b == 0i64 || (a == std.i64.MIN && b == -1i64) { return Val.Int { v: 0i64 } }
+            return Val.Int { v: a % b }
+        }
+        return Val.Nil
+    }
+    Val.Nil
+}
+
+priv fn eval_higher_order(
+    e: CompiledExpr,
+    name: str,
+    arr_node: u32,
+    lambda_node: u32,
+    mut ctx: FilterContext,
+    shared_tok: Option<TokenCounter>,
+    shared_words: Option<WordDict>,
+    mut local_tok: Option<TokenCounter>,
+    mut local_words: Option<WordDict>,
+    mut scratch: regex.Scratch,
+    mut vars: Vec<VarBinding>,
+    mut hash_stack: Vec<Val>,
+) -> Val {
+    let body_id: u32 = match e.nodes[lambda_node.to_u64()] {
+        ExprNode.Lambda { body } => body,
+        _ => lambda_node,
+    }
+    let arr_val: Val = eval_node(e, arr_node, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+    let items: Vec<Val> = match arr_val {
+        Val.List { items: xs } => move xs,
+        _ => Vec.new(),
+    }
+    let n: u64 = items.len()
+    if name == "map" {
+        let out: Vec<Val> = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            hash_stack.push(val_clone(items[i]))
+            let r: Val = eval_node(e, body_id, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            hash_stack.truncate(hash_stack.len() - 1u64)
+            out.push(move r)
+            i = i + 1u64
+        }
+        return Val.List { items: move out }
+    }
+    if name == "filter" {
+        let out: Vec<Val> = Vec.new()
+        let i: u64 = 0u64
+        while i < n {
+            hash_stack.push(val_clone(items[i]))
+            let r: Val = eval_node(e, body_id, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            hash_stack.truncate(hash_stack.len() - 1u64)
+            if val_to_bool(r) {
+                out.push(val_clone(items[i]))
+            }
+            i = i + 1u64
+        }
+        return Val.List { items: move out }
+    }
+    if name == "any" {
+        let i: u64 = 0u64
+        while i < n {
+            hash_stack.push(val_clone(items[i]))
+            let r: Val = eval_node(e, body_id, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            hash_stack.truncate(hash_stack.len() - 1u64)
+            if val_to_bool(r) { return Val.Bool { v: true } }
+            i = i + 1u64
+        }
+        return Val.Bool { v: false }
+    }
+    if name == "all" {
+        let i: u64 = 0u64
+        while i < n {
+            hash_stack.push(val_clone(items[i]))
+            let r: Val = eval_node(e, body_id, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            hash_stack.truncate(hash_stack.len() - 1u64)
+            if !val_to_bool(r) { return Val.Bool { v: false } }
+            i = i + 1u64
+        }
+        return Val.Bool { v: true }
+    }
+    if name == "none" {
+        let i: u64 = 0u64
+        while i < n {
+            hash_stack.push(val_clone(items[i]))
+            let r: Val = eval_node(e, body_id, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            hash_stack.truncate(hash_stack.len() - 1u64)
+            if val_to_bool(r) { return Val.Bool { v: false } }
+            i = i + 1u64
+        }
+        return Val.Bool { v: true }
+    }
+    if name == "count" {
+        let cnt: i64 = 0i64
+        let i: u64 = 0u64
+        while i < n {
+            hash_stack.push(val_clone(items[i]))
+            let r: Val = eval_node(e, body_id, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            hash_stack.truncate(hash_stack.len() - 1u64)
+            if val_to_bool(r) { cnt = cnt + 1i64 }
+            i = i + 1u64
+        }
+        return Val.Int { v: cnt }
+    }
+    if name == "one" {
+        let cnt: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            hash_stack.push(val_clone(items[i]))
+            let r: Val = eval_node(e, body_id, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            hash_stack.truncate(hash_stack.len() - 1u64)
+            if val_to_bool(r) {
+                cnt = cnt + 1u64
+                if cnt > 1u64 { return Val.Bool { v: false } }
+            }
+            i = i + 1u64
+        }
+        return Val.Bool { v: cnt == 1u64 }
+    }
+    if name == "find" {
+        let i: u64 = 0u64
+        while i < n {
+            hash_stack.push(val_clone(items[i]))
+            let r: Val = eval_node(e, body_id, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            hash_stack.truncate(hash_stack.len() - 1u64)
+            if val_to_bool(r) { return val_clone(items[i]) }
+            i = i + 1u64
+        }
+        return Val.Nil
+    }
+    Val.Nil
+}
+
+priv fn eval_min_max(args: Vec<Val>, is_max: bool) -> Val {
+    if args.is_empty() { return Val.Nil }
+    if args.len() == 1u64 {
+        match args[0] {
+            Val.List { items } => return eval_min_max(items, is_max),
+            _ => return val_clone(args[0]),
+        }
+    }
+    let has_float: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] is Val.Float { has_float = true; break }
+        i = i + 1u64
+    }
+    if has_float {
+        let best: f64 = val_as_f64(args[0]) ?? 0.0
+        let k: u64 = 1u64
+        while k < args.len() {
+            let cur: f64 = val_as_f64(args[k]) ?? 0.0
+            if (is_max && cur > best) || (!is_max && cur < best) { best = cur }
+            k = k + 1u64
+        }
+        return Val.Float { v: best }
+    }
+    let best: i64 = val_as_i64(args[0]) ?? 0i64
+    let k: u64 = 1u64
+    while k < args.len() {
+        let cur: i64 = val_as_i64(args[k]) ?? 0i64
+        if (is_max && cur > best) || (!is_max && cur < best) { best = cur }
+        k = k + 1u64
+    }
+    Val.Int { v: best }
+}
+
+priv fn eval_call(
+    e: CompiledExpr,
+    callee: u32,
+    args: Vec<u32>,
+    mut ctx: FilterContext,
+    shared_tok: Option<TokenCounter>,
+    shared_words: Option<WordDict>,
+    mut local_tok: Option<TokenCounter>,
+    mut local_words: Option<WordDict>,
+    mut scratch: regex.Scratch,
+    mut vars: Vec<VarBinding>,
+    mut hash_stack: Vec<Val>,
+) -> Val {
+    // Method / namespace call: e.g. `crypto.sha256(s)`
+    match e.nodes[callee.to_u64()] {
+        ExprNode.Member { obj, field, .. } => {
+            let ov: Val = eval_node(e, obj, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            if ov is Val.CryptoNs {
+                if field == "sha256" && args.len() == 1u64 {
+                    let av: Val = eval_node(e, args[0], mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+                    if val_as_str(av) is .Some(s) {
+                        return Val.Str { v: std.enc.hex_32(std.crypto.sha256(s)) }
+                    }
+                    return Val.Str { v: "" }
+                }
+            }
+            return Val.Nil
+        },
+        _ => (),
+    }
+
+    let name: str = match e.nodes[callee.to_u64()] {
+        ExprNode.Ident { name: n } => n.clone(),
+        _ => return Val.Nil,
+    }
+
+    // Higher-order functions with lazy lambda argument
+    if args.len() == 2u64
+        && (name == "map" || name == "filter" || name == "any" || name == "all"
+            || name == "none" || name == "count" || name == "one" || name == "find")
+    {
+        return eval_higher_order(e, name, args[0], args[1], mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+    }
+
+    // Evaluate all arguments eagerly for standard functions
+    let vals: Vec<Val> = Vec.with_capacity(args.len())
+    let i: u64 = 0u64
+    while i < args.len() {
+        vals.push(eval_node(e, args[i], mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack))
+        i = i + 1u64
+    }
+
+    // Built-ins
+    if name == "len" && vals.len() == 1u64 {
+        return match vals[0] {
+            Val.Str { v: s } => Val.Int { v: s.len().to_i64() },
+            Val.List { items } => Val.Int { v: items.len().to_i64() },
+            Val.CapturesRef => Val.Int { v: ctx.captures.len().to_i64() },
+            Val.AttributesRef => Val.Int { v: ctx.attributes.len().to_i64() },
+            _ => Val.Int { v: 0i64 },
+        }
+    }
+    if name == "lower" && vals.len() == 1u64 {
+        return match vals[0] {
+            Val.Str { v: s } => Val.Str { v: ascii_lower_str(s) },
+            _ => Val.Str { v: "" },
+        }
+    }
+    if name == "upper" && vals.len() == 1u64 {
+        return match vals[0] {
+            Val.Str { v: s } => Val.Str { v: ascii_upper_str(s) },
+            _ => Val.Str { v: "" },
+        }
+    }
+    if name == "trim" && vals.len() >= 1u64 {
+        if val_as_str(vals[0]) is .Some(s) {
+            if vals.len() == 1u64 {
+                return Val.Str { v: s.trim() }
+            }
+            if val_as_str(vals[1]) is .Some(cut) {
+                return Val.Str { v: trim_cutset(s, cut) }
+            }
+            return Val.Str { v: s }
+        }
+        return Val.Str { v: "" }
+    }
+    if name == "trimPrefix" && vals.len() == 2u64 {
+        if val_as_str(vals[0]) is .Some(s) && val_as_str(vals[1]) is .Some(pref) {
+            if s.starts_with(pref) {
+                return Val.Str { v: slice_str_bytes(s, pref.len(), s.len()) }
+            }
+            return Val.Str { v: s }
+        }
+        return Val.Str { v: "" }
+    }
+    if name == "trimSuffix" && vals.len() == 2u64 {
+        if val_as_str(vals[0]) is .Some(s) && val_as_str(vals[1]) is .Some(suf) {
+            if s.ends_with(suf) {
+                return Val.Str { v: slice_str_bytes(s, 0u64, s.len() - suf.len()) }
+            }
+            return Val.Str { v: s }
+        }
+        return Val.Str { v: "" }
+    }
+    if name == "split" && vals.len() >= 2u64 {
+        if val_as_str(vals[0]) is .Some(s) && val_as_str(vals[1]) is .Some(sep) {
+            let parts: Vec<str> = split_go(s, sep)
+            let out: Vec<Val> = Vec.with_capacity(parts.len())
+            let k: u64 = 0u64
+            while k < parts.len() {
+                out.push(Val.Str { v: parts[k].clone() })
+                k = k + 1u64
+            }
+            return Val.List { items: move out }
+        }
+        return Val.List { items: Vec.new() }
+    }
+    if name == "join" && vals.len() >= 1u64 {
+        let sep: str = if vals.len() >= 2u64 { val_as_str(vals[1]) ?? "" } else { "" }
+        match vals[0] {
+            Val.List { items } => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                let k: u64 = 0u64
+                while k < items.len() {
+                    if k > 0u64 { out.push_str(sep) }
+                    if items[k] is Val.Str { v: part } {
+                        out.push_str(part)
+                    }
+                    k = k + 1u64
+                }
+                return Val.Str { v: bytes_to_str_lossy(out) }
+            },
+            _ => return Val.Str { v: "" },
+        }
+    }
+    if name == "replace" && (vals.len() == 3u64 || vals.len() == 4u64) {
+        if val_as_str(vals[0]) is .Some(s)
+            && val_as_str(vals[1]) is .Some(old)
+            && val_as_str(vals[2]) is .Some(new_s)
+        {
+            let limit: i64 = if vals.len() == 4u64 { val_as_i64(vals[3]) ?? -1i64 } else { -1i64 }
+            return Val.Str { v: replace_n(s, old, new_s, limit) }
+        }
+        return Val.Str { v: "" }
+    }
+    if name == "repeat" && vals.len() == 2u64 {
+        if val_as_str(vals[0]) is .Some(s) && val_as_i64(vals[1]) is .Some(cnt) {
+            return Val.Str { v: repeat_str(s, cnt) }
+        }
+        return Val.Str { v: "" }
+    }
+    if name == "fromBase64" && vals.len() == 1u64 {
+        return match vals[0] {
+            Val.Str { v: s } => Val.Str { v: decode_from_base64(s) },
+            _ => Val.Str { v: "" },
+        }
+    }
+    if name == "min" {
+        return eval_min_max(vals, false)
+    }
+    if name == "max" {
+        return eval_min_max(vals, true)
+    }
+    if name == "int" && vals.len() == 1u64 {
+        return match vals[0] {
+            Val.Int { v: n } => Val.Int { v: n },
+            Val.Float { v: f } => Val.Int { v: f.to_i64() },
+            Val.Bool { v: b } => Val.Int { v: if b { 1i64 } else { 0i64 } },
+            Val.Str { v: s } => Val.Int { v: try { std.num.parse_i64(s.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 } },
+            _ => Val.Int { v: 0i64 },
+        }
+    }
+    if name == "float" && vals.len() == 1u64 {
+        return match vals[0] {
+            Val.Float { v: f } => Val.Float { v: f },
+            Val.Int { v: n } => Val.Float { v: n.to_f64() },
+            Val.Bool { v: b } => Val.Float { v: if b { 1.0 } else { 0.0 } },
+            Val.Str { v: s } => Val.Float { v: try { std.num.parse_f64(s.trim())? } catch { std.Malformed { .. } => 0.0 } },
+            _ => Val.Float { v: 0.0 },
+        }
+    }
+    if name == "string" && vals.len() == 1u64 {
+        return match vals[0] {
+            Val.Str { v: s } => Val.Str { v: s.clone() },
+            Val.Int { v: n } => Val.Str { v: std.text.show(n) },
+            Val.Float { v: f } => Val.Str { v: std.text.show(f) },
+            Val.Bool { v: b } => Val.Str { v: if b { "true" } else { "false" } },
+            _ => Val.Str { v: "" },
+        }
+    }
+
+    // Betterleaks custom bindings
+    if name == "entropy" && vals.len() == 1u64 {
+        return match vals[0] {
+            Val.Str { v: s } => Val.Float { v: shannon_entropy(s) },
+            _ => Val.Float { v: 0.0 },
+        }
+    }
+    if name == "tokenRatio" && vals.len() == 1u64 {
+        return match vals[0] {
+            Val.Str { v: s } => Val.Float { v: eval_token_ratio_shared(s, shared_tok, mut local_tok) },
+            _ => Val.Float { v: 0.0 },
+        }
+    }
+    if name == "failsTokenEfficiency" && vals.len() == 1u64 {
+        return match vals[0] {
+            Val.Str { v: s } => Val.Bool { v: eval_fails_tok_eff_shared(s, shared_tok, shared_words, mut local_tok, mut local_words) },
+            _ => Val.Bool { v: false },
+        }
+    }
+    if name == "setConfidence" && vals.len() == 1u64 {
+        if val_as_str(vals[0]) is .Some(level) {
+            if level == "low" || level == "medium" || level == "high" {
+                ctx.confidence = level.clone()
+                return Val.Str { v: move level }
+            }
+        }
+        return Val.Str { v: "" }
+    }
+    if name == "matchesAny" && vals.len() == 2u64 {
+        if val_to_str_slice(vals[1]) is .Some(pats) {
+            let re_opt: Option<CompiledRegex> = try { Option.Some(compile_joined_regex(pats)?) } catch { ExprError { .. } => Option.None }
+            match re_opt {
+                .Some(re) => return Val.Bool { v: eval_matches_any_re(vals[0], re, mut scratch) },
+                .None => return Val.Bool { v: false },
+            }
+        }
+        return Val.Bool { v: false }
+    }
+    if name == "containsAny" && vals.len() == 2u64 {
+        if val_to_str_slice(vals[1]) is .Some(terms) {
+            let cm: IcaseMultiMatcher = compile_icase_multi(terms)
+            return Val.Bool { v: eval_contains_any_cm(vals[0], cm) }
+        }
+        return Val.Bool { v: false }
+    }
+    if name == "startsWithAny" && vals.len() == 2u64 {
+        if val_to_str_slice(vals[1]) is .Some(prefixes) {
+            return Val.Bool { v: eval_starts_with_any_list(vals[0], prefixes) }
+        }
+        return Val.Bool { v: false }
+    }
+    if name == "intersects" && vals.len() == 2u64 {
+        if val_to_str_slice(vals[1]) is .Some(cands) {
+            return Val.Bool { v: eval_intersects_list(vals[0], cands) }
+        }
+        return Val.Bool { v: false }
+    }
+    if name == "findMatch" && vals.len() == 2u64 {
+        if val_as_str(vals[0]) is .Some(s) && val_as_str(vals[1]) is .Some(pat) {
+            let re_opt: Option<regex.Matcher> = try { Option.Some(compile_single_regex(pat)?) } catch { ExprError { .. } => Option.None }
+            match re_opt {
+                .Some(m) => {
+                    let re: CompiledRegex = CompiledRegex.Single { m: move m }
+                    return Val.Str { v: compiled_regex_find(re, s, mut scratch) }
+                },
+                .None => return Val.Str { v: "" },
+            }
+        }
+        return Val.Str { v: "" }
+    }
+
+    Val.Nil
+}
+
+// ---------------------------------------------------------------------------
+// Public Evaluation Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Returns whether this prefilter inspects only `attributes["path"]` (enabling zero-allocation
+/// path-only fast evaluation without constructing an attributes map).
+pub fn CompiledExpr.is_path_only_prefilter(e: CompiledExpr) -> bool {
+    match e.kind {
+        CompiledKind.Empty => true,
+        CompiledKind.PrefilterAttrRegex { attr_key, .. } => attr_key == "path",
+        _ => false,
+    }
+}
+
+/// Evaluates a path-only prefilter directly against `path` without touching an attributes map.
+/// Returns `Option.None` if the prefilter reads attributes other than `"path"`.
+pub fn CompiledExpr.eval_prefilter_path_only(
+    e: CompiledExpr,
+    path: str,
+    mut scratch: regex.Scratch,
+) -> Option<bool> {
+    match e.kind {
+        CompiledKind.Empty => Option.Some(false),
+        CompiledKind.PrefilterAttrRegex { attr_key, re_idx } => {
+            if attr_key == "path" {
+                Option.Some(compiled_regex_is_match(e.regexes[re_idx.to_u64()], path, mut scratch))
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Evaluates a compiled source prefilter expression against `path` and `attributes`.
+pub fn CompiledExpr.eval_prefilter(
+    e: CompiledExpr,
+    path: str,
+    attributes: Map<str, str>,
+    mut scratch: regex.Scratch,
+) -> bool {
+    match e.kind {
+        CompiledKind.Empty => false,
+        CompiledKind.PrefilterAttrRegex { attr_key, re_idx } => {
+            if attr_key == "path" && attributes.is_empty() {
+                return compiled_regex_is_match(e.regexes[re_idx.to_u64()], path, mut scratch)
+            }
+            let val: str = lookup_attr(attr_key, path, "", attributes)
+            compiled_regex_is_match(e.regexes[re_idx.to_u64()], val, mut scratch)
+        },
+        _ => {
+            let ctx: FilterContext = FilterContext {
+                path: path.clone(),
+                attributes: attributes.clone(),
+                ..FilterContext.empty(),
+            }
+            let local_tok: Option<TokenCounter> = Option.None
+            let local_words: Option<WordDict> = Option.None
+            let vars: Vec<VarBinding> = Vec.new()
+            let hash_stack: Vec<Val> = Vec.new()
+            let v: Val = eval_node(e, e.root, mut ctx, Option.None, Option.None, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            val_to_bool(v)
+        },
+    }
+}
+
+priv fn eval_filter_core(
+    e: CompiledExpr,
+    mut ctx: FilterContext,
+    shared_tok: Option<TokenCounter>,
+    shared_words: Option<WordDict>,
+    mut local_tok: Option<TokenCounter>,
+    mut local_words: Option<WordDict>,
+    mut scratch: regex.Scratch,
+) -> bool {
+    match e.kind {
+        CompiledKind.Empty => false,
+        CompiledKind.EntropyLt { threshold } => shannon_entropy(ctx.secret) < threshold,
+        CompiledKind.EntropyLe { threshold } => shannon_entropy(ctx.secret) <= threshold,
+        CompiledKind.EntropyLtOrTokGe { ent, tok } => {
+            if shannon_entropy(ctx.secret) < ent { return true }
+            eval_token_ratio_shared(ctx.secret, shared_tok, mut local_tok) >= tok
+        },
+        CompiledKind.EntropyLeOrTokGe { ent, tok } => {
+            if shannon_entropy(ctx.secret) <= ent { return true }
+            eval_token_ratio_shared(ctx.secret, shared_tok, mut local_tok) >= tok
+        },
+        CompiledKind.PrefilterAttrRegex { attr_key, re_idx } => {
+            let val: str = lookup_attr(attr_key, ctx.path, ctx.confidence, ctx.attributes)
+            compiled_regex_is_match(e.regexes[re_idx.to_u64()], val, mut scratch)
+        },
+        CompiledKind.Ast => {
+            let vars: Vec<VarBinding> = Vec.new()
+            let hash_stack: Vec<Val> = Vec.new()
+            let v: Val = eval_node(e, e.root, mut ctx, shared_tok, shared_words, mut local_tok, mut local_words, mut scratch, mut vars, mut hash_stack)
+            val_to_bool(v)
+        },
+    }
+}
+
+/// Evaluates a compiled filter expression using `rt` (lazily loading tokenizer/wordlist into `rt`
+/// only when an expression actually calls `tokenRatio` or `failsTokenEfficiency`).
+pub fn CompiledExpr.eval_filter(e: CompiledExpr, mut ctx: FilterContext, mut rt: EvalRuntime) -> bool {
+    eval_filter_core(e, mut ctx, Option.None, Option.None, mut rt.tok, mut rt.words, mut rt.scratch)
+}
+
+/// Evaluates a compiled filter expression borrowing shared `TokenCounter` / `WordDict` instances
+/// across workers without cloning.
+pub fn CompiledExpr.eval_filter_with_shared(
+    e: CompiledExpr,
+    mut ctx: FilterContext,
+    tok: Option<TokenCounter>,
+    words: Option<WordDict>,
+    mut scratch: regex.Scratch,
+) -> bool {
+    let local_tok: Option<TokenCounter> = Option.None
+    let local_words: Option<WordDict> = Option.None
+    eval_filter_core(e, mut ctx, tok, words, mut local_tok, mut local_words, mut scratch)
+}

@@ -1,0 +1,2280 @@
+namespace bl_container
+
+pub const DEFAULT_MAX_ARCHIVE_SIZE: u64 = 21_474_836_480u64 // 20 GiB
+
+priv const MAX_CONTAINER_WORKERS: u64 = 16u64
+priv const TASK_CHANNEL_CAP: u64 = 64u64
+priv const BATCH_MAX_TASKS: u64 = 32u64
+priv const BATCH_MAX_BYTES: u64 = 262_144u64 // 256 KiB
+priv const ARCHIVE_PROBE_BYTES: u64 = 512u64
+priv const MAX_NESTED_ARCHIVE_BYTES: u64 = 268_435_456u64 // 256 MiB
+priv const CHUNKER_FLUSH_THRESHOLD: u64 = bl_types.CHUNK_BUFFER_SIZE + bl_types.CHUNK_MAX_PEEK_SIZE
+priv const SCRATCH_MAX_RETAIN_BYTES: u64 = 1_048_576u64
+priv const INVALID_BASE_ATTRS_ID: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+@derive(std.Eq, std.Show)
+pub struct ContainerError {
+    pub msg: str,
+}
+
+pub struct ContainerScanOptions {
+    pub images: Vec<str>,
+    pub archives: Vec<str>,
+    pub layouts: Vec<str>,
+    pub daemon: str = "",
+    pub daemon_host: str = "",
+    pub platforms: Vec<str>,
+    pub anonymous: bool = false,
+    pub credential_helpers: bool = false,
+    pub plain_http: bool = false,
+    pub max_file_size: u64 = 0u64,
+    pub max_archive_size: u64 = 0u64,
+    pub max_archive_depth: u64 = bl_types.DEFAULT_ARCHIVE_DEPTH,
+    pub prefilter_expr: str = "",
+    pub jobs: u64 = 0u64,
+    pub log_level: u64 = 2u64,
+}
+
+pub fn ContainerScanOptions.default() -> ContainerScanOptions {
+    ContainerScanOptions {
+        images: Vec.new(),
+        archives: Vec.new(),
+        layouts: Vec.new(),
+        daemon: "",
+        daemon_host: "",
+        platforms: Vec.new(),
+        anonymous: false,
+        credential_helpers: false,
+        plain_http: false,
+        max_file_size: 0u64,
+        max_archive_size: 0u64,
+        max_archive_depth: bl_types.DEFAULT_ARCHIVE_DEPTH,
+        prefilter_expr: "",
+        jobs: 0u64,
+        log_level: 2u64,
+    }
+}
+
+pub struct ContainerScanResult {
+    pub findings: Vec<bl_types.Finding>,
+    pub bytes_scanned: u64,
+    pub images_scanned: u64,
+    pub layers_scanned: u64,
+    pub files_enumerated: u64,
+    pub errors: Vec<str>,
+}
+
+priv fn validate_platform_str(raw: str) fails { ContainerError } {
+    if raw.is_empty() {
+        fail ContainerError { msg: "invalid --platform \"\": expected os/arch or os/arch/variant" }
+    }
+    let b: [u8] = raw
+    let parts: u64 = 1u64
+    let seg_len: u64 = 0u64
+    for i in 0u64..b.len {
+        if b[i] == 47u8 {
+            if seg_len == 0u64 {
+                fail ContainerError { msg: "invalid --platform \"$raw\": expected os/arch or os/arch/variant" }
+            }
+            parts += 1u64
+            seg_len = 0u64
+        } else {
+            seg_len += 1u64
+        }
+    }
+    if seg_len == 0u64 || (parts != 2u64 && parts != 3u64) {
+        fail ContainerError { msg: "invalid --platform \"$raw\": expected os/arch or os/arch/variant" }
+    }
+}
+
+priv fn validate_daemon_host_str(raw: str) fails { ContainerError } {
+    if raw.starts_with("ssh://") {
+        fail ContainerError { msg: "ssh:// daemon endpoints are not supported" }
+    }
+    let b: [u8] = raw
+    for i in 0u64..b.len {
+        if b[i] == 0u8 || b[i] == 63u8 || b[i] == 35u8 {
+            fail ContainerError { msg: "invalid --daemon-host \"$raw\"" }
+        }
+    }
+    if raw.starts_with("unix://") {
+        let rest: view str = raw[7u64..b.len]
+        if rest.is_empty() || !rest.starts_with("/") {
+            fail ContainerError { msg: "unix:// daemon host requires an absolute path" }
+        }
+        return
+    }
+    if raw.starts_with("npipe://") {
+        let rest: view str = raw[8u64..b.len]
+        if !rest.starts_with("//./pipe/") {
+            fail ContainerError { msg: "npipe:// daemon host must match npipe:////./pipe/<name>" }
+        }
+        let name: view str = rest[9u64..rest.len()]
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+            fail ContainerError { msg: "invalid named pipe in --daemon-host \"$raw\"" }
+        }
+        return
+    }
+    let scheme_end: u64 = if raw.starts_with("http://") {
+        7u64
+    } else if raw.starts_with("https://") {
+        8u64
+    } else if raw.starts_with("tcp://") {
+        6u64
+    } else {
+        fail ContainerError { msg: "unsupported --daemon-host scheme in \"$raw\"" }
+    }
+    let rest: view str = raw[scheme_end..b.len]
+    if rest.is_empty() || rest.contains("@") {
+        fail ContainerError { msg: "invalid --daemon-host \"$raw\"" }
+    }
+    let rb: [u8] = rest
+    let slash = std.bytes.find_byte(rb, 0u64, rb.len, 47u8)
+    if slash == 0u64 || (slash < rb.len && slash + 1u64 < rb.len) {
+        fail ContainerError { msg: "invalid --daemon-host \"$raw\"" }
+    }
+}
+
+/// Validates container scan options matching Go `cmd/container.go` and `sources/container/container.go`.
+pub fn validate_container_options(opts: ContainerScanOptions) fails { ContainerError } {
+    if opts.images.is_empty() && opts.archives.is_empty() && opts.layouts.is_empty() {
+        fail ContainerError { msg: "supply an image, --archive, or --oci-layout" }
+    }
+    if !opts.daemon.is_empty() {
+        if opts.daemon != "docker" && opts.daemon != "podman" {
+            fail ContainerError { msg: "--daemon must be docker or podman" }
+        }
+        if opts.images.is_empty() {
+            fail ContainerError { msg: "--daemon requires an image reference" }
+        }
+    } else if !opts.daemon_host.is_empty() {
+        fail ContainerError { msg: "daemon connection options require --daemon docker or podman" }
+    }
+    if !opts.daemon_host.is_empty() {
+        validate_daemon_host_str(opts.daemon_host)?
+    }
+    for p in opts.platforms {
+        validate_platform_str(p)?
+    }
+}
+
+/// Builds the ordered `scan.source.targets` list matching Go `cmd/container.go`.
+pub fn container_targets(opts: ContainerScanOptions) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(opts.images.len() + opts.archives.len() + opts.layouts.len())
+    for img in opts.images {
+        if !opts.daemon.is_empty() {
+            out.push("daemon:${opts.daemon}:$img")
+        } else {
+            out.push(img.clone())
+        }
+    }
+    for arc in opts.archives {
+        out.push("archive:$arc")
+    }
+    for lay in opts.layouts {
+        out.push("oci:$lay")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Container Prefilter (compiled once from prefilter_expr)
+// ---------------------------------------------------------------------------
+
+priv struct ContainerPrefilter {
+    expr: Option<bl_expr.CompiledExpr>,
+}
+
+priv fn ContainerPrefilter.compile(expr_source: str) -> ContainerPrefilter fails { ContainerError } {
+    if expr_source.trim().is_empty() {
+        return ContainerPrefilter { expr: .None }
+    }
+    match (try bl_expr.compile_prefilter(expr_source)) {
+        .Ok(compiled) => ContainerPrefilter { expr: .Some(move compiled) },
+        .Err(err) => fail ContainerError { msg: "invalid prefilter expression: ${err.msg}" },
+    }
+}
+
+priv fn ContainerPrefilter.is_active(pf: ContainerPrefilter) -> bool {
+    pf.expr.is_some()
+}
+
+priv fn ContainerPrefilter.is_path_only(pf: ContainerPrefilter) -> bool {
+    match pf.expr {
+        .Some(compiled) => compiled.is_path_only_prefilter(),
+        .None => true,
+    }
+}
+
+priv fn ContainerPrefilter.should_skip_path_only(
+    pf: ContainerPrefilter,
+    path: str,
+    mut scratch: regex.Scratch,
+) -> Option<bool> {
+    match pf.expr {
+        .Some(compiled) => compiled.eval_prefilter_path_only(path, mut scratch),
+        .None => .Some(false),
+    }
+}
+
+priv fn ContainerPrefilter.should_skip(
+    pf: ContainerPrefilter,
+    path: str,
+    attributes: Map<str, str>,
+    mut scratch: regex.Scratch,
+) -> bool {
+    match pf.expr {
+        .Some(compiled) => compiled.eval_prefilter(path, attributes, mut scratch),
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream Boundary Chunking (matches Go sources/internal/stream)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_chunk_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn container_next_chunk_end(data: [u8], pos: u64, buf_size: u64, max_peek: u64) -> u64 {
+    let n = data.len
+    if pos >= n {
+        return n
+    }
+    let rem = n - pos
+    let initial_len = if rem < buf_size { rem } else { buf_size }
+    let chunk_end = pos + initial_len
+    if chunk_end >= n || initial_len == 0u64 {
+        return chunk_end
+    }
+
+    let last_char = data[chunk_end - 1u64]
+    if is_chunk_ws(last_char) {
+        let nl_count: u64 = 0u64
+        let i = chunk_end
+        while i > pos {
+            i -= 1u64
+            let c = data[i]
+            if c == 10u8 {
+                nl_count += 1u64
+                if nl_count >= 2u64 {
+                    return chunk_end
+                }
+            } else if !is_chunk_ws(c) {
+                break
+            }
+        }
+    }
+
+    if max_peek == 0u64 {
+        return chunk_end
+    }
+
+    let peek_limit = if n - chunk_end < max_peek { n } else { chunk_end + max_peek }
+    let nl_count: u64 = if last_char == 10u8 { 1u64 } else { 0u64 }
+    let cur = chunk_end
+    while cur < peek_limit {
+        if nl_count == 0u64 {
+            let next_nl = std.bytes.find_byte(data, cur, peek_limit, 10u8)
+            if next_nl >= peek_limit {
+                return peek_limit
+            }
+            cur = next_nl + 1u64
+            nl_count = 1u64
+            continue
+        }
+        let b = data[cur]
+        cur += 1u64
+        if b == 10u8 {
+            return cur
+        }
+        if !is_chunk_ws(b) {
+            nl_count = 0u64
+        }
+    }
+    peek_limit
+}
+
+priv fn container_advance_cursor(chunk: [u8], mut next_line: u64, mut next_col_off: u64) {
+    let lines = std.bytes.count_byte(chunk, 10u8)
+    if lines > 0u64 {
+        next_line += lines
+        match std.bytes.rfind_byte(chunk, 10u8) {
+            .Some(last_nl) => {
+                next_col_off = chunk.len - last_nl - 1u64
+            },
+            .None => {
+                next_col_off += chunk.len
+            },
+        }
+    } else {
+        next_col_off += chunk.len
+    }
+}
+
+priv struct StreamChunker {
+    buf: std.bytes.Bytes,
+    next_line: u64,
+    next_col_off: u64,
+    is_first: bool,
+}
+
+priv fn StreamChunker.new() -> StreamChunker {
+    StreamChunker {
+        buf: std.bytes.Bytes.with_capacity(CHUNKER_FLUSH_THRESHOLD + IO_CHUNK_SIZE),
+        next_line: 1u64,
+        next_col_off: 0u64,
+        is_first: true,
+    }
+}
+
+priv fn StreamChunker.reset(mut c: StreamChunker) {
+    if c.buf.cap() > SCRATCH_MAX_RETAIN_BYTES {
+        c.buf = std.bytes.Bytes.with_capacity(CHUNKER_FLUSH_THRESHOLD + IO_CHUNK_SIZE)
+    } else {
+        c.buf.clear()
+    }
+    c.next_line = 1u64
+    c.next_col_off = 0u64
+    c.is_first = true
+}
+
+priv fn StreamChunker.push(
+    mut c: StreamChunker,
+    data: [u8],
+    emit: |[u8], u64, u64, bool| -> () from { emit },
+) {
+    if data.len == 0u64 {
+        return
+    }
+    c.buf.push_bytes(data)
+    while c.buf.len() >= CHUNKER_FLUSH_THRESHOLD {
+        let view_all: [u8] = c.buf.view_of()
+        let end = container_next_chunk_end(
+            view_all,
+            0u64,
+            bl_types.CHUNK_BUFFER_SIZE,
+            bl_types.CHUNK_MAX_PEEK_SIZE,
+        )
+        let chunk: [u8] = view_all[0u64..end]
+        let chunk_line = c.next_line
+        let chunk_col = c.next_col_off
+        let chunk_first = c.is_first
+        container_advance_cursor(chunk, mut c.next_line, mut c.next_col_off)
+        c.is_first = false
+        emit(chunk, chunk_line, chunk_col, chunk_first)
+        c.buf.consume(end)
+    }
+}
+
+priv fn StreamChunker.flush(
+    mut c: StreamChunker,
+    emit: |[u8], u64, u64, bool| -> () from { emit },
+) {
+    while c.buf.len() > 0u64 {
+        let view_all: [u8] = c.buf.view_of()
+        let end = container_next_chunk_end(
+            view_all,
+            0u64,
+            bl_types.CHUNK_BUFFER_SIZE,
+            bl_types.CHUNK_MAX_PEEK_SIZE,
+        )
+        let chunk: [u8] = view_all[0u64..end]
+        let chunk_line = c.next_line
+        let chunk_col = c.next_col_off
+        let chunk_first = c.is_first
+        if end < view_all.len {
+            container_advance_cursor(chunk, mut c.next_line, mut c.next_col_off)
+        }
+        c.is_first = false
+        emit(chunk, chunk_line, chunk_col, chunk_first)
+        c.buf.consume(end)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Worker Cached Attribute Table & Parallel Worker Pool
+// ---------------------------------------------------------------------------
+
+priv struct TaskMeta {
+    resource: str,
+    representation: str,
+    path_state: str,
+    hidden_by_layer: str,
+    history_index: str,
+}
+
+priv fn TaskMeta.for_resource(resource: str) -> TaskMeta {
+    TaskMeta {
+        resource: resource.clone(),
+        representation: "",
+        path_state: "",
+        hidden_by_layer: "",
+        history_index: "",
+    }
+}
+
+priv fn TaskMeta.clone_meta(m: TaskMeta) -> TaskMeta {
+    TaskMeta {
+        resource: m.resource.clone(),
+        representation: m.representation.clone(),
+        path_state: m.path_state.clone(),
+        hidden_by_layer: m.hidden_by_layer.clone(),
+        history_index: m.history_index.clone(),
+    }
+}
+
+priv struct ScanTask {
+    raw: Vec<u8>,
+    path: str,
+    start_line: u64,
+    start_column_offset: u64,
+    first_fragment: bool,
+    set_first_fragment: bool,
+    base_attrs_id: u64,
+    meta: TaskMeta,
+}
+
+priv struct WorkerAttrsCache {
+    cached_base_id: u64,
+    attrs: Map<str, str>,
+    has_repr: bool,
+    has_path_state: bool,
+    has_hidden: bool,
+    has_hist_idx: bool,
+    has_first_frag: bool,
+}
+
+priv fn WorkerAttrsCache.new() -> WorkerAttrsCache {
+    WorkerAttrsCache {
+        cached_base_id: INVALID_BASE_ATTRS_ID,
+        attrs: Map.new<str, str>(),
+        has_repr: false,
+        has_path_state: false,
+        has_hidden: false,
+        has_hist_idx: false,
+        has_first_frag: false,
+    }
+}
+
+priv fn map_set_move(mut m: Map<str, str>, k: str, move v: str) {
+    m.insert(k.clone(), move v)
+}
+
+priv fn map_set_copy(mut m: Map<str, str>, k: str, v: str) {
+    m.insert(k.clone(), v.clone())
+}
+
+priv fn WorkerAttrsCache.prepare(
+    mut wc: WorkerAttrsCache,
+    base_registry: std.sync.Shared<std.sync.Mutex<Vec<Vec<(str, str)>>>>,
+    base_attrs_id: u64,
+    meta: TaskMeta,
+    set_first_fragment: bool,
+    first_fragment: bool,
+) {
+    if wc.cached_base_id != base_attrs_id {
+        wc.attrs.clear()
+        wc.has_repr = false
+        wc.has_path_state = false
+        wc.has_hidden = false
+        wc.has_hist_idx = false
+        wc.has_first_frag = false
+        std.sync.Shared.with_mutex(base_registry, { mut reg =>
+            if base_attrs_id < reg.len() {
+                let pairs = reg[base_attrs_id]
+                for i in 0u64..pairs.len() {
+                    wc.attrs.insert(pairs[i].0.clone(), pairs[i].1.clone())
+                }
+            }
+        })
+        wc.cached_base_id = base_attrs_id
+    }
+
+    map_set_copy(mut wc.attrs, bl_types.ATTR_RESOURCE, meta.resource)
+
+    if !meta.representation.is_empty() {
+        map_set_copy(mut wc.attrs, bl_types.ATTR_CONTAINER_REPRESENTATION, meta.representation)
+        wc.has_repr = true
+    } else if wc.has_repr {
+        let _ = wc.attrs.remove(bl_types.ATTR_CONTAINER_REPRESENTATION)
+        wc.has_repr = false
+    }
+
+    if !meta.path_state.is_empty() {
+        map_set_copy(mut wc.attrs, bl_types.ATTR_CONTAINER_PATH_STATE, meta.path_state)
+        wc.has_path_state = true
+    } else if wc.has_path_state {
+        let _ = wc.attrs.remove(bl_types.ATTR_CONTAINER_PATH_STATE)
+        wc.has_path_state = false
+    }
+
+    if !meta.hidden_by_layer.is_empty() {
+        map_set_copy(mut wc.attrs, bl_types.ATTR_CONTAINER_HIDDEN_BY_LAYER, meta.hidden_by_layer)
+        wc.has_hidden = true
+    } else if wc.has_hidden {
+        let _ = wc.attrs.remove(bl_types.ATTR_CONTAINER_HIDDEN_BY_LAYER)
+        wc.has_hidden = false
+    }
+
+    if !meta.history_index.is_empty() {
+        map_set_copy(mut wc.attrs, bl_types.ATTR_CONTAINER_HISTORY_INDEX, meta.history_index)
+        wc.has_hist_idx = true
+    } else if wc.has_hist_idx {
+        let _ = wc.attrs.remove(bl_types.ATTR_CONTAINER_HISTORY_INDEX)
+        wc.has_hist_idx = false
+    }
+
+    if set_first_fragment {
+        map_set_copy(
+            mut wc.attrs,
+            bl_types.ATTR_FS_FIRST_FRAGMENT,
+            if first_fragment { "true" } else { "false" },
+        )
+        wc.has_first_frag = true
+    } else if wc.has_first_frag {
+        let _ = wc.attrs.remove(bl_types.ATTR_FS_FIRST_FRAGMENT)
+        wc.has_first_frag = false
+    }
+}
+
+priv fn register_base_attrs(
+    base_registry: std.sync.Shared<std.sync.Mutex<Vec<Vec<(str, str)>>>>,
+    attrs: Map<str, str>,
+) -> u64 {
+    let pairs: Vec<(str, str)> = Vec.with_capacity(attrs.len())
+    let ks: [str] = attrs.keys_view()
+    for i in 0u64..ks.len {
+        let k = ks[i]
+        if attrs.get_view(k) is .Some(v) {
+            pairs.push((k.clone(), v.to_owned()))
+        }
+    }
+    std.sync.Shared.with_mutex(base_registry, { mut reg =>
+        let id = reg.len()
+        reg.push(move pairs)
+        id
+    })
+}
+
+priv struct ContainerWorkerOutput {
+    findings: Vec<bl_types.Finding>,
+    bytes_scanned: u64,
+    images_scanned: u64,
+    layers_scanned: u64,
+    files_enumerated: u64,
+    errors: Vec<str>,
+}
+
+priv struct ContainerJobConfig {
+    images: Vec<str>,
+    archives: Vec<str>,
+    layouts: Vec<str>,
+    platform_filters: Vec<bl_container_core.Platform>,
+    max_file_size: u64,
+    max_archive_size: u64,
+    max_archive_depth: u64,
+    tmp_base: str,
+}
+
+priv fn compute_worker_count(requested_jobs: u64) -> u64 needs { std.tasks.Tasks } {
+    let pool_width = std.tasks.Tasks.width()
+    let carrier_cap = std.tasks.Tasks.carrier_limit()
+    let default_workers = if pool_width > 0u64 { pool_width } else { 1u64 }
+    let w = if requested_jobs > 0u64 { requested_jobs } else { default_workers }
+    if w > MAX_CONTAINER_WORKERS {
+        w = MAX_CONTAINER_WORKERS
+    }
+    let max_w = if carrier_cap > 0u64 { carrier_cap } else { 1u64 }
+    if w > max_w {
+        w = max_w
+    }
+    if w == 0u64 {
+        w = 1u64
+    }
+    w
+}
+
+priv fn run_container_consumer(
+    ch: std.sync.Channel<Vec<ScanTask>>,
+    base_registry: std.sync.Shared<std.sync.Mutex<Vec<Vec<(str, str)>>>>,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_cache: bl_scan.SharedCache,
+    finding_sink: bl_types.FindingSink,
+) -> ContainerWorkerOutput {
+    let ws = std.sync.Shared.with(shared_scanner, { s =>
+        bl_scan.WorkerScratch.new(s, bl_scan.SharedCache.share(shared_cache))
+    })
+    defer bl_scan.WorkerScratch.release(move ws)
+
+    let wc = WorkerAttrsCache.new()
+    let local_findings: Vec<bl_types.Finding> = Vec.new()
+    let local_bytes: u64 = 0u64
+
+    loop {
+        let item_res: Result<Vec<ScanTask>, std.sync.ChannelClosed> = try ch.recv()
+        let batch = match move item_res {
+            .Ok(b) => move b,
+            .Err(_) => break,
+        }
+        for task in move batch {
+            wc.prepare(
+                base_registry,
+                task.base_attrs_id,
+                task.meta,
+                task.set_first_fragment,
+                task.first_fragment,
+            )
+            let rv: [u8] = task.raw.view_of()
+            local_bytes += rv.len
+            let found = std.sync.Shared.with(shared_scanner, { s =>
+                s.scan_bytes_with_attrs(
+                    rv,
+                    task.path,
+                    task.start_line,
+                    task.start_column_offset,
+                    task.first_fragment,
+                    wc.attrs,
+                    mut ws,
+                )
+            })
+            for f in move found {
+                finding_sink.emit_or_push(move f, mut local_findings)
+            }
+        }
+    }
+
+    ContainerWorkerOutput {
+        findings: move local_findings,
+        bytes_scanned: local_bytes,
+        images_scanned: 0u64,
+        layers_scanned: 0u64,
+        files_enumerated: 0u64,
+        errors: Vec.new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scan Session & Dispatch (Inline or Parallel Bounded Channel)
+// ---------------------------------------------------------------------------
+
+priv struct LayerSpec {
+    rel_path: str,
+    inline_data: Option<Vec<u8>>,
+    media_type: str,
+    stored_digest: str,
+    stored_size: i64,
+    has_stored_size: bool,
+    diff_id: str,
+    is_oci: bool,
+}
+
+priv linear struct ScanSession {
+    base_registry: std.sync.Shared<std.sync.Mutex<Vec<Vec<(str, str)>>>>,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<ContainerPrefilter>,
+    pf_active: bool,
+    pf_path_only: bool,
+    pf_scratch: regex.Scratch,
+    pf_cache: WorkerAttrsCache,
+    // Inline mode uses `inline_ws` directly; parallel mode uses batched `sink`.
+    inline_mode: bool,
+    inline_ws: bl_scan.WorkerScratch,
+    inline_wc: WorkerAttrsCache,
+    inline_findings: Vec<bl_types.Finding>,
+    inline_bytes: u64,
+    finding_sink: bl_types.FindingSink,
+    sink: Option<std.sync.Sink<Vec<ScanTask>>>,
+    pending_batch: Vec<ScanTask>,
+    pending_batch_bytes: u64,
+    // Config & coverage state
+    platform_filters: Vec<bl_container_core.Platform>,
+    max_file_size: u64,
+    max_archive_size: u64,
+    max_archive_depth: u64,
+    tmp_base: str,
+    images_scanned: u64,
+    layers_scanned: u64,
+    files_enumerated: u64,
+    selected_platforms: u64,
+    manifest_visits: u64,
+    hit_manifest_limit: bool,
+    errors: Vec<str>,
+}
+
+priv fn ScanSession.flush_pending_batch(mut s: ScanSession) {
+    if s.pending_batch.is_empty() {
+        return
+    }
+    if s.sink is .Some(sk) {
+        let to_send: Vec<ScanTask> = std.mem.replace(mut s.pending_batch, Vec.with_capacity(BATCH_MAX_TASKS))
+        s.pending_batch_bytes = 0u64
+        let _ = sk.send(move to_send)
+    } else {
+        s.pending_batch.clear()
+        s.pending_batch_bytes = 0u64
+    }
+}
+
+priv fn ScanSession.release_into_output(move s: ScanSession) -> ContainerWorkerOutput {
+    let ScanSession {
+        base_registry,
+        shared_scanner,
+        shared_pf,
+        pf_active: _,
+        pf_path_only: _,
+        pf_scratch: _,
+        pf_cache: _,
+        inline_mode: _,
+        inline_ws,
+        inline_wc: _,
+        inline_findings,
+        inline_bytes,
+        finding_sink,
+        sink,
+        pending_batch,
+        pending_batch_bytes: _,
+        platform_filters: _,
+        max_file_size: _,
+        max_archive_size: _,
+        max_archive_depth: _,
+        tmp_base: _,
+        images_scanned,
+        layers_scanned,
+        files_enumerated,
+        selected_platforms: _,
+        manifest_visits: _,
+        hit_manifest_limit: _,
+        errors,
+    } = move s
+
+    bl_scan.WorkerScratch.release(move inline_ws)
+    bl_types.FindingSink.release(move finding_sink)
+    if move sink is .Some(sk) {
+        if !pending_batch.is_empty() {
+            let _ = sk.send(move pending_batch)
+        }
+        std.sync.Sink.close(sk)
+        std.sync.Sink.release(move sk)
+    }
+    std.sync.Shared.release_mutex(move base_registry)
+    std.sync.Shared.release(move shared_scanner)
+    std.sync.Shared.release(move shared_pf)
+
+    ContainerWorkerOutput {
+        findings: move inline_findings,
+        bytes_scanned: inline_bytes,
+        images_scanned: images_scanned,
+        layers_scanned: layers_scanned,
+        files_enumerated: files_enumerated,
+        errors: move errors,
+    }
+}
+
+priv fn eval_shared_prefilter_path_only(
+    shared_pf: std.sync.Shared<ContainerPrefilter>,
+    path: str,
+    mut scratch: regex.Scratch,
+) -> Option<bool> {
+    std.sync.Shared.with(shared_pf, { pf =>
+        pf.should_skip_path_only(path, mut scratch)
+    })
+}
+
+priv fn eval_shared_prefilter(
+    shared_pf: std.sync.Shared<ContainerPrefilter>,
+    path: str,
+    attrs: Map<str, str>,
+    mut scratch: regex.Scratch,
+) -> bool {
+    std.sync.Shared.with(shared_pf, { pf =>
+        pf.should_skip(path, attrs, mut scratch)
+    })
+}
+
+priv fn ScanSession.should_skip_path(mut s: ScanSession, path: str) -> bool {
+    if !s.pf_active {
+        return false
+    }
+    match eval_shared_prefilter_path_only(s.shared_pf, path, mut s.pf_scratch) {
+        .Some(skip) => skip,
+        .None => false,
+    }
+}
+
+priv fn ScanSession.should_skip(
+    mut s: ScanSession,
+    base_attrs_id: u64,
+    path: str,
+    meta: TaskMeta,
+) -> bool {
+    if !s.pf_active {
+        return false
+    }
+    if s.pf_path_only {
+        if eval_shared_prefilter_path_only(s.shared_pf, path, mut s.pf_scratch) is .Some(skip) {
+            return skip
+        }
+    }
+    s.pf_cache.prepare(
+        s.base_registry,
+        base_attrs_id,
+        meta,
+        false,
+        false,
+    )
+    map_set_copy(mut s.pf_cache.attrs, bl_types.ATTR_PATH, path)
+    eval_shared_prefilter(s.shared_pf, path, s.pf_cache.attrs, mut s.pf_scratch)
+}
+
+priv fn scan_chunk_with_shared_scanner(
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    finding_sink: bl_types.FindingSink,
+    chunk: [u8],
+    path: str,
+    start_line: u64,
+    start_column_offset: u64,
+    first_fragment: bool,
+    attrs: Map<str, str>,
+    mut ws: bl_scan.WorkerScratch,
+    mut findings: Vec<bl_types.Finding>,
+) {
+    let found = std.sync.Shared.with(shared_scanner, { sc =>
+        sc.scan_bytes_with_attrs(
+            chunk,
+            path,
+            start_line,
+            start_column_offset,
+            first_fragment,
+            attrs,
+            mut ws,
+        )
+    })
+    for f in move found {
+        finding_sink.emit_or_push(move f, mut findings)
+    }
+}
+
+priv fn ScanSession.dispatch_chunk(
+    mut s: ScanSession,
+    chunk: [u8],
+    path: str,
+    start_line: u64,
+    start_column_offset: u64,
+    first_fragment: bool,
+    set_first_fragment: bool,
+    base_attrs_id: u64,
+    meta: TaskMeta,
+) {
+    if chunk.len == 0u64 {
+        return
+    }
+    if s.inline_mode {
+        s.inline_wc.prepare(
+            s.base_registry,
+            base_attrs_id,
+            meta,
+            set_first_fragment,
+            first_fragment,
+        )
+        s.inline_bytes += chunk.len
+        scan_chunk_with_shared_scanner(
+            s.shared_scanner,
+            s.finding_sink,
+            chunk,
+            path,
+            start_line,
+            start_column_offset,
+            first_fragment,
+            s.inline_wc.attrs,
+            mut s.inline_ws,
+            mut s.inline_findings,
+        )
+        return
+    }
+    if s.sink is .Some(_) {
+        let raw_copy: Vec<u8> = Vec.with_capacity_u8(chunk.len)
+        raw_copy.push_bytes(chunk)
+        let chunk_len = chunk.len
+        let task = ScanTask {
+            raw: move raw_copy,
+            path: path.clone(),
+            start_line: start_line,
+            start_column_offset: start_column_offset,
+            first_fragment: first_fragment,
+            set_first_fragment: set_first_fragment,
+            base_attrs_id: base_attrs_id,
+            meta: TaskMeta.clone_meta(meta),
+        }
+        s.pending_batch.push(move task)
+        s.pending_batch_bytes += chunk_len
+        if s.pending_batch.len() >= BATCH_MAX_TASKS || s.pending_batch_bytes >= BATCH_MAX_BYTES {
+            s.flush_pending_batch()
+        }
+    }
+}
+
+priv fn ScanSession.dispatch_chunked_slice(
+    mut s: ScanSession,
+    data: [u8],
+    path: str,
+    set_first_fragment: bool,
+    base_attrs_id: u64,
+    meta: TaskMeta,
+) {
+    let n = data.len
+    if n == 0u64 {
+        return
+    }
+    let pos: u64 = 0u64
+    let next_line: u64 = 1u64
+    let next_col: u64 = 0u64
+    let is_first: bool = true
+    while pos < n {
+        let end = container_next_chunk_end(
+            data,
+            pos,
+            bl_types.CHUNK_BUFFER_SIZE,
+            bl_types.CHUNK_MAX_PEEK_SIZE,
+        )
+        let chunk = data[pos..end]
+        let chunk_line = next_line
+        let chunk_col = next_col
+        let chunk_first = is_first
+        if end < n {
+            container_advance_cursor(chunk, mut next_line, mut next_col)
+        }
+        is_first = false
+        s.dispatch_chunk(
+            chunk,
+            path,
+            chunk_line,
+            chunk_col,
+            chunk_first,
+            set_first_fragment,
+            base_attrs_id,
+            meta,
+        )
+        pos = end
+    }
+}
+
+/// Scans validated JSON metadata in `"json"` representation, and also `"decoded"`
+/// (`<location>#decoded`) when `raw` contains a backslash, matching Go `metadata.go`.
+priv fn ScanSession.scan_json_metadata(
+    mut s: ScanSession,
+    raw: [u8],
+    location: str,
+    base_attrs_id: u64,
+    base_meta: TaskMeta,
+) fails { ContainerError } {
+    s.scan_json_metadata_inner(raw, location, base_attrs_id, base_meta, true, false, false)?
+}
+
+priv fn ScanSession.scan_json_metadata_inner(
+    mut s: ScanSession,
+    raw: [u8],
+    location: str,
+    base_attrs_id: u64,
+    base_meta: TaskMeta,
+    validate_json: bool,
+    skip_known: bool,
+    skip_val: bool,
+) fails { ContainerError } {
+    if raw.len > bl_container_core.MAX_METADATA_BYTES {
+        fail ContainerError { msg: "metadata exceeds 64 MiB limit" }
+    }
+    if validate_json && !bl_container_core.is_valid_json(raw) {
+        fail ContainerError { msg: "invalid container JSON metadata" }
+    }
+    let json_meta = TaskMeta {
+        resource: base_meta.resource.clone(),
+        representation: "json",
+        path_state: base_meta.path_state.clone(),
+        hidden_by_layer: base_meta.hidden_by_layer.clone(),
+        history_index: base_meta.history_index.clone(),
+    }
+    let skip_json: bool = if skip_known { skip_val } else { s.should_skip(base_attrs_id, location, json_meta) }
+    if !skip_json {
+        s.dispatch_chunked_slice(raw, location, false, base_attrs_id, json_meta)
+    }
+    if !bl_container_core.json_has_backslash(raw) {
+        return
+    }
+    let decoded = match (try bl_container_core.decode_json_pointers(raw, bl_container_core.MAX_METADATA_BYTES)) {
+        .Ok(v) => move v,
+        .Err(err) => fail ContainerError { msg: move err.msg },
+    }
+    let dec_loc = "$location#decoded"
+    let dec_meta = TaskMeta {
+        resource: base_meta.resource.clone(),
+        representation: "decoded",
+        path_state: base_meta.path_state.clone(),
+        hidden_by_layer: base_meta.hidden_by_layer.clone(),
+        history_index: base_meta.history_index.clone(),
+    }
+    if !s.should_skip(base_attrs_id, dec_loc, dec_meta) {
+        s.dispatch_chunked_slice(decoded.view_of(), dec_loc, false, base_attrs_id, dec_meta)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File Content Streamer (Probe -> StreamChunks OR Strict Nested Archive)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv enum FileStreamMode {
+    SkipData,
+    ProbeHead,
+    StreamChunks,
+    BufferArchive,
+}
+
+priv struct LayerFileHandler {
+    mode: FileStreamMode,
+    path: str,
+    meta: TaskMeta,
+    probe_buf: std.bytes.Bytes,
+    archive_buf: Vec<u8>,
+    chunker: StreamChunker,
+    nested_pf_cache: WorkerAttrsCache,
+    nested_pf_scratch: regex.Scratch,
+}
+
+priv fn LayerFileHandler.new() -> LayerFileHandler {
+    LayerFileHandler {
+        mode: FileStreamMode.SkipData,
+        path: "",
+        meta: TaskMeta.for_resource(bl_types.RESOURCE_CONTAINER_FILE),
+        probe_buf: std.bytes.Bytes.with_capacity(ARCHIVE_PROBE_BYTES + 64u64),
+        archive_buf: Vec.new<u8>(),
+        chunker: StreamChunker.new(),
+        nested_pf_cache: WorkerAttrsCache.new(),
+        nested_pf_scratch: regex.Scratch.new(),
+    }
+}
+
+priv fn LayerFileHandler.begin(
+    mut h: LayerFileHandler,
+    max_archive_depth: u64,
+    path: str,
+    meta: TaskMeta,
+    size_hint: u64,
+    has_size_hint: bool,
+) {
+    h.path = path.clone()
+    h.meta = TaskMeta.clone_meta(meta)
+    h.probe_buf.clear()
+    if h.archive_buf.cap() > SCRATCH_MAX_RETAIN_BYTES {
+        h.archive_buf = Vec.new<u8>()
+    } else {
+        h.archive_buf.clear()
+    }
+    h.chunker.reset()
+
+    if has_size_hint && size_hint == 0u64 {
+        h.mode = FileStreamMode.SkipData
+    } else if max_archive_depth == 0u64 {
+        h.mode = FileStreamMode.StreamChunks
+    } else {
+        h.mode = FileStreamMode.ProbeHead
+    }
+}
+
+priv fn LayerFileHandler.feed_chunk(
+    mut h: LayerFileHandler,
+    mut s: ScanSession,
+    base_attrs_id: u64,
+    data: [u8],
+) {
+    if data.len == 0u64 {
+        return
+    }
+    match h.mode {
+        .SkipData => {},
+        .StreamChunks => {
+            let p = h.path.clone()
+            let meta = TaskMeta.clone_meta(h.meta)
+            h.chunker.push(data, { chunk, line, col, is_first =>
+                s.dispatch_chunk(chunk, p, line, col, is_first, true, base_attrs_id, meta)
+            })
+        },
+        .BufferArchive => {
+            if data.len > MAX_NESTED_ARCHIVE_BYTES - h.archive_buf.len() {
+                s.errors.push("archive \"${h.path}\": archive exceeds size limit")
+                h.archive_buf.clear()
+                h.mode = FileStreamMode.SkipData
+                return
+            }
+            h.archive_buf.push_bytes(data)
+        },
+        .ProbeHead => {
+            let need = if h.probe_buf.len() < ARCHIVE_PROBE_BYTES {
+                ARCHIVE_PROBE_BYTES - h.probe_buf.len()
+            } else {
+                0u64
+            }
+            let take = if data.len < need { data.len } else { need }
+            if take > 0u64 {
+                h.probe_buf.push_bytes(data[0u64..take])
+            }
+            if h.probe_buf.len() < ARCHIVE_PROBE_BYTES {
+                return
+            }
+            let kind = bl_archive.probe_magic(h.probe_buf.view_of(), h.path, false)
+            if kind is bl_archive.ProbeKind.None {
+                h.mode = FileStreamMode.StreamChunks
+                let p = h.path.clone()
+                let meta = TaskMeta.clone_meta(h.meta)
+                let staged = std.bytes.Bytes.into_vec(move h.probe_buf)
+                h.probe_buf = std.bytes.Bytes.with_capacity(ARCHIVE_PROBE_BYTES + 64u64)
+                h.chunker.push(staged.view_of(), { chunk, line, col, is_first =>
+                    s.dispatch_chunk(chunk, p, line, col, is_first, true, base_attrs_id, meta)
+                })
+                if take < data.len {
+                    h.chunker.push(data[take..data.len], { chunk, line, col, is_first =>
+                        s.dispatch_chunk(chunk, p, line, col, is_first, true, base_attrs_id, meta)
+                    })
+                }
+            } else {
+                h.mode = FileStreamMode.BufferArchive
+                h.archive_buf.push_bytes(h.probe_buf.view_of())
+                h.probe_buf.clear()
+                if take < data.len {
+                    let rem = data[take..data.len]
+                    if rem.len > MAX_NESTED_ARCHIVE_BYTES - h.archive_buf.len() {
+                        s.errors.push("archive \"${h.path}\": archive exceeds size limit")
+                        h.archive_buf.clear()
+                        h.mode = FileStreamMode.SkipData
+                    } else {
+                        h.archive_buf.push_bytes(rem)
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn LayerFileHandler.finish_entry(
+    mut h: LayerFileHandler,
+    mut s: ScanSession,
+    base_attrs_id: u64,
+) {
+    match h.mode {
+        .SkipData => {},
+        .StreamChunks => {
+            let p = h.path.clone()
+            let meta = TaskMeta.clone_meta(h.meta)
+            h.chunker.flush({ chunk, line, col, is_first =>
+                s.dispatch_chunk(chunk, p, line, col, is_first, true, base_attrs_id, meta)
+            })
+        },
+        .ProbeHead => {
+            if h.probe_buf.len() > 0u64 {
+                let kind = bl_archive.probe_magic(h.probe_buf.view_of(), h.path, false)
+                if kind is bl_archive.ProbeKind.None {
+                    s.dispatch_chunked_slice(
+                        h.probe_buf.view_of(),
+                        h.path,
+                        true,
+                        base_attrs_id,
+                        h.meta,
+                    )
+                } else {
+                    h.archive_buf.push_bytes(h.probe_buf.view_of())
+                    h.probe_buf.clear()
+                    h.run_nested_archive(mut s, base_attrs_id)
+                }
+            }
+            h.probe_buf.clear()
+        },
+        .BufferArchive => {
+            h.run_nested_archive(mut s, base_attrs_id)
+        },
+    }
+    h.mode = FileStreamMode.SkipData
+    h.probe_buf.clear()
+    if h.archive_buf.cap() > SCRATCH_MAX_RETAIN_BYTES {
+        h.archive_buf = Vec.new<u8>()
+    } else {
+        h.archive_buf.clear()
+    }
+}
+
+priv fn LayerFileHandler.run_nested_archive(
+    mut h: LayerFileHandler,
+    mut s: ScanSession,
+    base_attrs_id: u64,
+) {
+    let p = h.path.clone()
+    let meta = TaskMeta.clone_meta(h.meta)
+    let max_depth = s.max_archive_depth
+    let pf_active = s.pf_active
+    let pf_path_only = s.pf_path_only
+    let base_reg = std.sync.Shared.share(s.base_registry)
+    defer std.sync.Shared.release_mutex(move base_reg)
+    let spf = std.sync.Shared.share(s.shared_pf)
+    defer std.sync.Shared.release(move spf)
+
+    let archive_data = move h.archive_buf
+    h.archive_buf = Vec.new<u8>()
+    let ext_res: Result<bool, bl_archive.ArchiveError> = try bl_archive.extract_recursive_strict(
+        archive_data.view_of(),
+        p,
+        0u64,
+        max_depth,
+        false,
+        { inner_path =>
+            if !pf_active {
+                return false
+            }
+            if pf_path_only {
+                if eval_shared_prefilter_path_only(spf, inner_path, mut h.nested_pf_scratch) is .Some(sk) {
+                    return sk
+                }
+            }
+            h.nested_pf_cache.prepare(base_reg, base_attrs_id, meta, false, false)
+            map_set_copy(mut h.nested_pf_cache.attrs, bl_types.ATTR_PATH, inner_path)
+            eval_shared_prefilter(spf, inner_path, h.nested_pf_cache.attrs, mut h.nested_pf_scratch)
+        },
+        { inner_path, inner_bytes =>
+            s.dispatch_chunked_slice(inner_bytes.view_of(), inner_path, true, base_attrs_id, meta)
+        },
+    )
+    match move ext_res {
+        .Ok(true) => {},
+        .Ok(false) => {
+            // False-positive probe (e.g., invalid zlib/brotli): fall back to scanning raw bytes.
+            s.dispatch_chunked_slice(archive_data.view_of(), p, true, base_attrs_id, meta)
+        },
+        .Err(aerr) => {
+            s.errors.push(aerr.msg.clone())
+        },
+    }
+    if archive_data.cap() <= SCRATCH_MAX_RETAIN_BYTES {
+        archive_data.clear()
+        h.archive_buf = move archive_data
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer & Artifact Scanning (Reverse Layer Order + Overlay State + Dual Digest)
+// ---------------------------------------------------------------------------
+
+priv fn pump_layer_tar(
+    mut st: bl_container_core.StreamTar,
+    mut s: ScanSession,
+    base_attrs_id: u64,
+    mut overlay: bl_container_core.OverlayState,
+    mut pending: bl_container_core.LayerPending,
+    mut seen_paths: Set<str>,
+    mut file_handler: LayerFileHandler,
+) fails { ContainerError } {
+    loop {
+        let step = match (try st.next()) {
+            .Ok(tstep) => move tstep,
+            .Err(err) => fail ContainerError { msg: move err.msg },
+        }
+        match move step {
+            .Entry(hdr) => {
+                if !bl_container_core.is_allowed_layer_typeflag(hdr.typeflag) {
+                    fail ContainerError { msg: "unsupported layer entry type for \"${hdr.name}\"" }
+                }
+                let norm_path = match (try bl_container_core.normalize_layer_path(hdr.name)) {
+                    .Ok(p) => move p,
+                    .Err(err) => fail ContainerError { msg: move err.msg },
+                }
+                if (try overlay.charge_entry(norm_path)) is .Err(err) {
+                    fail ContainerError { msg: move err.msg }
+                }
+                let (path_state, hidden_by_layer) = overlay.lookup(norm_path)
+                let base = posix_base(norm_path)
+
+                if hdr.typeflag != 'g' {
+                    if seen_paths.contains(norm_path) {
+                        fail ContainerError { msg: "duplicate layer entry \"$norm_path\"" }
+                    }
+                    seen_paths.insert(norm_path.clone())
+                    let wh = match (try bl_container_core.parse_whiteout(base, hdr.typeflag, hdr.size)) {
+                        .Ok(w) => move w,
+                        .Err(err) => fail ContainerError { msg: move err.msg },
+                    }
+                    pending.record(norm_path, hdr.typeflag, wh)
+                }
+
+                // Evaluate path-only prefilter ONCE per entry and reuse for both layer_metadata and file.
+                let path_skip_known: bool = s.pf_path_only
+                let path_skipped: bool = if path_skip_known {
+                    s.should_skip_path(norm_path)
+                } else {
+                    false
+                }
+
+                // Emit container.layer_metadata JSON for EVERY tar entry (including links/dirs/xattrs).
+                // Note: even if norm_path is prefiltered, metadata containing a backslash still runs
+                // `#decoded` against `norm_path + "#decoded"`, so encode when not skipped OR has escape.
+                let meta_json = bl_container_core.encode_layer_entry_metadata_json(
+                    hdr.name,
+                    hdr.linkname,
+                    hdr.uname,
+                    hdr.gname,
+                    hdr.pax,
+                )
+                let lmeta = TaskMeta {
+                    resource: bl_types.RESOURCE_CONTAINER_LAYER_METADATA,
+                    representation: "",
+                    path_state: path_state.clone(),
+                    hidden_by_layer: hidden_by_layer.clone(),
+                    history_index: "",
+                }
+                s.scan_json_metadata_inner(
+                    meta_json.view_of(),
+                    norm_path,
+                    base_attrs_id,
+                    lmeta,
+                    false,
+                    path_skip_known,
+                    path_skipped,
+                )?
+
+                let is_whiteout = base.starts_with(".wh.")
+                let is_scannable_file = !is_whiteout
+                    && (hdr.typeflag == '0' || hdr.typeflag == 0u8 || hdr.typeflag == 'S')
+                if !is_scannable_file {
+                    file_handler.mode = FileStreamMode.SkipData
+                    continue
+                }
+
+                s.files_enumerated += 1u64
+                let fmeta = TaskMeta {
+                    resource: bl_types.RESOURCE_CONTAINER_FILE,
+                    representation: "",
+                    path_state: move path_state,
+                    hidden_by_layer: move hidden_by_layer,
+                    history_index: "",
+                }
+                let skip_file: bool = if path_skip_known {
+                    path_skipped
+                } else {
+                    s.should_skip(base_attrs_id, norm_path, fmeta)
+                }
+                if skip_file {
+                    file_handler.mode = FileStreamMode.SkipData
+                    continue
+                }
+
+                if s.max_file_size > 0u64 && hdr.size > s.max_file_size {
+                    s.errors.push("file \"$norm_path\" exceeds --max-file-size")
+                    file_handler.mode = FileStreamMode.SkipData
+                    continue
+                }
+
+                file_handler.begin(s.max_archive_depth, norm_path, fmeta, hdr.size, true)
+            },
+            .Data { start, len } => {
+                if len > 0u64 && !(file_handler.mode is .SkipData) {
+                    let buf_slice: [u8] = st.buffer()
+                    file_handler.feed_chunk(mut s, base_attrs_id, buf_slice[start..start + len])
+                }
+            },
+            .EntryEnd => {
+                file_handler.finish_entry(mut s, base_attrs_id)
+            },
+            .NeedMore | .End => break,
+        }
+    }
+}
+
+priv fn scan_single_layer(
+    mut s: ScanSession,
+    store: LocalContainerStore,
+    layer: LayerSpec,
+    layer_index: u64,
+    layer_attrs: Map<str, str>,
+    mut overlay: bl_container_core.OverlayState,
+) needs { std.sys.Fs } fails { ContainerError } {
+    if layer.is_oci && layer.stored_digest.is_empty() {
+        fail ContainerError { msg: "missing layer digest" }
+    }
+
+    let stored_digest_spec: Option<bl_container_core.DigestSpec> = if !layer.stored_digest.is_empty() {
+        match (try bl_container_core.parse_digest(layer.stored_digest)) {
+            .Ok(sp) => .Some(move sp),
+            .Err(err) => fail ContainerError { msg: move err.msg },
+        }
+    } else {
+        .None
+    }
+
+    let stored_size_opt: Option<u64> = if layer.has_stored_size {
+        if layer.stored_size < 0i64 {
+            fail ContainerError { msg: "negative container blob size" }
+        }
+        .Some(layer.stored_size.to_u64())
+    } else {
+        .None
+    }
+
+    if bl_container_core.is_encrypted_media_type(layer.media_type) {
+        fail ContainerError { msg: "encrypted container layer cannot be scanned" }
+    }
+
+    let base_attrs_id = register_base_attrs(s.base_registry, layer_attrs)
+
+    // Non-layer OCI artifacts (attestations, SBOMs, provenance blobs).
+    if !bl_container_core.is_layer_media_type(layer.media_type) {
+        let location = "@artifact/${layer.stored_digest}"
+        let art_meta = TaskMeta.for_resource(bl_types.RESOURCE_CONTAINER_ARTIFACT)
+        if s.should_skip(base_attrs_id, location, art_meta) {
+            // Still drain & verify stored size and digest when prefiltered!
+            store.stream_blob_verified<ContainerError>(
+                layer.rel_path,
+                layer.inline_data,
+                stored_size_opt,
+                stored_digest_spec,
+                { _ => },
+            )?
+            return
+        }
+        if s.max_file_size > 0u64 && layer.has_stored_size && layer.stored_size.to_u64() > s.max_file_size {
+            fail ContainerError { msg: "artifact exceeds --max-file-size" }
+        }
+        if bl_container_core.is_json_media_type(layer.media_type) {
+            let buf = std.bytes.Bytes.new()
+            store.stream_blob_verified<ContainerError>(
+                layer.rel_path,
+                layer.inline_data,
+                stored_size_opt,
+                stored_digest_spec,
+                { chunk =>
+                    if chunk.len > bl_container_core.MAX_METADATA_BYTES - buf.len() {
+                        fail ContainerError { msg: "JSON artifact exceeds 64 MiB metadata limit" }
+                    }
+                    buf.push_bytes(chunk)
+                },
+            )?
+            s.scan_json_metadata(buf.view_of(), location, base_attrs_id, art_meta)?
+            return
+        }
+        let art_handler = LayerFileHandler.new()
+        let hint_sz: u64 = if stored_size_opt is .Some(sz) { sz } else { 0u64 }
+        art_handler.begin(s.max_archive_depth, location, art_meta, hint_sz, layer.has_stored_size)
+        store.stream_blob_verified<ContainerError>(
+            layer.rel_path,
+            layer.inline_data,
+            stored_size_opt,
+            stored_digest_spec,
+            { chunk =>
+                art_handler.feed_chunk(mut s, base_attrs_id, chunk)
+            },
+        )?
+        art_handler.finish_entry(mut s, base_attrs_id)
+        return
+    }
+
+    // Standard tar layer: validate diff_id, stream decompress, untar with 16 MiB zero-tail cap.
+    let diff_id_spec: Option<bl_container_core.DigestSpec> = if !layer.diff_id.is_empty() {
+        match (try bl_container_core.parse_digest(layer.diff_id)) {
+            .Ok(sp) => .Some(move sp),
+            .Err(err) => fail ContainerError { msg: move err.msg },
+        }
+    } else {
+        .None
+    }
+
+    let layer_id: str = if !layer.stored_digest.is_empty() {
+        layer.stored_digest.clone()
+    } else {
+        layer.diff_id.clone()
+    }
+    let pending = bl_container_core.LayerPending.new(layer_id, layer_index)
+    let seen_paths: Set<str> = Set.new<str>()
+    let file_handler = LayerFileHandler.new()
+    let st = bl_container_core.StreamTar.new()
+    st.set_max_tail_bytes(bl_container_core.MAX_LAYER_TAIL_BYTES)
+
+    stream_layer_decompressed<ContainerError>(
+        store,
+        layer.rel_path,
+        layer.inline_data,
+        stored_size_opt,
+        stored_digest_spec,
+        diff_id_spec,
+        { dec_chunk =>
+            st.push(dec_chunk)
+            pump_layer_tar(
+                mut st,
+                mut s,
+                base_attrs_id,
+                mut overlay,
+                mut pending,
+                mut seen_paths,
+                mut file_handler,
+            )?
+        },
+    )?
+
+    st.finish()
+    pump_layer_tar(
+        mut st,
+        mut s,
+        base_attrs_id,
+        mut overlay,
+        mut pending,
+        mut seen_paths,
+        mut file_handler,
+    )?
+
+    overlay.merge(pending)
+}
+
+// ---------------------------------------------------------------------------
+// Image, OCI Layout, and Docker Save Orchestration
+// ---------------------------------------------------------------------------
+
+priv fn attach_layer_attrs(mut attrs: Map<str, str>, layer: LayerSpec, idx: u64) {
+    map_set_move(mut attrs, bl_types.ATTR_CONTAINER_LAYER_INDEX, "$idx")
+    map_set_copy(mut attrs, bl_types.ATTR_CONTAINER_MEDIA_TYPE, layer.media_type)
+    if !layer.stored_digest.is_empty() {
+        map_set_copy(mut attrs, bl_types.ATTR_CONTAINER_LAYER_DIGEST, layer.stored_digest)
+    }
+    if !layer.diff_id.is_empty() {
+        map_set_copy(mut attrs, bl_types.ATTR_CONTAINER_DIFF_ID, layer.diff_id)
+    }
+}
+
+priv fn apply_image_attribution(
+    mut attrs: Map<str, str>,
+    cfg: bl_container_core.ImageConfig,
+    manifest_annotations: Map<str, str>,
+) {
+    let att = bl_container_core.extract_attribution(cfg, manifest_annotations)
+    if !att.authors.is_empty() {
+        map_set_move(mut attrs, bl_types.ATTR_CONTAINER_AUTHORS, move att.authors)
+    }
+    if !att.source_url.is_empty() {
+        map_set_move(mut attrs, bl_types.ATTR_CONTAINER_SOURCE_URL, move att.source_url)
+    }
+    if !att.revision.is_empty() {
+        map_set_move(mut attrs, bl_types.ATTR_CONTAINER_REVISION, move att.revision)
+    }
+}
+
+priv fn scan_image_body(
+    mut s: ScanSession,
+    store: LocalContainerStore,
+    cfg: bl_container_core.ImageConfig,
+    layers: Vec<LayerSpec>,
+    image_attrs: Map<str, str>,
+) needs { std.sys.Fs } fails { ContainerError } {
+    let image_base_id = register_base_attrs(s.base_registry, image_attrs)
+
+    // 1. Scan @config using stripped_config_json (history removed).
+    s.scan_json_metadata(
+        cfg.stripped_config_json.view_of(),
+        "@config",
+        image_base_id,
+        TaskMeta.for_resource(bl_types.RESOURCE_CONTAINER_CONFIG),
+    )?
+
+    // 2. Scan @history/<i> attaching layer attributes only to non-empty layers.
+    let li: u64 = 0u64
+    for i in 0u64..cfg.history.len() {
+        let hist_entry = cfg.history[i]
+        let hist_base_id: u64 = if !hist_entry.empty_layer {
+            let cur_li = li
+            li += 1u64
+            if cur_li < layers.len() {
+                let ha = image_attrs.clone()
+                attach_layer_attrs(mut ha, layers[cur_li], cur_li)
+                register_base_attrs(s.base_registry, ha)
+            } else {
+                image_base_id
+            }
+        } else {
+            image_base_id
+        }
+        let hmeta = TaskMeta {
+            resource: bl_types.RESOURCE_CONTAINER_HISTORY,
+            representation: "",
+            path_state: "",
+            hidden_by_layer: "",
+            history_index: "$i",
+        }
+        s.scan_json_metadata(hist_entry.raw_json.view_of(), "@history/$i", hist_base_id, hmeta)?
+    }
+
+    // 3. Scan layers in REVERSE order (top -> base) tracking overlay provenance.
+    let is_windows: bool = if image_attrs.get_view(bl_types.ATTR_CONTAINER_PLATFORM) is .Some(pv) {
+        pv.starts_with("windows/")
+    } else {
+        false
+    }
+    let overlay = bl_container_core.OverlayState.new(is_windows)
+
+    let idx: u64 = layers.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let la = image_attrs.clone()
+        attach_layer_attrs(mut la, layers[idx], idx)
+        let lres: Result<(), ContainerError> = try scan_single_layer(
+            mut s,
+            store,
+            layers[idx],
+            idx,
+            la,
+            mut overlay,
+        )
+        match lres {
+            .Ok(()) => {
+                s.layers_scanned += 1u64
+            },
+            .Err(err) => {
+                overlay.mark_unknown()
+                s.errors.push("layer $idx: ${err.msg}")
+            },
+        }
+    }
+}
+
+priv fn make_empty_image_config() -> bl_container_core.ImageConfig {
+    let empty_obj: Vec<u8> = Vec.with_capacity_u8(2u64)
+    empty_obj.push_bytes(b"{}")
+    bl_container_core.ImageConfig {
+        os: "",
+        arch: "",
+        variant: "",
+        author: "",
+        labels: Map.new<str, str>(),
+        diff_ids: Vec.new<str>(),
+        history: Vec.new<bl_container_core.HistoryEntry>(),
+        stripped_config_json: move empty_obj,
+    }
+}
+
+priv fn walk_oci_manifest_or_index(
+    mut s: ScanSession,
+    store: LocalContainerStore,
+    raw: [u8],
+    desc: bl_container_core.OciDescriptor,
+    parent_attrs: Map<str, str>,
+    depth: u64,
+) needs { std.sys.Fs } fails { ContainerError } {
+    if depth == 0u64 {
+        s.manifest_visits = 1u64
+    }
+    if depth > bl_container_core.MAX_INDEX_DEPTH {
+        fail ContainerError { msg: "image index nesting exceeds 32" }
+    }
+    if raw.len > bl_container_core.MAX_METADATA_BYTES {
+        fail ContainerError { msg: "manifest exceeds 64 MiB metadata limit" }
+    }
+    if desc.size < 0i64 || raw.len != desc.size.to_u64() {
+        fail ContainerError { msg: "manifest size does not match descriptor" }
+    }
+    if desc.digest.is_empty() {
+        fail ContainerError { msg: "missing manifest digest" }
+    }
+    let desc_spec = match (try bl_container_core.parse_digest(desc.digest)) {
+        .Ok(sp) => move sp,
+        .Err(err) => fail ContainerError { msg: move err.msg },
+    }
+    verify_bytes_digest(raw, desc_spec)?
+
+    let attrs = parent_attrs.clone()
+    map_set_copy(mut attrs, bl_types.ATTR_CONTAINER_DIGEST, desc.digest)
+
+    let doc = match (try bl_container_core.parse_manifest_or_index(raw)) {
+        .Ok(d) => move d,
+        .Err(err) => fail ContainerError { msg: move err.msg },
+    }
+
+    match move doc {
+        .Index { descriptors } => {
+            map_set_copy(mut attrs, bl_types.ATTR_CONTAINER_INDEX_DIGEST, desc.digest)
+            let idx_base_id = register_base_attrs(s.base_registry, attrs)
+            s.scan_json_metadata(
+                raw,
+                "@index",
+                idx_base_id,
+                TaskMeta.for_resource(bl_types.RESOURCE_CONTAINER_INDEX),
+            )?
+            if descriptors.is_empty() {
+                fail ContainerError { msg: "image index has no manifests" }
+            }
+            for child in move descriptors {
+                if child.has_platform && !bl_container_core.platform_matches(s.platform_filters, child.platform) {
+                    continue
+                }
+                if s.manifest_visits >= bl_container_core.MAX_MANIFEST_VISITS {
+                    s.hit_manifest_limit = true
+                    fail ContainerError { msg: "container target exceeds 10000 manifest visits" }
+                }
+                s.manifest_visits += 1u64
+                let child_attrs = attrs.clone()
+                if child.has_platform {
+                    let pf = child.platform.format()
+                    if !pf.is_empty() {
+                        map_set_move(mut child_attrs, bl_types.ATTR_CONTAINER_PLATFORM, move pf)
+                    }
+                }
+                let child_digest = child.digest.clone()
+                let child_res: Result<(), ContainerError> = try {
+                    let child_raw = store.read_descriptor_bounded(child, bl_container_core.MAX_METADATA_BYTES)?
+                    walk_oci_manifest_or_index(
+                        mut s,
+                        store,
+                        child_raw.view_of(),
+                        child,
+                        child_attrs,
+                        depth + 1u64,
+                    )?
+                }
+                if child_res is .Err(err) {
+                    if s.hit_manifest_limit {
+                        fail err
+                    }
+                    s.errors.push("manifest $child_digest: ${err.msg}")
+                }
+            }
+        },
+        .Image { config, layers, annotations } => {
+            if !config.digest.is_empty() {
+                map_set_copy(mut attrs, bl_types.ATTR_CONTAINER_CONFIG_DIGEST, config.digest)
+            }
+            let cfg_res: Result<bl_container_core.ImageConfig, ContainerError> = try {
+                let cfg_raw = store.read_descriptor_bounded(config, bl_container_core.MAX_METADATA_BYTES)?
+                match (try bl_container_core.parse_image_config(cfg_raw.view_of())) {
+                    .Ok(parsed) => move parsed,
+                    .Err(err) => fail ContainerError { msg: move err.msg },
+                }
+            }
+            let config_valid: bool = true
+            let cfg = match move cfg_res {
+                .Ok(c) => move c,
+                .Err(err) => {
+                    config_valid = false
+                    s.errors.push("image ${desc.digest} config: ${err.msg}")
+                    make_empty_image_config()
+                },
+            }
+
+            if !cfg.os.is_empty() && !cfg.arch.is_empty() {
+                let p = bl_container_core.Platform {
+                    os: cfg.os.clone(),
+                    arch: cfg.arch.clone(),
+                    variant: cfg.variant.clone(),
+                    os_version: "",
+                }
+                if !bl_container_core.platform_matches(s.platform_filters, p) {
+                    return
+                }
+                map_set_move(mut attrs, bl_types.ATTR_CONTAINER_PLATFORM, p.format())
+                if bl_container_core.is_runtime_platform(p) {
+                    s.selected_platforms += 1u64
+                }
+            }
+
+            s.images_scanned += 1u64
+            apply_image_attribution(mut attrs, cfg, annotations)
+
+            let man_base_id = register_base_attrs(s.base_registry, attrs)
+            s.scan_json_metadata(
+                raw,
+                "@manifest",
+                man_base_id,
+                TaskMeta.for_resource(bl_types.RESOURCE_CONTAINER_MANIFEST),
+            )?
+
+            let layer_specs: Vec<LayerSpec> = Vec.with_capacity(layers.len())
+            for i in 0u64..layers.len() {
+                let d = layers[i]
+                let rel: str = if !d.digest.is_empty() {
+                    match (try bl_container_core.parse_digest(d.digest)) {
+                        .Ok(sp) => {
+                            let alg_s = digest_alg_name(sp.alg)
+                            "blobs/$alg_s/${sp.hex}"
+                        },
+                        .Err(_) => "",
+                    }
+                } else {
+                    ""
+                }
+                let diff_id_str: str = if i < cfg.diff_ids.len() {
+                    cfg.diff_ids[i].clone()
+                } else {
+                    ""
+                }
+                let inline_copy: Option<Vec<u8>> = match d.inline_data {
+                    .Some(v) => .Some(v.clone()),
+                    .None => .None,
+                }
+                layer_specs.push(LayerSpec {
+                    rel_path: move rel,
+                    inline_data: move inline_copy,
+                    media_type: d.media_type.clone(),
+                    stored_digest: d.digest.clone(),
+                    stored_size: d.size,
+                    has_stored_size: true,
+                    diff_id: move diff_id_str,
+                    is_oci: true,
+                })
+            }
+
+            if config_valid
+                && bl_container_core.is_config_media_type(config.media_type)
+                && cfg.diff_ids.len() != layer_specs.len()
+            {
+                s.errors.push("layer count does not match config rootfs diff_ids")
+            }
+
+            scan_image_body(mut s, store, cfg, layer_specs, attrs)?
+        },
+    }
+}
+
+priv fn scan_oci_store(
+    mut s: ScanSession,
+    store: LocalContainerStore,
+    target: str,
+) needs { std.sys.Fs } fails { ContainerError } {
+    let marker = match (try store.read_path_bounded("oci-layout", bl_container_core.MAX_METADATA_BYTES)) {
+        .Ok(b) => move b,
+        .Err(err) => fail ContainerError { msg: "read oci-layout: ${err.msg}" },
+    }
+    if (try bl_container_core.validate_oci_layout(marker.view_of())) is .Err(err) {
+        fail ContainerError { msg: move err.msg }
+    }
+    let index_raw = store.read_path_bounded("index.json", bl_container_core.MAX_METADATA_BYTES)?
+    let root_desc = bl_container_core.OciDescriptor {
+        media_type: "application/vnd.oci.image.index.v1+json",
+        digest: bl_container_core.sha256_digest_str(index_raw.view_of()),
+        size: index_raw.len().to_i64(),
+        has_size: true,
+        platform: bl_container_core.Platform.empty(),
+        has_platform: false,
+        annotations: Map.new<str, str>(),
+        inline_data: .None,
+    }
+    let base_attrs: Map<str, str> = Map.new<str, str>()
+    map_set_copy(mut base_attrs, bl_types.ATTR_CONTAINER_IMAGE, target)
+    walk_oci_manifest_or_index(mut s, store, index_raw.view_of(), root_desc, base_attrs, 0u64)?
+}
+
+priv fn scan_docker_save_store(
+    mut s: ScanSession,
+    store: LocalContainerStore,
+    target: str,
+) needs { std.sys.Fs } fails { ContainerError } {
+    let raw = match (try store.read_path_bounded("manifest.json", bl_container_core.MAX_METADATA_BYTES)) {
+        .Ok(b) => move b,
+        .Err(err) => fail ContainerError { msg: "expected Docker save manifest.json or OCI index.json: ${err.msg}" },
+    }
+    let manifest_entries = match (try bl_container_core.parse_docker_save_manifest(raw.view_of())) {
+        .Ok(es) => move es,
+        .Err(err) => fail ContainerError { msg: move err.msg },
+    }
+
+    let man_attrs: Map<str, str> = Map.new<str, str>()
+    map_set_copy(mut man_attrs, bl_types.ATTR_CONTAINER_IMAGE, target)
+    let man_base_id = register_base_attrs(s.base_registry, man_attrs)
+    s.scan_json_metadata(
+        raw.view_of(),
+        "@archive-manifest",
+        man_base_id,
+        TaskMeta.for_resource(bl_types.RESOURCE_CONTAINER_MANIFEST),
+    )?
+
+    let matched: bool = false
+    for entry in move manifest_entries {
+        let entry_cfg_path = entry.config.clone()
+        let load_res: Result<(), ContainerError> = try {
+            let cfg_raw_res: Result<(Vec<u8>, bl_container_core.ImageConfig), ContainerError> = try {
+                let raw_cfg = store.read_path_bounded(entry.config, bl_container_core.MAX_METADATA_BYTES)?
+                let parsed = match (try bl_container_core.parse_image_config(raw_cfg.view_of())) {
+                    .Ok(c) => move c,
+                    .Err(err) => fail ContainerError { msg: move err.msg },
+                }
+                (move raw_cfg, move parsed)
+            }
+            let config_valid: bool = true
+            let cfg_digest: str = ""
+            let cfg = match move cfg_raw_res {
+                .Ok(pair) => {
+                    cfg_digest = bl_container_core.sha256_digest_str(pair.0.view_of())
+                    move pair.1
+                },
+                .Err(err) => {
+                    config_valid = false
+                    s.errors.push("Docker archive config \"${entry.config}\": ${err.msg}")
+                    make_empty_image_config()
+                },
+            }
+
+            let p = bl_container_core.Platform {
+                os: cfg.os.clone(),
+                arch: cfg.arch.clone(),
+                variant: cfg.variant.clone(),
+                os_version: "",
+            }
+            if !bl_container_core.platform_matches(s.platform_filters, p) {
+                return
+            }
+            matched = true
+            if bl_container_core.is_runtime_platform(p) {
+                s.selected_platforms += 1u64
+            }
+            if config_valid && cfg.diff_ids.len() != entry.layers.len() {
+                s.errors.push("Docker archive layers do not match config rootfs diff_ids")
+            }
+
+            let attrs: Map<str, str> = Map.new<str, str>()
+            map_set_copy(mut attrs, bl_types.ATTR_CONTAINER_IMAGE, target)
+            if config_valid {
+                map_set_move(mut attrs, bl_types.ATTR_CONTAINER_CONFIG_DIGEST, move cfg_digest)
+                let pf = p.format()
+                if !pf.is_empty() {
+                    map_set_move(mut attrs, bl_types.ATTR_CONTAINER_PLATFORM, move pf)
+                }
+            }
+            if !entry.repo_tags.is_empty() {
+                map_set_move(
+                    mut attrs,
+                    bl_types.ATTR_CONTAINER_TAGS,
+                    bl_container_core.format_repo_tags_json(entry.repo_tags),
+                )
+            }
+
+            let layer_specs: Vec<LayerSpec> = Vec.with_capacity(entry.layers.len())
+            for i in 0u64..entry.layers.len() {
+                let norm = match (try bl_container_core.normalize_outer_archive_path(entry.layers[i])) {
+                    .Ok(n) => move n,
+                    .Err(err) => fail ContainerError { msg: move err.msg },
+                }
+                let resolved_rel = store.resolve_alias(norm)?
+                let diff_id_str: str = if i < cfg.diff_ids.len() {
+                    cfg.diff_ids[i].clone()
+                } else {
+                    ""
+                }
+                layer_specs.push(LayerSpec {
+                    rel_path: move resolved_rel,
+                    inline_data: .None,
+                    media_type: "application/vnd.oci.image.layer.v1.tar",
+                    stored_digest: "",
+                    stored_size: 0i64,
+                    has_stored_size: false,
+                    diff_id: move diff_id_str,
+                    is_oci: false,
+                })
+            }
+
+            s.images_scanned += 1u64
+            let empty_ann: Map<str, str> = Map.new<str, str>()
+            apply_image_attribution(mut attrs, cfg, empty_ann)
+            scan_image_body(mut s, store, cfg, layer_specs, attrs)?
+        }
+        if load_res is .Err(err) {
+            s.errors.push("Docker archive image \"$entry_cfg_path\": ${err.msg}")
+        }
+    }
+
+    if !matched {
+        fail ContainerError { msg: "no images match requested platforms" }
+    }
+}
+
+priv fn run_all_targets(
+    mut s: ScanSession,
+    images: Vec<str>,
+    archives: Vec<str>,
+    layouts: Vec<str>,
+) needs { std.sys.Fs } {
+    // 1. Remote/daemon images: local-only build records clear error per image and continues.
+    for img in images {
+        s.errors.push(
+            "container \"$img\": remote registry and daemon container scanning are not enabled in this local-only build (use --archive or --oci-layout)",
+        )
+    }
+
+    // 2. Local container archives (.tar, .tar.gz, .tar.zst, .tar.xz).
+    for arc in archives {
+        s.manifest_visits = 0u64
+        s.hit_manifest_limit = false
+        let before_selected = s.selected_platforms
+        let open_res: Result<LocalContainerStore, ContainerError> =
+            try open_container_archive(arc, s.max_archive_size, s.tmp_base)
+        match move open_res {
+            .Err(err) => {
+                s.errors.push("container \"$arc\": ${err.msg}")
+            },
+            .Ok(store) => {
+                let scan_res: Result<(), ContainerError> = if store.is_oci() {
+                    try scan_oci_store(mut s, store, arc)
+                } else {
+                    try scan_docker_save_store(mut s, store, arc)
+                }
+                LocalContainerStore.release(move store)
+                match scan_res {
+                    .Err(err) => s.errors.push("container \"$arc\": ${err.msg}"),
+                    .Ok(()) => {
+                        if !s.platform_filters.is_empty() && s.selected_platforms == before_selected {
+                            s.errors.push("container \"$arc\": no runtime image matches requested platforms")
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    // 3. Local OCI image layout directories.
+    for lay in layouts {
+        s.manifest_visits = 0u64
+        s.hit_manifest_limit = false
+        let before_selected = s.selected_platforms
+        let open_res: Result<LocalContainerStore, ContainerError> = try open_oci_layout(lay)
+        match move open_res {
+            .Err(err) => {
+                s.errors.push("container \"$lay\": ${err.msg}")
+            },
+            .Ok(store) => {
+                let scan_res: Result<(), ContainerError> = try scan_oci_store(mut s, store, lay)
+                LocalContainerStore.release(move store)
+                match scan_res {
+                    .Err(err) => s.errors.push("container \"$lay\": ${err.msg}"),
+                    .Ok(()) => {
+                        if !s.platform_filters.is_empty() && s.selected_platforms == before_selected {
+                            s.errors.push("container \"$lay\": no runtime image matches requested platforms")
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn make_error_result(move msg: str) -> ContainerScanResult {
+    let errs: Vec<str> = Vec.new()
+    errs.push(move msg)
+    ContainerScanResult {
+        findings: Vec.new(),
+        bytes_scanned: 0u64,
+        images_scanned: 0u64,
+        layers_scanned: 0u64,
+        files_enumerated: 0u64,
+        errors: move errs,
+    }
+}
+
+priv fn clone_platforms(src: Vec<bl_container_core.Platform>) -> Vec<bl_container_core.Platform> {
+    let out: Vec<bl_container_core.Platform> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(bl_container_core.Platform {
+            os: src[i].os.clone(),
+            arch: src[i].arch.clone(),
+            variant: src[i].variant.clone(),
+            os_version: src[i].os_version.clone(),
+        })
+    }
+    out
+}
+
+/// Scans local container archives (`--archive`) and OCI layout directories (`--oci-layout`)
+/// with zero subprocesses, zero network calls, zero FFI, and bounded streaming memory.
+pub fn scan_containers(
+    move scanner: bl_scan.Scanner,
+    opts: ContainerScanOptions,
+) -> ContainerScanResult needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let none_sink = bl_types.FindingSink.none()
+    defer bl_types.FindingSink.release(move none_sink)
+    scan_containers_stream(move scanner, opts, none_sink)
+}
+
+/// Streaming variant of `scan_containers`: emits each finding immediately to `finding_sink`
+/// as layer files, configs, manifests, and nested archives are scanned.
+pub fn scan_containers_stream(
+    move scanner: bl_scan.Scanner,
+    opts: ContainerScanOptions,
+    finding_sink: bl_types.FindingSink,
+) -> ContainerScanResult needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    if (try validate_container_options(opts)) is .Err(err) {
+        return make_error_result(move err.msg)
+    }
+
+    let platform_filters: Vec<bl_container_core.Platform> = Vec.with_capacity(opts.platforms.len())
+    for raw_p in opts.platforms {
+        match (try bl_container_core.parse_platform_filter(raw_p)) {
+            .Ok(parsed) => platform_filters.push(move parsed),
+            .Err(err) => return make_error_result(move err.msg),
+        }
+    }
+
+    let prefilter = match (try ContainerPrefilter.compile(opts.prefilter_expr)) {
+        .Ok(pf) => move pf,
+        .Err(err) => return make_error_result(move err.msg),
+    }
+    let pf_active = prefilter.is_active()
+    let pf_path_only = prefilter.is_path_only()
+
+    let shared_cache = scanner.new_shared_cache()
+    defer bl_scan.SharedCache.release(move shared_cache)
+
+    let shared_scanner = std.sync.Shared.new<bl_scan.Scanner>(move scanner)
+    defer std.sync.Shared.release(move shared_scanner)
+
+    let shared_pf = std.sync.Shared.new<ContainerPrefilter>(move prefilter)
+    defer std.sync.Shared.release(move shared_pf)
+
+    let tmp_base = resolve_tmp_base()
+
+    let base_registry = std.sync.Shared.new_mutex<Vec<Vec<(str, str)>>>(Vec.new<Vec<(str, str)>>())
+    defer std.sync.Shared.release_mutex(move base_registry)
+
+    let workers = compute_worker_count(opts.jobs)
+    if workers <= 1u64 {
+        let ws = std.sync.Shared.with(shared_scanner, { s =>
+            bl_scan.WorkerScratch.new(s, bl_scan.SharedCache.share(shared_cache))
+        })
+        let session = ScanSession {
+            base_registry: std.sync.Shared.share(base_registry),
+            shared_scanner: std.sync.Shared.share(shared_scanner),
+            shared_pf: std.sync.Shared.share(shared_pf),
+            pf_active: pf_active,
+            pf_path_only: pf_path_only,
+            pf_scratch: regex.Scratch.new(),
+            pf_cache: WorkerAttrsCache.new(),
+            inline_mode: true,
+            inline_ws: move ws,
+            inline_wc: WorkerAttrsCache.new(),
+            inline_findings: Vec.new(),
+            inline_bytes: 0u64,
+            finding_sink: finding_sink.share(),
+            sink: .None,
+            pending_batch: Vec.new(),
+            pending_batch_bytes: 0u64,
+            platform_filters: move platform_filters,
+            max_file_size: opts.max_file_size,
+            max_archive_size: opts.max_archive_size,
+            max_archive_depth: opts.max_archive_depth,
+            tmp_base: move tmp_base,
+            images_scanned: 0u64,
+            layers_scanned: 0u64,
+            files_enumerated: 0u64,
+            selected_platforms: 0u64,
+            manifest_visits: 0u64,
+            hit_manifest_limit: false,
+            errors: Vec.new(),
+        }
+        run_all_targets(mut session, opts.images, opts.archives, opts.layouts)
+        let out = ScanSession.release_into_output(move session)
+        return ContainerScanResult {
+            findings: move out.findings,
+            bytes_scanned: out.bytes_scanned,
+            images_scanned: out.images_scanned,
+            layers_scanned: out.layers_scanned,
+            files_enumerated: out.files_enumerated,
+            errors: move out.errors,
+        }
+    }
+
+    let job_cfg = ContainerJobConfig {
+        images: opts.images.clone(),
+        archives: opts.archives.clone(),
+        layouts: opts.layouts.clone(),
+        platform_filters: move platform_filters,
+        max_file_size: opts.max_file_size,
+        max_archive_size: opts.max_archive_size,
+        max_archive_depth: opts.max_archive_depth,
+        tmp_base: move tmp_base,
+    }
+    let shared_cfg = std.sync.Shared.new<ContainerJobConfig>(move job_cfg)
+    defer std.sync.Shared.release(move shared_cfg)
+
+    let ch: std.sync.Channel<Vec<ScanTask>> = std.sync.Channel.new<Vec<ScanTask>>(TASK_CHANNEL_CAP)
+    defer std.sync.Channel.release(move ch)
+
+    let outputs: Vec<ContainerWorkerOutput> = std.tasks.run_workers<ContainerWorkerOutput>(workers + 1u64, { wid =>
+        if wid == 0u64 {
+            let (imgs, arcs, lays, pfs, mfs, mas, mad, tb) = std.sync.Shared.with(shared_cfg, { cfg =>
+                (
+                    cfg.images.clone(),
+                    cfg.archives.clone(),
+                    cfg.layouts.clone(),
+                    clone_platforms(cfg.platform_filters),
+                    cfg.max_file_size,
+                    cfg.max_archive_size,
+                    cfg.max_archive_depth,
+                    cfg.tmp_base.clone(),
+                )
+            })
+            let dummy_ws = std.sync.Shared.with(shared_scanner, { s =>
+                bl_scan.WorkerScratch.new(s, bl_scan.SharedCache.share(shared_cache))
+            })
+            let session = ScanSession {
+                base_registry: std.sync.Shared.share(base_registry),
+                shared_scanner: std.sync.Shared.share(shared_scanner),
+                shared_pf: std.sync.Shared.share(shared_pf),
+                pf_active: pf_active,
+                pf_path_only: pf_path_only,
+                pf_scratch: regex.Scratch.new(),
+                pf_cache: WorkerAttrsCache.new(),
+                inline_mode: false,
+                inline_ws: move dummy_ws,
+                inline_wc: WorkerAttrsCache.new(),
+                inline_findings: Vec.new(),
+                inline_bytes: 0u64,
+                finding_sink: bl_types.FindingSink.none(),
+                sink: .Some(std.sync.Channel.sink(ch)),
+                pending_batch: Vec.with_capacity(BATCH_MAX_TASKS),
+                pending_batch_bytes: 0u64,
+                platform_filters: move pfs,
+                max_file_size: mfs,
+                max_archive_size: mas,
+                max_archive_depth: mad,
+                tmp_base: move tb,
+                images_scanned: 0u64,
+                layers_scanned: 0u64,
+                files_enumerated: 0u64,
+                selected_platforms: 0u64,
+                manifest_visits: 0u64,
+                hit_manifest_limit: false,
+                errors: Vec.new(),
+            }
+            defer std.sync.Channel.close(ch)
+            run_all_targets(mut session, imgs, arcs, lays)
+            ScanSession.release_into_output(move session)
+        } else {
+            run_container_consumer(ch, base_registry, shared_scanner, shared_cache, finding_sink)
+        }
+    })
+
+    let all_findings: Vec<bl_types.Finding> = Vec.new()
+    let total_bytes: u64 = 0u64
+    let total_images: u64 = 0u64
+    let total_layers: u64 = 0u64
+    let total_files: u64 = 0u64
+    let all_errors: Vec<str> = Vec.new()
+    for out in move outputs {
+        total_bytes += out.bytes_scanned
+        total_images += out.images_scanned
+        total_layers += out.layers_scanned
+        total_files += out.files_enumerated
+        for f in move out.findings {
+            all_findings.push(move f)
+        }
+        for e in move out.errors {
+            all_errors.push(move e)
+        }
+    }
+
+    ContainerScanResult {
+        findings: move all_findings,
+        bytes_scanned: total_bytes,
+        images_scanned: total_images,
+        layers_scanned: total_layers,
+        files_enumerated: total_files,
+        errors: move all_errors,
+    }
+}

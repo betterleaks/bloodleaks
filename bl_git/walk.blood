@@ -1,0 +1,1143 @@
+namespace bl_git
+
+// Traversal & tree-diff limits matching Go sources/gogit/limits.go.
+pub const MAX_TREE_ENTRIES: u64 = 1_000_000u64
+pub const MAX_TREE_CHANGES: u64 = 100_000u64
+pub const MAX_TREE_PATH_BYTES: u64 = 16_777_216u64
+pub const MAX_TREE_DEPTH: u64 = 256u64
+pub const RANGE_CLOCK_SLOP: u64 = 5u64
+pub const MAX_UNREACHABLE_OBJECTS: u64 = 8_000_000u64
+
+priv const RANGE_FLAG_SEEN: u8 = 1u8
+priv const RANGE_FLAG_UNINTERESTING: u8 = 2u8
+priv const RANGE_FLAG_IN_QUEUE: u8 = 4u8
+priv const I64_MAX_VAL: i64 = 9_223_372_036_854_775_807i64
+
+// ---------------------------------------------------------------------------
+// Commit Priority Max-Heap (newest committer_when first, FIFO sequence tie-break)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub struct CommitPosition {
+    pub id: bl_git_core.Hash,
+    pub when: i64,
+    pub sequence: u64,
+}
+
+@inline
+priv fn commit_pos_before(a: CommitPosition, b: CommitPosition) -> bool {
+    if a.when == b.when {
+        a.sequence < b.sequence
+    } else {
+        a.when > b.when
+    }
+}
+
+/// Binary max-heap ordering commits newest-first by committer timestamp,
+/// tie-broken by ascending FIFO sequence number (matching Go `sources/gogit/history.go`).
+pub struct CommitHeap {
+    priv items: Vec<CommitPosition>,
+}
+
+pub fn CommitHeap.new() -> CommitHeap {
+    CommitHeap { items: Vec.new() }
+}
+
+pub fn CommitHeap.with_capacity(cap: u64) -> CommitHeap {
+    CommitHeap { items: Vec.with_capacity(cap) }
+}
+
+pub fn CommitHeap.len(h: CommitHeap) -> u64 {
+    h.items.len()
+}
+
+pub fn CommitHeap.is_empty(h: CommitHeap) -> bool {
+    h.items.is_empty()
+}
+
+pub fn CommitHeap.peek(h: CommitHeap) -> Option<CommitPosition> {
+    if h.items.is_empty() {
+        .None
+    } else {
+        .Some(h.items[0])
+    }
+}
+
+priv fn heap_sift_up(mut items: Vec<CommitPosition>, start_idx: u64) {
+    let idx = start_idx
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if commit_pos_before(items[idx], items[parent]) {
+            let tmp = items[idx]
+            items[idx] = items[parent]
+            items[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_sift_down(mut items: Vec<CommitPosition>, start_idx: u64) {
+    let n = items.len()
+    let idx = start_idx
+    loop {
+        let left = idx * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let best = left
+        let right = left + 1u64
+        if right < n && commit_pos_before(items[right], items[left]) {
+            best = right
+        }
+        if commit_pos_before(items[best], items[idx]) {
+            let tmp = items[idx]
+            items[idx] = items[best]
+            items[best] = tmp
+            idx = best
+        } else {
+            break
+        }
+    }
+}
+
+pub fn CommitHeap.push(mut h: CommitHeap, item: CommitPosition) {
+    let idx = h.items.len()
+    h.items.push(item)
+    heap_sift_up(mut h.items, idx)
+}
+
+pub fn CommitHeap.pop(mut h: CommitHeap) -> Option<CommitPosition> {
+    let n = h.items.len()
+    if n == 0u64 {
+        return .None
+    }
+    let top = h.items[0]
+    let last_idx = n - 1u64
+    if last_idx > 0u64 {
+        h.items[0] = h.items[last_idx]
+        h.items.truncate(last_idx)
+        heap_sift_down(mut h.items, 0u64)
+    } else {
+        h.items.clear()
+    }
+    .Some(top)
+}
+
+pub fn CommitHeap.heapify(mut h: CommitHeap) {
+    let n = h.items.len()
+    if n <= 1u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        heap_sift_down(mut h.items, i)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commit Selection Filter (since/until inclusive, author/committer regex)
+// ---------------------------------------------------------------------------
+
+/// Compiled commit selection predicate matching Go `sources/gogit/source.go`.
+/// Never prunes ancestors based on timestamps so non-monotonic histories remain traversable.
+pub struct CommitFilter {
+    pub since_unix: Option<i64>,
+    pub until_unix: Option<i64>,
+    priv author_re: Option<regex.Matcher>,
+    priv committer_re: Option<regex.Matcher>,
+}
+
+pub fn CommitFilter.compile(
+    since_unix: Option<i64>,
+    until_unix: Option<i64>,
+    author_pattern: str,
+    committer_pattern: str,
+) -> CommitFilter fails { GitError } {
+    if since_unix is .Some(s) && until_unix is .Some(u) {
+        if u < s {
+            fail GitError { msg: "until must not precede since" }
+        }
+    }
+    let author_re: Option<regex.Matcher> = if author_pattern.is_empty() {
+        .None
+    } else {
+        match (try regex.Matcher.compile(author_pattern, regex.CompileOptions {})) {
+            .Ok(m) => .Some(move m),
+            .Err(_) => fail GitError { msg: "invalid identity filter: $author_pattern" },
+        }
+    }
+    let committer_re: Option<regex.Matcher> = if committer_pattern.is_empty() {
+        .None
+    } else {
+        match (try regex.Matcher.compile(committer_pattern, regex.CompileOptions {})) {
+            .Ok(m) => .Some(move m),
+            .Err(_) => fail GitError { msg: "invalid identity filter: $committer_pattern" },
+        }
+    }
+    CommitFilter {
+        since_unix: since_unix,
+        until_unix: until_unix,
+        author_re: move author_re,
+        committer_re: move committer_re,
+    }
+}
+
+pub fn CommitFilter.matches(f: CommitFilter, c: bl_git_core.Commit) -> bool {
+    if f.since_unix is .Some(s) {
+        if c.committer.when_unix < s {
+            return false
+        }
+    }
+    if f.until_unix is .Some(u) {
+        if c.committer.when_unix > u {
+            return false
+        }
+    }
+    if f.author_re is .Some(m) {
+        let ident = "${c.author.name} <${c.author.email}>"
+        if !m.is_match_bytes_at(ident, 0u64) {
+            return false
+        }
+    }
+    if f.committer_re is .Some(m) {
+        let ident = "${c.committer.name} <${c.committer.email}>"
+        if !m.is_match_bytes_at(ident, 0u64) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Commit History Walker & Painted A..B Range Traversal (sources/gogit/history.go)
+// ---------------------------------------------------------------------------
+
+/// Walks commits newest-first by committer timestamp from resolved roots,
+/// visiting each commit once and supporting painted `A..B` exclusion ranges.
+pub struct HistoryWalk {
+    priv seen: Set<bl_git_core.Hash>,
+    priv frontier: CommitHeap,
+    priv pending: Map<bl_git_core.Hash, bl_git_core.Commit>,
+    priv tree_by_commit: Map<bl_git_core.Hash, bl_git_core.Hash>,
+    priv sequence: u64,
+    priv excluded: Option<bl_git_core.Commit>,
+    priv skip_parents: bool,
+}
+
+pub fn HistoryWalk.new() -> HistoryWalk {
+    HistoryWalk {
+        seen: Set.new(),
+        frontier: CommitHeap.new(),
+        pending: Map.new(),
+        tree_by_commit: Map.new(),
+        sequence: 0u64,
+        excluded: .None,
+        skip_parents: false,
+    }
+}
+
+pub fn HistoryWalk.tree_for(w: HistoryWalk, h: bl_git_core.Hash) -> Option<bl_git_core.Hash> {
+    w.tree_by_commit.lookup(h)
+}
+
+priv fn peel_history_tip(
+    store: ObjectStore,
+    id: bl_git_core.Hash,
+    mut scratch: StoreScratch,
+) -> Option<bl_git_core.Commit> needs { std.sys.Fs } fails { GitError } {
+    // Verify existence up front so missing ref tips fail loudly (matching Go history.go).
+    let (obj_type, _) = ObjectStore.read_object_header(store, id, mut scratch)?
+    if obj_type == .Blob || obj_type == .Tree {
+        return .None
+    }
+    let .Some(commit_h) = ObjectStore.peel_to_commit(store, id, mut scratch)? else {
+        return .None
+    }
+    .Some(ObjectStore.read_commit(store, commit_h, mut scratch)?)
+}
+
+pub fn HistoryWalk.enqueue(mut w: HistoryWalk, move c: bl_git_core.Commit) {
+    let h = c.hash
+    w.seen.insert(h)
+    w.tree_by_commit.insert(h, c.tree_hash)
+    w.frontier.push(CommitPosition {
+        id: h,
+        when: c.committer.when_unix,
+        sequence: w.sequence,
+    })
+    if w.pending.len() < 4096u64 {
+        w.pending.insert(h, move c)
+    }
+    w.sequence += 1u64
+}
+
+/// Peels `id` (following annotated tags; ignoring blobs/trees) and enqueues the commit if unseen.
+pub fn HistoryWalk.add_tip(
+    mut w: HistoryWalk,
+    store: ObjectStore,
+    id: bl_git_core.Hash,
+    mut scratch: StoreScratch,
+) needs { std.sys.Fs } fails { GitError } {
+    let .Some(c) = peel_history_tip(store, id, mut scratch)? else {
+        return
+    }
+    if !w.seen.contains(c.hash) {
+        w.enqueue(move c)
+    }
+}
+
+priv fn resolve_explicit_commit_id(
+    store: ObjectStore,
+    raw_id: str,
+) -> bl_git_core.Hash needs { std.sys.Fs } fails { GitError } {
+    let expected_hex = ObjectStore.hash_len(store).to_u64() * 2u64
+    let trimmed = raw_id.trim()
+    let tb: [u8] = trimmed
+    if tb.len == 0u64 || tb.len > expected_hex {
+        fail GitError { msg: "invalid commit ID \"$raw_id\"" }
+    }
+    for i in 0u64..tb.len {
+        if !std.text.is_ascii_hexdigit(tb[i]) {
+            fail GitError { msg: "invalid commit ID \"$raw_id\"" }
+        }
+    }
+    if tb.len == expected_hex {
+        match (try bl_git_core.Hash.from_hex(trimmed)) {
+            .Ok(h) => return h,
+            .Err(_) => fail GitError { msg: "invalid commit ID \"$raw_id\"" },
+        }
+    }
+    match ObjectStore.resolve_hash_prefix(store, trimmed)? {
+        .Some(h) => h,
+        .None => fail GitError { msg: "commit not found: $raw_id" },
+    }
+}
+
+priv fn find_double_dot(rev: str) -> Option<u64> {
+    let b: [u8] = rev
+    if b.len < 2u64 {
+        return .None
+    }
+    for i in 0u64..(b.len - 1u64) {
+        if b[i] == 46u8 && b[i + 1u64] == 46u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn contains_triple_dot(rev: str) -> bool {
+    let b: [u8] = rev
+    if b.len < 3u64 {
+        return false
+    }
+    for i in 0u64..(b.len - 2u64) {
+        if b[i] == 46u8 && b[i + 1u64] == 46u8 && b[i + 2u64] == 46u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Initializes a `HistoryWalk` from explicit `commits`, a single/range `revision`,
+/// or default `HEAD` + all non-notes references.
+pub fn HistoryWalk.from_options(
+    store: ObjectStore,
+    refs: RefStore,
+    revision: str,
+    commits: Option<Vec<str>>,
+    mut scratch: StoreScratch,
+) -> HistoryWalk needs { std.sys.Fs } fails { GitError } {
+    let w = HistoryWalk.new()
+
+    if commits is .Some(id_list) {
+        if !revision.is_empty() {
+            fail GitError { msg: "commit list and revision are mutually exclusive" }
+        }
+        w.skip_parents = true
+        for raw_id in id_list {
+            let h = resolve_explicit_commit_id(store, raw_id)?
+            let .Some(c) = peel_history_tip(store, h, mut scratch)? else {
+                fail GitError { msg: "$raw_id is not a commit" }
+            }
+            if !w.seen.contains(c.hash) {
+                w.enqueue(move c)
+            }
+        }
+        return w
+    }
+
+    if revision.is_empty() {
+        if RefStore.resolve_head(refs) is .Some(head_h) {
+            w.add_tip(store, head_h, mut scratch)?
+        }
+        let all_refs = RefStore.iter_references(refs)
+        for pair in move all_refs {
+            let name = pair.0
+            let target = pair.1
+            if name.starts_with("refs/notes/") {
+                continue
+            }
+            w.add_tip(store, target, mut scratch)?
+        }
+        return w
+    }
+
+    if contains_triple_dot(revision) {
+        fail GitError { msg: "symmetric revision ranges (A...B) are not supported; use A..B" }
+    }
+
+    if find_double_dot(revision) is .Some(cut) {
+        let rb: [u8] = revision
+        let from_raw = std.text.from_utf8_lossy(rb[0u64..cut])
+        let to_raw = std.text.from_utf8_lossy(rb[cut + 2u64..rb.len])
+        let from_rev = if from_raw.is_empty() { "HEAD" } else { from_raw }
+        let to_rev = if to_raw.is_empty() { "HEAD" } else { to_raw }
+
+        let from_h = ObjectStore.resolve_revision(store, refs, from_rev, mut scratch)?
+        let from_commit = ObjectStore.read_commit(store, from_h, mut scratch)?
+        let to_h = ObjectStore.resolve_revision(store, refs, to_rev, mut scratch)?
+
+        w.excluded = .Some(move from_commit)
+        w.add_tip(store, to_h, mut scratch)?
+        return w
+    }
+
+    let rev_h = ObjectStore.resolve_revision(store, refs, revision, mut scratch)?
+    w.add_tip(store, rev_h, mut scratch)?
+    w
+}
+
+priv fn mark_uninteresting_dfs(
+    root: bl_git_core.Hash,
+    mut flags: Map<bl_git_core.Hash, u8>,
+    mut kept_parents: Map<bl_git_core.Hash, Vec<bl_git_core.Hash>>,
+    mut interesting_in_queue: u64,
+    mut kept_interesting: u64,
+) {
+    let f0 = flags.lookup(root) ?? 0u8
+    if (f0 & RANGE_FLAG_SEEN) == 0u8 || (f0 & RANGE_FLAG_UNINTERESTING) != 0u8 {
+        return
+    }
+    let stack: Vec<bl_git_core.Hash> = Vec.new()
+    stack.push(root)
+    while !stack.is_empty() {
+        let pop_res: Result<bl_git_core.Hash, std.NotFound> = try stack.pop()
+        let .Ok(id) = pop_res else { break }
+        let f = flags.lookup(id) ?? 0u8
+        if (f & RANGE_FLAG_SEEN) == 0u8 || (f & RANGE_FLAG_UNINTERESTING) != 0u8 {
+            continue
+        }
+        flags.insert(id, f | RANGE_FLAG_UNINTERESTING)
+        if (f & RANGE_FLAG_IN_QUEUE) != 0u8 {
+            if interesting_in_queue > 0u64 {
+                interesting_in_queue -= 1u64
+            }
+        } else {
+            if kept_interesting > 0u64 {
+                kept_interesting -= 1u64
+            }
+            if kept_parents.remove(id) is .Some(ps) {
+                for pid in move ps {
+                    stack.push(pid)
+                }
+            }
+        }
+    }
+}
+
+/// Computes commits reachable from queued roots and not reachable from `excluded`
+/// using Git's painted committer-time priority queue (`RANGE_CLOCK_SLOP = 5`).
+priv fn limit_range(
+    mut w: HistoryWalk,
+    store: ObjectStore,
+    excluded: bl_git_core.Commit,
+    mut scratch: StoreScratch,
+) needs { std.sys.Fs } fails { GitError } {
+    let roots = move w.frontier.items
+    w.frontier = CommitHeap.new()
+    w.seen = Set.new()
+    w.skip_parents = true
+    if roots.is_empty() {
+        return
+    }
+
+    let flags: Map<bl_git_core.Hash, u8> = Map.new()
+    let kept_parents: Map<bl_git_core.Hash, Vec<bl_git_core.Hash>> = Map.new()
+    let queue = CommitHeap.with_capacity(roots.len() + 1u64)
+    let kept: Vec<CommitPosition> = Vec.new()
+
+    flags.insert(excluded.hash, RANGE_FLAG_SEEN | RANGE_FLAG_UNINTERESTING | RANGE_FLAG_IN_QUEUE)
+    queue.items.push(CommitPosition {
+        id: excluded.hash,
+        when: excluded.committer.when_unix,
+        sequence: w.sequence,
+    })
+    w.sequence += 1u64
+
+    let interesting_in_queue: u64 = 0u64
+    for r in roots {
+        if r.id == excluded.hash {
+            continue
+        }
+        flags.insert(r.id, RANGE_FLAG_SEEN | RANGE_FLAG_IN_QUEUE)
+        queue.items.push(r)
+        interesting_in_queue += 1u64
+    }
+    if interesting_in_queue == 0u64 {
+        return
+    }
+    queue.heapify()
+
+    let kept_interesting: u64 = 0u64
+    let slop: u64 = RANGE_CLOCK_SLOP
+    let min_interesting_when: i64 = I64_MAX_VAL
+
+    while queue.peek() is .Some(top) {
+        if interesting_in_queue == 0u64 {
+            if kept_interesting == 0u64 {
+                break
+            }
+            if top.when >= min_interesting_when {
+                slop = RANGE_CLOCK_SLOP
+            } else {
+                if slop == 0u64 {
+                    break
+                }
+                slop -= 1u64
+            }
+        } else {
+            slop = RANGE_CLOCK_SLOP
+        }
+
+        let .Some(p) = queue.pop() else { break }
+        let pf = flags.lookup(p.id) ?? 0u8
+        flags.insert(p.id, pf & (255u8 ^ RANGE_FLAG_IN_QUEUE))
+        let uninteresting = (pf & RANGE_FLAG_UNINTERESTING) != 0u8
+        if !uninteresting {
+            if interesting_in_queue > 0u64 {
+                interesting_in_queue -= 1u64
+            }
+            kept_interesting += 1u64
+            kept.push(p)
+            if p.when < min_interesting_when {
+                min_interesting_when = p.when
+            }
+        }
+
+        let c = ObjectStore.read_commit(store, p.id, mut scratch)?
+        let parents = ObjectStore.commit_parents(store, c)
+        if !uninteresting {
+            let pcopy: Vec<bl_git_core.Hash> = Vec.with_capacity(parents.len())
+            for pid in parents {
+                pcopy.push(pid)
+            }
+            kept_parents.insert(p.id, move pcopy)
+        }
+
+        for pid in parents {
+            if uninteresting {
+                mark_uninteresting_dfs(
+                    pid,
+                    mut flags,
+                    mut kept_parents,
+                    mut interesting_in_queue,
+                    mut kept_interesting,
+                )
+            }
+            let cur_f = flags.lookup(pid) ?? 0u8
+            if (cur_f & RANGE_FLAG_SEEN) != 0u8 {
+                continue
+            }
+            let parent = ObjectStore.read_commit(store, pid, mut scratch)?
+            if uninteresting {
+                flags.insert(pid, RANGE_FLAG_SEEN | RANGE_FLAG_UNINTERESTING | RANGE_FLAG_IN_QUEUE)
+            } else {
+                flags.insert(pid, RANGE_FLAG_SEEN | RANGE_FLAG_IN_QUEUE)
+                interesting_in_queue += 1u64
+            }
+            queue.push(CommitPosition {
+                id: pid,
+                when: parent.committer.when_unix,
+                sequence: w.sequence,
+            })
+            w.sequence += 1u64
+        }
+    }
+
+    for p in kept {
+        let f = flags.lookup(p.id) ?? 0u8
+        if (f & RANGE_FLAG_UNINTERESTING) == 0u8 {
+            w.frontier.items.push(p)
+        }
+    }
+    w.frontier.heapify()
+}
+
+/// Returns the next commit in newest-committer-first order, enqueueing unseen parents.
+pub fn HistoryWalk.next(
+    mut w: HistoryWalk,
+    store: ObjectStore,
+    mut scratch: StoreScratch,
+) -> Option<bl_git_core.Commit> needs { std.sys.Fs } fails { GitError } {
+    if w.excluded.is_some() {
+        let excl_opt = move w.excluded
+        w.excluded = .None
+        if move excl_opt is .Some(excl) {
+            limit_range(mut w, store, excl, mut scratch)?
+        }
+    }
+
+    let .Some(p) = w.frontier.pop() else {
+        return .None
+    }
+    let c = match w.pending.remove(p.id) {
+        .Some(cached_c) => move cached_c,
+        .None => ObjectStore.read_commit(store, p.id, mut scratch)?,
+    }
+    w.tree_by_commit.insert(c.hash, c.tree_hash)
+    if w.skip_parents {
+        return .Some(move c)
+    }
+
+    let parents = ObjectStore.commit_parents(store, c)
+    for pid in parents {
+        if w.seen.contains(pid) {
+            continue
+        }
+        let parent = ObjectStore.read_commit(store, pid, mut scratch)?
+        w.enqueue(move parent)
+    }
+    .Some(move c)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Tree Diff & Rename Detection (matches sources/gogit/tree.go)
+// ---------------------------------------------------------------------------
+
+/// Result of comparing two commit trees, distinguishing budget limits from fatal errors.
+pub enum TreeDiffOutcome {
+    Changes { changes: Vec<bl_git_diff.RawChange> },
+    LimitExceeded { msg: str },
+}
+
+priv struct TreeDiffState {
+    changes: Vec<bl_git_diff.RawChange>,
+    entries: u64,
+    path_bytes: u64,
+    hash_len: u8,
+    limit_msg: Option<str>,
+}
+
+priv fn tree_diff_charge(mut st: TreeDiffState, name_bytes: u64) -> bool {
+    st.entries += 1u64
+    st.path_bytes += name_bytes
+    if st.entries > MAX_TREE_ENTRIES
+        || st.changes.len() >= MAX_TREE_CHANGES
+        || st.path_bytes > MAX_TREE_PATH_BYTES
+    {
+        st.limit_msg = .Some(
+            "tree comparison exceeds $MAX_TREE_ENTRIES entries, $MAX_TREE_CHANGES changes, or $MAX_TREE_PATH_BYTES path bytes",
+        )
+        return false
+    }
+    true
+}
+
+priv fn parse_next_tree_span(
+    data: [u8],
+    mut iter: bl_git_core.TreeIter,
+) -> Option<(u32, u64, u64, bl_git_core.Hash)> fails { GitError } {
+    match (try bl_git_core.parse_tree_entry_span(data, mut iter)) {
+        .Ok(opt) => opt,
+        .Err(e) => fail GitError { msg: e.msg },
+    }
+}
+
+priv fn build_tree_file_path(prefix: str, name_bytes: [u8]) -> str {
+    if prefix.is_empty() {
+        return std.text.from_utf8_lossy(name_bytes)
+    }
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + name_bytes.len)
+    out.push_str(prefix)
+    out.push_bytes(name_bytes)
+    out.into_str_lossy()
+}
+
+priv fn build_tree_dir_prefix(prefix: str, name_bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + name_bytes.len + 1u64)
+    if !prefix.is_empty() {
+        out.push_str(prefix)
+    }
+    out.push_bytes(name_bytes)
+    out.push_byte(47u8) // '/'
+    out.into_str_lossy()
+}
+
+priv fn expand_entry(
+    store: ObjectStore,
+    mode: u32,
+    name_bytes: [u8],
+    h: bl_git_core.Hash,
+    prefix: str,
+    depth: u64,
+    added: bool,
+    mut st: TreeDiffState,
+    mut scratch: StoreScratch,
+) needs { std.sys.Fs } fails { GitError } {
+    if !tree_diff_charge(mut st, prefix.len() + name_bytes.len) {
+        return
+    }
+    if mode == bl_git_core.MODE_DIR {
+        let child_prefix = build_tree_dir_prefix(prefix, name_bytes)
+        expand_single_tree(store, h, child_prefix, depth + 1u64, added, mut st, mut scratch)?
+        return
+    }
+    let full_path = build_tree_file_path(prefix, name_bytes)
+    let side = bl_git_diff.RenameSide {
+        name: move full_path,
+        mode: mode,
+        hash_bytes: h.bytes,
+        hash_len: h.len,
+    }
+    if added {
+        st.changes.push(bl_git_diff.RawChange {
+            has_from: false,
+            from: bl_git_diff.RenameSide.empty(),
+            has_to: true,
+            to: move side,
+        })
+    } else {
+        st.changes.push(bl_git_diff.RawChange {
+            has_from: true,
+            from: move side,
+            has_to: false,
+            to: bl_git_diff.RenameSide.empty(),
+        })
+    }
+}
+
+priv fn expand_single_tree_bytes(
+    store: ObjectStore,
+    tree_bytes: [u8],
+    prefix: str,
+    depth: u64,
+    added: bool,
+    mut st: TreeDiffState,
+    mut scratch: StoreScratch,
+) needs { std.sys.Fs } fails { GitError } {
+    let iter = bl_git_core.TreeIter.new(st.hash_len)
+    while parse_next_tree_span(tree_bytes, mut iter)? is .Some((mode, ns, ne, h)) {
+        if st.limit_msg.is_some() {
+            return
+        }
+        expand_entry(store, mode, tree_bytes[ns..ne], h, prefix, depth, added, mut st, mut scratch)?
+    }
+}
+
+priv fn expand_single_tree(
+    store: ObjectStore,
+    tree_id: bl_git_core.Hash,
+    prefix: str,
+    depth: u64,
+    added: bool,
+    mut st: TreeDiffState,
+    mut scratch: StoreScratch,
+) needs { std.sys.Fs } fails { GitError } {
+    if st.limit_msg.is_some() {
+        return
+    }
+    if depth > MAX_TREE_DEPTH {
+        st.limit_msg = .Some("tree nesting exceeds $MAX_TREE_DEPTH levels")
+        return
+    }
+    let tree_sh = ObjectStore.read_tree(store, tree_id, mut scratch)?
+    defer std.sync.Shared.release(move tree_sh)
+
+    let res: Result<(), GitError> = std.sync.Shared.with(tree_sh, { tv =>
+        try expand_single_tree_bytes(store, tv.view_of(), prefix, depth, added, mut st, mut scratch)
+    })
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+priv fn compare_same_name(
+    store: ObjectStore,
+    from_mode: u32,
+    from_name: [u8],
+    from_hash: bl_git_core.Hash,
+    to_mode: u32,
+    to_name: [u8],
+    to_hash: bl_git_core.Hash,
+    prefix: str,
+    depth: u64,
+    mut st: TreeDiffState,
+    mut scratch: StoreScratch,
+) needs { std.sys.Fs } fails { GitError } {
+    if !tree_diff_charge(mut st, 2u64 * (prefix.len() + from_name.len)) {
+        return
+    }
+    if from_mode == to_mode && from_hash == to_hash {
+        return
+    }
+    if from_mode == bl_git_core.MODE_DIR && to_mode == bl_git_core.MODE_DIR {
+        let child_prefix = build_tree_dir_prefix(prefix, from_name)
+        diff_two_trees(store, from_hash, to_hash, child_prefix, depth + 1u64, mut st, mut scratch)?
+        return
+    }
+    if from_mode == bl_git_core.MODE_DIR || to_mode == bl_git_core.MODE_DIR {
+        expand_entry(store, from_mode, from_name, from_hash, prefix, depth, false, mut st, mut scratch)?
+        if st.limit_msg.is_some() {
+            return
+        }
+        expand_entry(store, to_mode, to_name, to_hash, prefix, depth, true, mut st, mut scratch)?
+        return
+    }
+    let full_path = build_tree_file_path(prefix, from_name)
+    st.changes.push(bl_git_diff.RawChange {
+        has_from: true,
+        from: bl_git_diff.RenameSide {
+            name: full_path.clone(),
+            mode: from_mode,
+            hash_bytes: from_hash.bytes,
+            hash_len: from_hash.len,
+        },
+        has_to: true,
+        to: bl_git_diff.RenameSide {
+            name: move full_path,
+            mode: to_mode,
+            hash_bytes: to_hash.bytes,
+            hash_len: to_hash.len,
+        },
+    })
+}
+
+priv fn diff_two_tree_bytes(
+    store: ObjectStore,
+    from_bytes: [u8],
+    to_bytes: [u8],
+    prefix: str,
+    depth: u64,
+    mut st: TreeDiffState,
+    mut scratch: StoreScratch,
+) needs { std.sys.Fs } fails { GitError } {
+    let f_iter = bl_git_core.TreeIter.new(st.hash_len)
+    let t_iter = bl_git_core.TreeIter.new(st.hash_len)
+
+    let f_cur = parse_next_tree_span(from_bytes, mut f_iter)?
+    let t_cur = parse_next_tree_span(to_bytes, mut t_iter)?
+
+    while f_cur.is_some() || t_cur.is_some() {
+        if st.limit_msg.is_some() {
+            return
+        }
+        let order: std.Ordering = match (f_cur, t_cur) {
+            (.Some((fm, fs, fe, _)), .Some((tm, ts, te, _))) => {
+                bl_git_diff.compare_tree_names(
+                    from_bytes[fs..fe],
+                    fm == bl_git_core.MODE_DIR,
+                    to_bytes[ts..te],
+                    tm == bl_git_core.MODE_DIR,
+                )
+            },
+            (.Some(_), .None) => .Less,
+            (.None, .Some(_)) => .Greater,
+            (.None, .None) => break,
+        }
+        match order {
+            .Less => {
+                if f_cur is .Some((fm, fs, fe, fh)) {
+                    expand_entry(
+                        store,
+                        fm,
+                        from_bytes[fs..fe],
+                        fh,
+                        prefix,
+                        depth,
+                        false,
+                        mut st,
+                        mut scratch,
+                    )?
+                }
+                f_cur = parse_next_tree_span(from_bytes, mut f_iter)?
+            },
+            .Greater => {
+                if t_cur is .Some((tm, ts, te, th)) {
+                    expand_entry(
+                        store,
+                        tm,
+                        to_bytes[ts..te],
+                        th,
+                        prefix,
+                        depth,
+                        true,
+                        mut st,
+                        mut scratch,
+                    )?
+                }
+                t_cur = parse_next_tree_span(to_bytes, mut t_iter)?
+            },
+            .Equal => {
+                match (f_cur, t_cur) {
+                    (.Some((fm, fs, fe, fh)), .Some((tm, ts, te, th))) => {
+                        compare_same_name(
+                            store,
+                            fm,
+                            from_bytes[fs..fe],
+                            fh,
+                            tm,
+                            to_bytes[ts..te],
+                            th,
+                            prefix,
+                            depth,
+                            mut st,
+                            mut scratch,
+                        )?
+                    },
+                    _ => {},
+                }
+                f_cur = parse_next_tree_span(from_bytes, mut f_iter)?
+                t_cur = parse_next_tree_span(to_bytes, mut t_iter)?
+            },
+        }
+    }
+}
+
+priv fn diff_two_trees(
+    store: ObjectStore,
+    from_id: bl_git_core.Hash,
+    to_id: bl_git_core.Hash,
+    prefix: str,
+    depth: u64,
+    mut st: TreeDiffState,
+    mut scratch: StoreScratch,
+) needs { std.sys.Fs } fails { GitError } {
+    if st.limit_msg.is_some() {
+        return
+    }
+    if depth > MAX_TREE_DEPTH {
+        st.limit_msg = .Some("tree nesting exceeds $MAX_TREE_DEPTH levels")
+        return
+    }
+    if from_id == to_id {
+        return
+    }
+    let from_sh = ObjectStore.read_tree(store, from_id, mut scratch)?
+    defer std.sync.Shared.release(move from_sh)
+    let to_sh = ObjectStore.read_tree(store, to_id, mut scratch)?
+    defer std.sync.Shared.release(move to_sh)
+
+    let res: Result<(), GitError> = std.sync.Shared.with(from_sh, { fv =>
+        std.sync.Shared.with(to_sh, { tv =>
+            try diff_two_tree_bytes(
+                store,
+                fv.view_of(),
+                tv.view_of(),
+                prefix,
+                depth,
+                mut st,
+                mut scratch,
+            )
+        })
+    })
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+/// Streams a diff between `from_tree` (or the empty tree when `.None`) and `to_tree`,
+/// enforces tree-comparison limits, and runs exact + content-similarity rename detection.
+pub fn diff_commit_trees(
+    store: ObjectStore,
+    from_tree: Option<bl_git_core.Hash>,
+    to_tree: bl_git_core.Hash,
+    max_blob_bytes: u64,
+    mut scratch: StoreScratch,
+) -> TreeDiffOutcome needs { std.sys.Fs } fails { GitError } {
+    let hash_len = ObjectStore.hash_len(store)
+    let st = TreeDiffState {
+        changes: Vec.new(),
+        entries: 0u64,
+        path_bytes: 0u64,
+        hash_len: hash_len,
+        limit_msg: .None,
+    }
+
+    match from_tree {
+        .Some(from_id) => diff_two_trees(store, from_id, to_tree, "", 0u64, mut st, mut scratch)?,
+        .None => expand_single_tree(store, to_tree, "", 0u64, true, mut st, mut scratch)?,
+    }
+
+    if move st.limit_msg is .Some(msg) {
+        return TreeDiffOutcome.LimitExceeded { msg: move msg }
+    }
+
+    let has_added = false
+    let has_deleted = false
+    for ch in st.changes {
+        if !ch.has_from && ch.has_to {
+            has_added = true
+        } else if ch.has_from && !ch.has_to {
+            has_deleted = true
+        }
+        if has_added && has_deleted {
+            break
+        }
+    }
+
+    if !has_added || !has_deleted {
+        return TreeDiffOutcome.Changes { changes: move st.changes }
+    }
+
+    let eff_limit = if max_blob_bytes == 0u64 { DEFAULT_MAX_BLOB_BYTES } else { max_blob_bytes }
+    let paired = bl_git_diff.detect_renames(
+        move st.changes,
+        bl_git_diff.DEFAULT_RENAME_SCORE,
+        bl_git_diff.DEFAULT_RENAME_LIMIT,
+        { side, req =>
+            let h = bl_git_core.Hash { bytes: side.hash_bytes, len: side.hash_len }
+            match req {
+                bl_git_diff.BlobRequest.SizeOnly => {
+                    let (obj_type, sz) = ObjectStore.read_object_header(store, h, mut scratch)?
+                    if obj_type != bl_git_core.ObjectType.Blob || sz > eff_limit {
+                        bl_git_diff.BlobResponse.Unavailable
+                    } else {
+                        bl_git_diff.BlobResponse.Size(sz)
+                    }
+                },
+                bl_git_diff.BlobRequest.Content => {
+                    match ObjectStore.read_blob_raw(store, h, eff_limit, mut scratch)? {
+                        .Some(b) => bl_git_diff.BlobResponse.Content(move b),
+                        .None => bl_git_diff.BlobResponse.Unavailable,
+                    }
+                },
+            }
+        },
+    )?
+
+    TreeDiffOutcome.Changes { changes: move paired }
+}
+
+/// Compares `commit`'s tree against `first_parent`'s tree (or the empty tree when `.None`).
+pub fn diff_commit_against_parent(
+    store: ObjectStore,
+    commit: bl_git_core.Commit,
+    first_parent: Option<bl_git_core.Hash>,
+    max_blob_bytes: u64,
+    mut scratch: StoreScratch,
+) -> TreeDiffOutcome needs { std.sys.Fs } fails { GitError } {
+    let from_tree: Option<bl_git_core.Hash> = match first_parent {
+        .Some(parent_h) => {
+            let parent_c = ObjectStore.read_commit(store, parent_h, mut scratch)?
+            .Some(parent_c.tree_hash)
+        },
+        .None => .None,
+    }
+    diff_commit_trees(store, from_tree, commit.tree_hash, max_blob_bytes, mut scratch)?
+}
+
+// ---------------------------------------------------------------------------
+// Object Reachability Walk (for `unreachable-objects`, matches sources/gogit/blobs.go)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv struct ReachEdge {
+    id: bl_git_core.Hash,
+    kind: bl_git_core.ObjectType,
+}
+
+/// Computes the set of all object hashes reachable from `HEAD` and every repository ref
+/// (including `refs/notes/*` and tags pointing directly to trees or blobs), without
+/// decompressing blob contents or following gitlink submodules.
+pub fn collect_reachable_objects(
+    store: ObjectStore,
+    refs: RefStore,
+    mut scratch: StoreScratch,
+) -> Set<bl_git_core.Hash> needs { std.sys.Fs } fails { GitError } {
+    let hash_len = ObjectStore.hash_len(store)
+    let visited: Set<bl_git_core.Hash> = Set.new()
+    let pending: Vec<ReachEdge> = Vec.new()
+
+    if RefStore.resolve_head(refs) is .Some(head_h) {
+        if visited.insert(head_h) {
+            pending.push(ReachEdge { id: head_h, kind: .Invalid })
+        }
+    }
+    let all_refs = RefStore.iter_references(refs)
+    for pair in move all_refs {
+        let target = pair.1
+        if visited.insert(target) {
+            pending.push(ReachEdge { id: target, kind: .Invalid })
+        }
+    }
+
+    while !pending.is_empty() {
+        let pop_res: Result<ReachEdge, std.NotFound> = try pending.pop()
+        let .Ok(edge) = pop_res else { break }
+
+        let kind = if edge.kind == .Invalid {
+            let (t, _) = ObjectStore.read_object_header(store, edge.id, mut scratch)?
+            t
+        } else {
+            edge.kind
+        }
+
+        match kind {
+            .Commit => {
+                let c = ObjectStore.read_commit(store, edge.id, mut scratch)?
+                if visited.insert(c.tree_hash) {
+                    pending.push(ReachEdge { id: c.tree_hash, kind: .Tree })
+                }
+                let parents = ObjectStore.commit_parents(store, c)
+                for pid in parents {
+                    if visited.insert(pid) {
+                        pending.push(ReachEdge { id: pid, kind: .Commit })
+                    }
+                }
+            },
+            .Tree => {
+                let tree_sh = ObjectStore.read_tree(store, edge.id, mut scratch)?
+                let walk_res: Result<(), GitError> = std.sync.Shared.with(tree_sh, { tv =>
+                    let tbytes = tv.view_of()
+                    let iter = bl_git_core.TreeIter.new(hash_len)
+                    loop {
+                        match (try parse_next_tree_span(tbytes, mut iter)) {
+                            .Ok(.Some((mode, _, _, eh))) => {
+                                if mode == bl_git_core.MODE_SUBMODULE {
+                                    continue
+                                }
+                                if visited.insert(eh) {
+                                    if mode == bl_git_core.MODE_DIR {
+                                        pending.push(ReachEdge { id: eh, kind: .Tree })
+                                    }
+                                }
+                            },
+                            .Ok(.None) => return .Ok(()),
+                            .Err(e) => return .Err(GitError { msg: e.msg.clone() }),
+                        }
+                    }
+                })
+                std.sync.Shared.release(move tree_sh)
+                if walk_res is .Err(e) {
+                    fail e
+                }
+            },
+            .Tag => {
+                let tag = ObjectStore.read_tag(store, edge.id, mut scratch)?
+                if visited.insert(tag.target) {
+                    if tag.target_type != .Blob {
+                        pending.push(ReachEdge { id: tag.target, kind: tag.target_type })
+                    }
+                }
+            },
+            .Blob => {},
+            _ => fail GitError { msg: "unsupported reachable Git object type" },
+        }
+    }
+
+    visited
+}

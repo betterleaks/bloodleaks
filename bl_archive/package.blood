@@ -1,0 +1,11 @@
+Package {
+    name: "bl_archive"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xz", source: .Blood }
+        Dep { name: "brotli", source: .Blood }
+    ]
+}

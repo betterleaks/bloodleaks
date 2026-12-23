@@ -1,0 +1,739 @@
+namespace bl_archive
+
+/// Helper: wraps `plain` (`1..=65536` bytes) in a valid RFC 7932 uncompressed Brotli stream.
+priv fn make_test_brotli(plain: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if plain.len == 0u64 {
+        out.push(0x3bu8)
+        return out
+    }
+    let mlen_minus1: u64 = plain.len - 1u64
+    // WBITS=16 (bit 0 = 0), ISLAST=0 (bit 1 = 0), MNIBBLES=4 (bits 2..3 = 00),
+    // MLEN-1 (bits 4..19), ISUNCOMPRESSED=1 (bit 20 = 1), 3 zero align bits (bits 21..23).
+    let hdr: u64 = (mlen_minus1 << 4u64) | (1u64 << 20u64)
+    out.push((hdr & 0xffu64).to_u8())
+    out.push(((hdr >> 8u64) & 0xffu64).to_u8())
+    out.push(((hdr >> 16u64) & 0xffu64).to_u8())
+    out.push_bytes(plain)
+    // Final empty meta-block: ISLAST=1, ISLASTEMPTY=1 (0b0000_0011).
+    out.push(0x03u8)
+    out
+}
+
+/// Helper: builds a minimal valid V7 tar archive (magic bytes 257..265 are all zero)
+/// with one regular file, optionally using a historical signed checksum.
+priv fn make_test_v7_tar(name: [u8], payload: [u8], use_signed_checksum: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.resize_u8(512u64, 0u8)
+    let hdr: [u8] = out.view_of_mut()
+    for i in 0u64..name.len {
+        if i < 100u64 { hdr[i] = name[i] }
+    }
+    // mode "0000644\0"
+    let mode_s: [u8] = "0000644"
+    for i in 0u64..7u64 { hdr[100u64 + i] = mode_s[i] }
+    // uid/gid "0000000\0"
+    let zero7: [u8] = "0000000"
+    for i in 0u64..7u64 {
+        hdr[108u64 + i] = zero7[i]
+        hdr[116u64 + i] = zero7[i]
+    }
+    // size in 11 octal digits
+    let sz: u64 = payload.len
+    for k in 0u64..11u64 {
+        let shift: u64 = (10u64 - k) * 3u64
+        hdr[124u64 + k] = (48u64 + ((sz >> shift) & 7u64)).to_u8()
+    }
+    // mtime "00000000000\0"
+    for k in 0u64..11u64 { hdr[136u64 + k] = '0' }
+    // typeflag '0'
+    hdr[156u64] = '0'
+    // checksum spaces
+    for k in 148u64..156u64 { hdr[k] = ' ' }
+
+    let unsigned: u64 = 0u64
+    let signed: i64 = 0i64
+    for i in 0u64..512u64 {
+        let b: u8 = hdr[i]
+        unsigned += b.to_u64()
+        let sb: i64 = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+        signed += sb
+    }
+    let csum: u64 = if use_signed_checksum && signed >= 0i64 { signed.to_u64() } else { unsigned }
+    for k in 0u64..6u64 {
+        let shift: u64 = (5u64 - k) * 3u64
+        hdr[148u64 + k] = (48u64 + ((csum >> shift) & 7u64)).to_u8()
+    }
+    hdr[154u64] = 0u8
+    hdr[155u64] = ' '
+
+    // Append payload + padding + two zero blocks.
+    out.push_bytes(payload)
+    let rem: u64 = payload.len % 512u64
+    if rem != 0u64 {
+        let pad: u64 = 512u64 - rem
+        out.resize_u8(out.len() + pad, 0u8)
+    }
+    out.resize_u8(out.len() + 1024u64, 0u8)
+    out
+}
+
+priv fn make_test_zip_single(name: str, content: [u8], method: zip.Method) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    a.put(name, content, method)?
+    zip.Archive.to_bytes(a)
+}
+
+test "probe_magic detects fixed magic formats and ignores plain archive extensions" {
+    assert probe_magic(b"\x1f\x8b\x08\x00", "opaque", false) == ProbeKind.Gzip
+    assert probe_magic(b"\x1f\x8b", "opaque", true) == ProbeKind.Gzip
+    assert probe_magic(b"\x28\xb5\x2f\xfd\x00", "opaque", false) == ProbeKind.Zstd
+    assert probe_magic(b"\xfd\x37\x7a\x58\x5a\x00", "opaque", false) == ProbeKind.Xz
+    assert probe_magic(b"\xfd\x37\x7a\x58\x5a", "opaque", false) == ProbeKind.None
+    assert probe_magic(b"PK\x03\x04rest", "bundle.jar", false) == ProbeKind.Zip
+    assert probe_magic(b"PK\x05\x06rest", "empty.zip", false) == ProbeKind.Zip
+    assert probe_magic(b"PK\x01\x02rest", "notzip.bin", false) == ProbeKind.None
+
+    // Plain .gz / .zip / .tar / .xz / .zst with non-matching magic must return .None.
+    let plain: [u8] = "API_KEY=ghp_example_plain_text\n"
+    assert probe_magic(plain, "builtins.7.gz", false) == ProbeKind.None
+    assert probe_magic(plain, "plain.GZ", false) == ProbeKind.None
+    assert probe_magic(plain, "plain.tgz", false) == ProbeKind.None
+    assert probe_magic(plain, "fake.zip", false) == ProbeKind.None
+    assert probe_magic(plain, "fake.tar", false) == ProbeKind.None
+    assert probe_magic(plain, "fake.xz", false) == ProbeKind.None
+    assert probe_magic(plain, "fake.zst", false) == ProbeKind.None
+    assert probe_magic(b"", "empty.txt", false) == ProbeKind.None
+}
+
+test "probe_magic matches exact 32 RFC 1950 non-FDICT zlib headers" {
+    let count: u64 = 0u64
+    let pair: [u8; 2] = [0u8; 2]
+    for b0 in 0u64..256u64 {
+        pair[0] = b0.to_u8()
+        for b1 in 0u64..256u64 {
+            pair[1] = b1.to_u8()
+            let k = probe_magic(pair, "opaque", false)
+            if k == ProbeKind.Zlib {
+                count += 1u64
+            }
+        }
+    }
+    assert count == 32u64
+    assert probe_magic(b"\x78\x01", "a", false) == ProbeKind.Zlib
+    assert probe_magic(b"\x78\x5e", "a", false) == ProbeKind.Zlib
+    assert probe_magic(b"\x78\x9c", "a", false) == ProbeKind.Zlib
+    assert probe_magic(b"\x78\xda", "a", false) == ProbeKind.Zlib
+    // FDICT set (0x78 0xbb: (0x78bb % 31) == 0, but 0xbb & 0x20 != 0) must not match.
+    assert probe_magic(b"\x78\xbb", "a", false) == ProbeKind.None
+    // Zstd magic (0x28 0xb5 0x2f 0xfd) must not be confused with zlib.
+    assert probe_magic(b"\x28\xb5\x2f\xfd", "a", false) == ProbeKind.Zstd
+}
+
+test "probe_magic brotli requires .br extension and !decompressed" {
+    let br_data: [u8] = b"\x8b\x05\x80hello world\x0a\x03"
+    assert probe_magic(br_data, "secret.txt.br", false) == ProbeKind.Brotli
+    assert probe_magic(br_data, "SECRET.BR", false) == ProbeKind.Brotli
+    assert probe_magic(br_data, "dir/archive.tar.Br", false) == ProbeKind.Brotli
+    assert probe_magic(br_data, "outer.zip!inner.br", false) == ProbeKind.Brotli
+    // Already decompressed streams must never match .br again.
+    assert probe_magic(br_data, "secret.txt.br", true) == ProbeKind.None
+    // Without .br extension, valid brotli bytes must not match.
+    assert probe_magic(br_data, "Mawson", false) == ProbeKind.None
+    assert probe_magic(br_data, "file.br.txt", false) == ProbeKind.None
+    assert probe_magic(br_data, "file.bar", false) == ProbeKind.None
+    assert probe_magic(br_data, "dir.br/plain.txt", false) == ProbeKind.None
+}
+
+test "probe_magic tar handles USTAR, GNU, V7, signed checksum, and rejects non-tar" {
+    // PAX/USTAR tar with entry name starting with "HK" (which matches zlib 2-byte header!)
+    let tar_bytes: Vec<u8> = Vec.new<u8>()
+    let tw = tar.Writer.new()
+    let body: [u8] = "SECRET=123\n"
+    tw.write_entry(tar.Header.file("HK_config.env", body.len), body, mut tar_bytes)?
+    tw.finish(mut tar_bytes)?
+    assert probe_magic(tar_bytes.view_of(), "opaque", false) == ProbeKind.Tar
+
+    // GNU tar
+    let gnu_tar: Vec<u8> = Vec.new<u8>()
+    let gw = tar.Writer.for_format(.Gnu, tar.Options.standard())
+    gw.write_entry(tar.Header.file("a/b/c.txt", body.len), body, mut gnu_tar)?
+    gw.finish(mut gnu_tar)?
+    assert probe_magic(gnu_tar.view_of(), "opaque", false) == ProbeKind.Tar
+
+    // V7 tar (unsigned checksum)
+    let v7_tar = make_test_v7_tar("v7file.txt", body, false)
+    assert probe_magic(v7_tar.view_of(), "opaque", false) == ProbeKind.Tar
+
+    // V7 tar with non-ASCII byte in filename and historical signed checksum
+    let signed_tar = make_test_v7_tar(b"caf\xc3\xa9.txt", body, true)
+    assert probe_magic(signed_tar.view_of(), "opaque", false) == ProbeKind.Tar
+
+    // All-zero 512 bytes must return .None
+    let zeros: Vec<u8> = Vec.new<u8>()
+    zeros.resize_u8(512u64, 0u8)
+    assert probe_magic(zeros.view_of(), "zeros.tar", false) == ProbeKind.None
+
+    // Short 511-byte prefix of tar_bytes ("HK...") is too short for tar and matches zlib 2-byte header.
+    assert probe_magic(tar_bytes.view_of()[0..511], "short_hk.tar", false) == ProbeKind.Zlib
+
+    // Short 511-byte prefix of a normal tar ("a/b/c.txt") must return .None.
+    assert probe_magic(gnu_tar.view_of()[0..511], "short.tar", false) == ProbeKind.None
+
+    // Corrupted checksum byte must return .None.
+    let bad_tar = gnu_tar.clone()
+    bad_tar[0] = 'Z'
+    assert probe_magic(bad_tar.view_of(), "corrupt.tar", false) == ProbeKind.None
+
+    // Verify extract_recursive actually extracts V7 and signed-checksum tar entries too.
+    let v7_paths: Vec<str> = Vec.new<str>()
+    assert extract_recursive(v7_tar.view_of(), "v7.tar", 0u64, 8u64, false, { _ => false }, { p, _ => v7_paths.push(p.clone()) })
+    assert v7_paths.len() == 1u64
+    assert v7_paths[0] == "v7.tar!v7file.txt"
+
+    let signed_paths: Vec<str> = Vec.new<str>()
+    assert extract_recursive(signed_tar.view_of(), "signed.tar", 0u64, 8u64, false, { _ => false }, { p, _ => signed_paths.push(p.clone()) })
+    assert signed_paths.len() == 1u64
+    assert signed_paths[0] == "signed.tar!café.txt"
+}
+
+test "extract_recursive zip extracts stored and deflated entries with path cleaning" {
+    let a = zip.Archive.new()
+    a.put("dir/", b"", .Stored)?
+    a.put("./clean.txt", "hello clean\n", .Stored)?
+    a.put("/sub//nested\\creds.env", "API_KEY=zip_secret_1\n", .Deflated)?
+    a.put("a/b/../c.txt", "collapsed\n", .Deflated)?
+    // Unix symlink entry (creator=3 Unix, external_attrs upper 16 bits = 0120777 = 0xa1ff)
+    let link_target: [u8] = "/etc/passwd"
+    a.put_entry(zip.Entry {
+        path: "evil_link",
+        method: .Stored,
+        crc32: std.hash.crc32(link_target),
+        uncompressed_size: link_target.len,
+        raw_compressed: std.bytes.of_str("/etc/passwd"),
+        version_made_by: (3u16 << 8u16) | 20u16,
+        external_attrs: 0xa1ff_0000u32,
+    })?
+    let wire = zip.Archive.to_bytes(a)
+
+    let paths: Vec<str> = Vec.new<str>()
+    let bodies: Vec<str> = Vec.new<str>()
+    let handled = extract_recursive(
+        wire.view_of(),
+        "archives/bundle.zip",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, bytes =>
+            paths.push(p.clone())
+            bodies.push(std.text.from_utf8_slice(bytes.view_of()) ?? "")
+        },
+    )
+    assert handled
+    assert paths.len() == 3u64
+    assert paths[0] == "archives/bundle.zip!clean.txt"
+    assert bodies[0] == "hello clean\n"
+    assert paths[1] == "archives/bundle.zip!sub/nested/creds.env"
+    assert bodies[1] == "API_KEY=zip_secret_1\n"
+    assert paths[2] == "archives/bundle.zip!a/c.txt"
+    assert bodies[2] == "collapsed\n"
+
+    // Empty zip is handled as an archive (returns true) with 0 emitted entries.
+    let empty_zip = zip.Archive.to_bytes(zip.Archive.new())
+    let empty_count: u64 = 0u64
+    let empty_handled = extract_recursive(
+        empty_zip.view_of(),
+        "empty.zip",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { _, _ => empty_count += 1u64 },
+    )
+    assert empty_handled
+    assert empty_count == 0u64
+}
+
+test "extract_recursive tar handles PAX, GNU long names, symlinks, raw paths, and >64KiB entries" {
+    // 1. PAX tar with directory, symlink to /etc/passwd, absolute/messy paths, and long path > 100 bytes.
+    let long_name = "deep/directory/structure/with/a/very/long/name/that/definitely/exceeds/one/hundred/bytes/in/total/secret.env"
+    assert long_name.len() > 100u64
+    let tar_bytes: Vec<u8> = Vec.new<u8>()
+    let w = tar.Writer.with_options(tar.Options.raw())
+    w.write_entry(tar.Header.dir("folder"), b"", mut tar_bytes)?
+    w.write_entry(tar.Header.symlink("folder/link", "/etc/passwd"), b"", mut tar_bytes)?
+    let b1: [u8] = "LONG_SECRET=1\n"
+    w.write_entry(tar.Header.file(long_name, b1.len), b1, mut tar_bytes)?
+    let b2: [u8] = "ABS_SECRET=2\n"
+    w.write_entry(tar.Header.file("/etc//./app.conf", b2.len), b2, mut tar_bytes)?
+    // Large entry > 64 KiB to test multi-chunk tar.Reader streaming.
+    let big_payload: Vec<u8> = Vec.with_capacity<u8>(80_000u64)
+    big_payload.resize_u8(80_000u64, 'A')
+    w.write_entry(tar.Header.file("big.bin", big_payload.len()), big_payload.view_of(), mut tar_bytes)?
+    w.finish(mut tar_bytes)?
+
+    let paths: Vec<str> = Vec.new<str>()
+    let sizes: Vec<u64> = Vec.new<u64>()
+    let handled = extract_recursive(
+        tar_bytes.view_of(),
+        "layer.tar",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, bytes =>
+            paths.push(p.clone())
+            sizes.push(bytes.len())
+        },
+    )
+    assert handled
+    assert paths.len() == 3u64
+    assert paths[0] == "layer.tar!${long_name}"
+    assert sizes[0] == b1.len
+    assert paths[1] == "layer.tar!etc/app.conf"
+    assert sizes[1] == b2.len
+    assert paths[2] == "layer.tar!big.bin"
+    assert sizes[2] == 80_000u64
+
+    // 2. GNU format long name ('L' header).
+    let gnu_bytes: Vec<u8> = Vec.new<u8>()
+    let gw = tar.Writer.for_format(.Gnu, tar.Options.standard())
+    gw.write_entry(tar.Header.file(long_name, b1.len), b1, mut gnu_bytes)?
+    gw.finish(mut gnu_bytes)?
+
+    let gnu_paths: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        gnu_bytes.view_of(),
+        "gnu.tar",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, _ => gnu_paths.push(p.clone()) },
+    )
+    assert gnu_paths.len() == 1u64
+    assert gnu_paths[0] == "gnu.tar!${long_name}"
+}
+
+test "extract_recursive matches BenchmarkFS MixedTree release.tar.gz -> inner.zip -> nested/creds.env" {
+    let creds: [u8] = "NESTED_GH=gho_testtoken123456\nNESTED_STRIPE=sk_live_test\n"
+    let inner_zip = make_test_zip_single("nested/creds.env", creds, .Deflated)?
+
+    let readme: [u8] = "just a readme\n"
+    let top_env: [u8] = "TOP_TOKEN=ghp_topsecret\n"
+    let tar_buf: Vec<u8> = Vec.new<u8>()
+    let tw = tar.Writer.new()
+    tw.write_entry(tar.Header.file("inner.zip", inner_zip.len()), inner_zip.view_of(), mut tar_buf)?
+    tw.write_entry(tar.Header.file("readme.txt", readme.len), readme, mut tar_buf)?
+    tw.write_entry(tar.Header.file("top.env", top_env.len), top_env, mut tar_buf)?
+    tw.finish(mut tar_buf)?
+
+    let targz = std.compress.gzip.compress(tar_buf.view_of())
+
+    let paths: Vec<str> = Vec.new<str>()
+    let contents: Vec<str> = Vec.new<str>()
+    let handled = extract_recursive(
+        targz.view_of(),
+        "archives/release.tar.gz",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, bytes =>
+            paths.push(p.clone())
+            contents.push(std.text.from_utf8_slice(bytes.view_of()) ?? "")
+        },
+    )
+    assert handled
+    assert paths.len() == 3u64
+    assert paths[0] == "archives/release.tar.gz!inner.zip!nested/creds.env"
+    assert contents[0] == "NESTED_GH=gho_testtoken123456\nNESTED_STRIPE=sk_live_test\n"
+    assert paths[1] == "archives/release.tar.gz!readme.txt"
+    assert contents[1] == "just a readme\n"
+    assert paths[2] == "archives/release.tar.gz!top.env"
+    assert contents[2] == "TOP_TOKEN=ghp_topsecret\n"
+
+    // Depth stepping on release.tar.gz:
+    // max_depth=1: gzip -> tar skipped at depth 1 (0 entries emitted, handled=true)
+    let td1: Vec<str> = Vec.new<str>()
+    assert extract_recursive(targz.view_of(), "release.tar.gz", 0u64, 1u64, false, { _ => false }, { p, _ => td1.push(p.clone()) })
+    assert td1.len() == 0u64
+
+    // max_depth=2: gzip -> tar extracts readme.txt & top.env; inner.zip skipped at depth 2
+    let td2: Vec<str> = Vec.new<str>()
+    assert extract_recursive(targz.view_of(), "release.tar.gz", 0u64, 2u64, false, { _ => false }, { p, _ => td2.push(p.clone()) })
+    assert td2.len() == 2u64
+    assert td2[0] == "release.tar.gz!readme.txt"
+    assert td2[1] == "release.tar.gz!top.env"
+
+    // max_depth=3: gzip -> tar -> inner.zip -> nested/creds.env all extracted
+    let td3: Vec<str> = Vec.new<str>()
+    assert extract_recursive(targz.view_of(), "release.tar.gz", 0u64, 3u64, false, { _ => false }, { p, _ => td3.push(p.clone()) })
+    assert td3.len() == 3u64
+    assert td3[0] == "release.tar.gz!inner.zip!nested/creds.env"
+
+    // Prefilter skipping inner.zip inside release.tar.gz prevents extracting nested/creds.env
+    let tskip: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        targz.view_of(),
+        "release.tar.gz",
+        0u64,
+        8u64,
+        false,
+        { p => p.ends_with("!inner.zip") || p.ends_with("!readme.txt") },
+        { p, _ => tskip.push(p.clone()) },
+    )
+    assert tskip.len() == 1u64
+    assert tskip[0] == "release.tar.gz!top.env"
+}
+
+test "extract_recursive supports gzip, zstd, zlib, xz, brotli and compound tar streams" {
+    let secret: [u8] = "TOKEN=super_secret_payload_12345\n"
+
+    // 1. Gzip plain + double gzip
+    let gz = std.compress.gzip.compress(secret)
+    let gz2 = std.compress.gzip.compress(gz.view_of())
+    let got_gz2: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        gz2.view_of(),
+        "double.txt.gz.gz",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, b => got_gz2.push("${p}:${std.text.from_utf8_slice(b.view_of()) ?? ""}") },
+    )
+    assert got_gz2.len() == 1u64
+    assert got_gz2[0] == "double.txt.gz.gz:TOKEN=super_secret_payload_12345\n"
+
+    // 2. Zstd plain + .tar.zst
+    let zst = std.compress.zstd.compress(secret)
+    let got_zst: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        zst.view_of(),
+        "blob.zst",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, b => got_zst.push("${p}:${std.text.from_utf8_slice(b.view_of()) ?? ""}") },
+    )
+    assert got_zst.len() == 1u64
+    assert got_zst[0] == "blob.zst:TOKEN=super_secret_payload_12345\n"
+
+    let tar_buf: Vec<u8> = Vec.new<u8>()
+    let tw = tar.Writer.new()
+    tw.write_entry(tar.Header.file("token.txt", secret.len), secret, mut tar_buf)?
+    tw.finish(mut tar_buf)?
+
+    let tar_zst = std.compress.zstd.compress(tar_buf.view_of())
+    let got_tzst: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        tar_zst.view_of(),
+        "pkg.tar.zst",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, b => got_tzst.push("${p}:${std.text.from_utf8_slice(b.view_of()) ?? ""}") },
+    )
+    assert got_tzst.len() == 1u64
+    assert got_tzst[0] == "pkg.tar.zst!token.txt:TOKEN=super_secret_payload_12345\n"
+
+    // 3. Zlib plain + .tar.zz
+    let zl = std.compress.deflate.deflate_zlib(secret)
+    let got_zl: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        zl.view_of(),
+        "opaque_zlib",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, b => got_zl.push("${p}:${std.text.from_utf8_slice(b.view_of()) ?? ""}") },
+    )
+    assert got_zl.len() == 1u64
+    assert got_zl[0] == "opaque_zlib:TOKEN=super_secret_payload_12345\n"
+
+    let tar_zl = std.compress.deflate.deflate_zlib(tar_buf.view_of())
+    let got_tzl: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        tar_zl.view_of(),
+        "pkg.tar.zz",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, b => got_tzl.push("${p}:${std.text.from_utf8_slice(b.view_of()) ?? ""}") },
+    )
+    assert got_tzl.len() == 1u64
+    assert got_tzl[0] == "pkg.tar.zz!token.txt:TOKEN=super_secret_payload_12345\n"
+
+    // 4. XZ plain + .tar.xz
+    let tar_xz = xz.compress(tar_buf.view_of())
+    let got_xz: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        tar_xz.view_of(),
+        "pkg.tar.xz",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, b => got_xz.push("${p}:${std.text.from_utf8_slice(b.view_of()) ?? ""}") },
+    )
+    assert got_xz.len() == 1u64
+    assert got_xz[0] == "pkg.tar.xz!token.txt:TOKEN=super_secret_payload_12345\n"
+
+    // 5. Brotli plain (.br) + .tar.br + brotli inside zip + brotli WITHOUT .br extension
+    let br_plain: [u8] = b"\x8b\x05\x80hello world\x0a\x03"
+    let got_br: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        br_plain,
+        "msg.txt.br",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, b => got_br.push("${p}:${std.text.from_utf8_slice(b.view_of()) ?? ""}") },
+    )
+    assert got_br.len() == 1u64
+    assert got_br[0] == "msg.txt.br:hello world\n"
+
+    // Brotli without .br extension must NOT be treated as brotli (returns false)
+    assert !extract_recursive(
+        br_plain,
+        "Mawson",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { _, _ => assert false },
+    )
+
+    // .tar.br
+    let tar_br = make_test_brotli(tar_buf.view_of())
+    let got_tbr: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        tar_br.view_of(),
+        "opaque.BR",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, b => got_tbr.push("${p}:${std.text.from_utf8_slice(b.view_of()) ?? ""}") },
+    )
+    assert got_tbr.len() == 1u64
+    assert got_tbr[0] == "opaque.BR!token.txt:TOKEN=super_secret_payload_12345\n"
+
+    // .br inside .zip
+    let zip_with_br = make_test_zip_single("nested.txt.br", br_plain, .Stored)?
+    let got_zbr: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        zip_with_br.view_of(),
+        "box.zip",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, b => got_zbr.push("${p}:${std.text.from_utf8_slice(b.view_of()) ?? ""}") },
+    )
+    assert got_zbr.len() == 1u64
+    assert got_zbr[0] == "box.zip!nested.txt.br:hello world\n"
+}
+
+test "extract_recursive applies should_skip prefilter before inflating" {
+    let a = zip.Archive.new()
+    a.put("keep.txt", "keep me\n", .Deflated)?
+    // Corrupt CRC entry named skip.txt: if inflated it would fail, proving should_skip short-circuits.
+    let bad_raw: [u8] = "corrupt"
+    a.put_entry(zip.Entry {
+        path: "skip.txt",
+        method: .Stored,
+        crc32: 0xdead_beefu32,
+        uncompressed_size: bad_raw.len,
+        raw_compressed: std.bytes.of_str("corrupt"),
+    })?
+    a.put("node_modules/pkg/index.js", "ignored\n", .Deflated)?
+    let wire = zip.Archive.to_bytes(a)
+
+    let checked: Vec<str> = Vec.new<str>()
+    let emitted: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        wire.view_of(),
+        "bundle.jar",
+        0u64,
+        8u64,
+        false,
+        { p =>
+            checked.push(p.clone())
+            p.ends_with("!skip.txt") || p.contains("node_modules/")
+        },
+        { p, _ => emitted.push(p.clone()) },
+    )
+    assert checked.len() == 3u64
+    assert emitted.len() == 1u64
+    assert emitted[0] == "bundle.jar!keep.txt"
+}
+
+test "extract_recursive enforces max_depth without emitting raw nested archives" {
+    let inner_zip = make_test_zip_single("deep.txt", "DEEP_SECRET\n", .Deflated)?
+    let outer = zip.Archive.new()
+    outer.put("plain.txt", "PLAIN_OK\n", .Deflated)?
+    outer.put("inner.zip", inner_zip.view_of(), .Stored)?
+    // Plain file starting with "HK" (false-positive zlib header) must STILL be emitted at max_depth=1!
+    outer.put("hk.txt", "HK_TOKEN=not_zlib\n", .Deflated)?
+    let outer_bytes = zip.Archive.to_bytes(outer)
+
+    // max_depth == 0: archive extraction disabled -> returns false immediately.
+    let c0: u64 = 0u64
+    assert !extract_recursive(
+        outer_bytes.view_of(),
+        "outer.zip",
+        0u64,
+        0u64,
+        false,
+        { _ => false },
+        { _, _ => c0 += 1u64 },
+    )
+    assert c0 == 0u64
+
+    // max_depth == 1: outer extracts plain.txt and hk.txt; inner.zip exceeds depth and is skipped (not emitted raw).
+    let d1: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        outer_bytes.view_of(),
+        "outer.zip",
+        0u64,
+        1u64,
+        false,
+        { _ => false },
+        { p, _ => d1.push(p.clone()) },
+    )
+    assert d1.len() == 2u64
+    assert d1[0] == "outer.zip!plain.txt"
+    assert d1[1] == "outer.zip!hk.txt"
+
+    // max_depth == 2: inner.zip is also extracted!
+    let d2: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        outer_bytes.view_of(),
+        "outer.zip",
+        0u64,
+        2u64,
+        false,
+        { _ => false },
+        { p, _ => d2.push(p.clone()) },
+    )
+    assert d2.len() == 3u64
+    assert d2[0] == "outer.zip!plain.txt"
+    assert d2[1] == "outer.zip!inner.zip!deep.txt"
+    assert d2[2] == "outer.zip!hk.txt"
+}
+
+test "extract_recursive handles corrupt, truncated, and false-positive inputs cleanly" {
+    // 1. Corrupt gzip (invalid compression method + truncated) -> handled (true), 0 entries, no trap.
+    let bad_gz: [u8] = b"\x1f\x8b\x02\x00\x00\x00\x00\x00\x00\x03"
+    let n: u64 = 0u64
+    assert extract_recursive(bad_gz, "evil.gz", 0u64, 8u64, false, { _ => false }, { _, _ => n += 1u64 })
+    assert n == 0u64
+
+    let valid_gz = std.compress.gzip.compress("hello\n")
+    let trunc_gz: [u8] = valid_gz.view_of()[0..valid_gz.len() - 4u64]
+    assert extract_recursive(trunc_gz, "trunc.gz", 0u64, 8u64, false, { _ => false }, { _, _ => n += 1u64 })
+    assert n == 0u64
+
+    // 2. Corrupt zstd & xz -> handled (true), 0 entries, no trap.
+    let bad_zst: [u8] = b"\x28\xb5\x2f\xfd\xff\xff\xff"
+    assert extract_recursive(bad_zst, "evil.zst", 0u64, 8u64, false, { _ => false }, { _, _ => n += 1u64 })
+    assert n == 0u64
+
+    let bad_xz: [u8] = b"\xfd\x37\x7a\x58\x5a\x00\x01\x02\x03"
+    assert extract_recursive(bad_xz, "evil.xz", 0u64, 8u64, false, { _ => false }, { _, _ => n += 1u64 })
+    assert n == 0u64
+
+    // 3. Corrupt zip header -> handled (true), 0 entries, no trap.
+    let bad_zip: [u8] = b"PK\x03\x04garbage_not_a_zip_at_all"
+    assert extract_recursive(bad_zip, "evil.zip", 0u64, 8u64, false, { _ => false }, { _, _ => n += 1u64 })
+    assert n == 0u64
+
+    // 4. Zip with one corrupt-CRC entry and one valid entry -> valid entry still extracted!
+    let mixed_zip = zip.Archive.new()
+    mixed_zip.put_entry(zip.Entry {
+        path: "bad.txt",
+        method: .Stored,
+        crc32: 0x1234_5678u32,
+        uncompressed_size: 3u64,
+        raw_compressed: std.bytes.of_str("abc"),
+    })?
+    mixed_zip.put("good.txt", "GOOD_SECRET\n", .Deflated)?
+    let mixed_wire = zip.Archive.to_bytes(mixed_zip)
+    let got_good: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        mixed_wire.view_of(),
+        "mixed.zip",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, _ => got_good.push(p.clone()) },
+    )
+    assert got_good.len() == 1u64
+    assert got_good[0] == "mixed.zip!good.txt"
+
+    // 5. Truncated tar after a complete first entry -> first entry still extracted, no trap!
+    let tar_buf: Vec<u8> = Vec.new<u8>()
+    let tw = tar.Writer.new()
+    let f1: [u8] = "FIRST_OK\n"
+    let f2: [u8] = "SECOND_TRUNCATED\n"
+    tw.write_entry(tar.Header.file("first.txt", f1.len), f1, mut tar_buf)?
+    tw.write_entry(tar.Header.file("second.txt", f2.len), f2, mut tar_buf)?
+    tw.finish(mut tar_buf)?
+    // Cut off partway through second entry's header/data.
+    let trunc_tar: [u8] = tar_buf.view_of()[0..1200]
+    let got_tar: Vec<str> = Vec.new<str>()
+    assert extract_recursive(
+        trunc_tar,
+        "trunc.tar",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { p, _ => got_tar.push(p.clone()) },
+    )
+    assert got_tar.len() == 1u64
+    assert got_tar[0] == "trunc.tar!first.txt"
+
+    // 6. False-positive zlib header in plain text -> returns false so caller scans raw!
+    assert probe_magic("HK_SECRET=ghp_1234567890", "creds.env", false) == ProbeKind.Zlib
+    assert !extract_recursive(
+        "HK_SECRET=ghp_1234567890",
+        "creds.env",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { _, _ => assert false },
+    )
+
+    // 7. Invalid brotli with .br extension -> returns false so caller scans raw!
+    assert !extract_recursive(
+        "NOT_VALID_BROTLI_CONTENT_12345",
+        "notes.br",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { _, _ => assert false },
+    )
+
+    // 8. Plain text named .gz or .zip -> returns false so caller scans raw!
+    assert !extract_recursive(
+        "auto\n/usr/share/man/man7/builtins.7.gz\n",
+        "builtins.7.gz",
+        0u64,
+        8u64,
+        false,
+        { _ => false },
+        { _, _ => assert false },
+    )
+}

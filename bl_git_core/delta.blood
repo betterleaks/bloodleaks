@@ -1,0 +1,1205 @@
+namespace bl_git_core
+
+/// Parses a 12-byte Git packfile header (`"PACK"`, version 2 or 3, object count).
+pub fn parse_pack_file_header(data: [u8]) -> (u32, u32) fails { CoreError } {
+    if data.len < 12u64 {
+        fail CoreError { msg: "invalid git pack header" }
+    }
+    if !std.bytes.eq(data[0u64..4u64], b"PACK") {
+        fail CoreError { msg: "invalid git pack header" }
+    }
+    let version = std.bytes.load_u32_be(data, 4u64)
+    if version != 2u32 && version != 3u32 {
+        fail CoreError { msg: "unsupported git pack version" }
+    }
+    let object_count = std.bytes.load_u32_be(data, 8u64)
+    (version, object_count)
+}
+
+/// Decoded header for one packed record inside a Git `.pack` file.
+@derive(Copy, std.Eq, std.Show)
+pub struct PackRecordHeader {
+    pub obj_type: ObjectType,
+    pub size: u64,
+    pub header_len: u64,
+    pub base_offset: u64,
+    pub base_hash: Hash,
+}
+
+/// Decodes a Git pack record header from `data` located at `record_offset` in the packfile,
+/// matching `internal/gitpack/header.go`.
+pub fn parse_pack_record_header(
+    data: [u8],
+    record_offset: u64,
+    hash_len: u8,
+) -> PackRecordHeader fails { CoreError } {
+    if record_offset < 12u64 || (hash_len != 20u8 && hash_len != 32u8) {
+        fail CoreError { msg: "invalid Git pack header parameters" }
+    }
+    if data.len == 0u64 {
+        fail CoreError { msg: "truncated Git pack record header" }
+    }
+
+    let b = data[0]
+    let pos: u64 = 1u64
+    let obj_type = ObjectType.from_pack_code((b >> 4u8) & 7u8)
+    if !ObjectType.is_valid(obj_type) {
+        fail CoreError { msg: "invalid Git pack object type" }
+    }
+
+    let size: u64 = (b & 15u8).to_u64()
+    let shift: u64 = 4u64
+    while (b & 128u8) != 0u8 {
+        if shift >= 63u64 {
+            fail CoreError { msg: "git pack object size overflow" }
+        }
+        if pos >= data.len {
+            fail CoreError { msg: "truncated Git pack record header" }
+        }
+        b = data[pos]
+        pos = pos + 1u64
+        let bits = (b & 127u8).to_u64()
+        if bits > (9_223_372_036_854_775_807u64 >> shift) {
+            fail CoreError { msg: "git pack object size overflow" }
+        }
+        size = size | (bits << shift)
+        shift = shift + 7u64
+    }
+
+    let base_offset: u64 = 0u64
+    let base_hash = Hash.zero(hash_len)
+    if obj_type == .OfsDelta {
+        if pos >= data.len {
+            fail CoreError { msg: "truncated Git OFS_DELTA offset" }
+        }
+        b = data[pos]
+        pos = pos + 1u64
+        let distance: u64 = (b & 127u8).to_u64()
+        while (b & 128u8) != 0u8 {
+            if distance + 1u64 > (record_offset >> 7u64) {
+                fail CoreError { msg: "git delta offset out of bounds" }
+            }
+            if pos >= data.len {
+                fail CoreError { msg: "truncated Git OFS_DELTA offset" }
+            }
+            b = data[pos]
+            pos = pos + 1u64
+            distance = ((distance + 1u64) << 7u64) | (b & 127u8).to_u64()
+        }
+        if distance == 0u64 || distance > (record_offset - 12u64) {
+            fail CoreError { msg: "git delta offset out of bounds" }
+        }
+        base_offset = record_offset - distance
+    } else if obj_type == .RefDelta {
+        let hlen = hash_len.to_u64()
+        if data.len - pos < hlen {
+            fail CoreError { msg: "truncated Git REF_DELTA base hash" }
+        }
+        let hbytes: [u8; 32] = [0u8; 32]
+        for i in 0..hlen {
+            hbytes[i] = data[pos + i]
+        }
+        base_hash = Hash { bytes: hbytes, len: hash_len }
+        pos = pos + hlen
+    }
+
+    PackRecordHeader {
+        obj_type: obj_type,
+        size: size,
+        header_len: pos,
+        base_offset: base_offset,
+        base_hash: base_hash,
+    }
+}
+
+/// Zero-per-object-allocation Git pack `.idx` v2 reader operating directly on raw index bytes.
+pub struct PackIndex {
+    pub hash_len: u8,
+    pub count: u32,
+    pub fanout: [u32; 256],
+    pub offsets_pos: u64,
+    pub large_pos: u64,
+    pub large_end: u64,
+    pub raw: Vec<u8>,
+}
+
+/// Validates and wraps a Git pack index `.idx` v2 file without allocating per-object tables.
+pub fn PackIndex.parse(
+    move raw: Vec<u8>,
+    hash_len: u8,
+    expected_pack_checksum: Option<Hash>,
+) -> PackIndex fails { CoreError } {
+    if hash_len != 20u8 && hash_len != 32u8 {
+        fail CoreError { msg: "invalid Git hash length" }
+    }
+    let hlen = hash_len.to_u64()
+    if raw.len() < 1032u64 + hlen * 2u64 {
+        fail CoreError { msg: "invalid Git index size" }
+    }
+    let bytes: [u8] = raw
+    if bytes[0] != 255u8 || bytes[1] != 116u8 || bytes[2] != 79u8 || bytes[3] != 99u8 {
+        fail CoreError { msg: "unsupported Git pack index" }
+    }
+    if std.bytes.load_u32_be(bytes, 4u64) != 2u32 {
+        fail CoreError { msg: "unsupported Git pack index" }
+    }
+
+    let fanout: [u32; 256] = [0u32; 256]
+    for n in 0..256u64 {
+        let v = std.bytes.load_u32_be(bytes, 8u64 + n * 4u64)
+        if n > 0u64 && v < fanout[n - 1u64] {
+            fail CoreError { msg: "invalid Git index fanout" }
+        }
+        fanout[n] = v
+    }
+
+    let count = fanout[255]
+    let count_u64 = count.to_u64()
+    let offsets_pos = 1032u64 + count_u64 * (hlen + 4u64)
+    let large_pos = offsets_pos + count_u64 * 4u64
+    let large_end = raw.len() - hlen * 2u64
+    if large_end < large_pos || (large_end - large_pos) % 8u64 != 0u64 {
+        fail CoreError { msg: "invalid Git index size" }
+    }
+
+    if expected_pack_checksum is .Some(expected) {
+        if !Hash.slice_eq(expected, bytes[large_end..large_end + hlen]) {
+            fail CoreError { msg: "git index pack checksum mismatch" }
+        }
+    }
+
+    PackIndex {
+        hash_len: hash_len,
+        count: count,
+        fanout: fanout,
+        offsets_pos: offsets_pos,
+        large_pos: large_pos,
+        large_end: large_end,
+        raw: move raw,
+    }
+}
+
+/// Returns the hash of entry `i` (`0 <= i < idx.count`) in hash-sorted index order.
+pub fn PackIndex.entry_hash(idx: PackIndex, i: u64) -> Hash {
+    let hlen = idx.hash_len.to_u64()
+    let start = 1032u64 + i * hlen
+    let bytes: [u8] = idx.raw
+    let out: [u8; 32] = [0u8; 32]
+    for k in 0..hlen {
+        out[k] = bytes[start + k]
+    }
+    Hash { bytes: out, len: idx.hash_len }
+}
+
+/// Returns the packfile offset of entry `i` (`0 <= i < idx.count`), decoding 64-bit large offsets.
+pub fn PackIndex.entry_offset(idx: PackIndex, i: u64) -> u64 {
+    let bytes: [u8] = idx.raw
+    let v = std.bytes.load_u32_be(bytes, idx.offsets_pos + i * 4u64)
+    if (v & 0x8000_0000u32) == 0u32 {
+        v.to_u64()
+    } else {
+        let large_idx = (v & 0x7FFF_FFFFu32).to_u64()
+        let off_pos = idx.large_pos + large_idx * 8u64
+        if off_pos + 8u64 <= idx.large_end {
+            std.bytes.load_u64_be(bytes, off_pos)
+        } else {
+            0u64
+        }
+    }
+}
+
+/// Returns the packfile checksum trailer stored in the `.idx` file.
+pub fn PackIndex.pack_checksum(idx: PackIndex) -> Hash {
+    let hlen = idx.hash_len.to_u64()
+    let bytes: [u8] = idx.raw
+    let out: [u8; 32] = [0u8; 32]
+    for k in 0..hlen {
+        out[k] = bytes[idx.large_end + k]
+    }
+    Hash { bytes: out, len: idx.hash_len }
+}
+
+/// Finds the packfile offset of `h` using the 256-entry fanout table and zero-alloc binary search.
+pub fn PackIndex.find_offset(idx: PackIndex, h: Hash) -> Option<u64> {
+    if h.len != idx.hash_len {
+        return .None
+    }
+    let first_byte = h.bytes[0].to_u64()
+    let lo: u64 = if first_byte > 0u64 {
+        idx.fanout[first_byte - 1u64].to_u64()
+    } else {
+        0u64
+    }
+    let hi: u64 = idx.fanout[first_byte].to_u64()
+    let hlen = idx.hash_len.to_u64()
+    let bytes: [u8] = idx.raw
+
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let entry_start = 1032u64 + mid * hlen
+        let ord = cmp_slice_hash(bytes, entry_start, h, hlen)
+        match ord {
+            .Less => {
+                lo = mid + 1u64
+            },
+            .Greater => {
+                hi = mid
+            },
+            .Equal => {
+                return .Some(PackIndex.entry_offset(idx, mid))
+            },
+        }
+    }
+    .None
+}
+
+@inline
+priv fn cmp_slice_hash(bytes: [u8], start: u64, h: Hash, hlen: u64) -> std.Ordering {
+    for k in 0..hlen {
+        let a = bytes[start + k]
+        let b = h.bytes[k]
+        if a < b {
+            return .Less
+        }
+        if a > b {
+            return .Greater
+        }
+    }
+    .Equal
+}
+
+/// Reverse pack index mapping pack-order positions to `.idx` entry positions.
+pub struct PackRevIndex {
+    pub positions: Vec<u32>,
+}
+
+/// Parses a Git `.rev` v1 reverse index file and validates it against `idx`.
+pub fn PackRevIndex.parse(
+    raw: [u8],
+    idx: PackIndex,
+    hash_len: u8,
+) -> PackRevIndex fails { CoreError } {
+    if (hash_len != 20u8 && hash_len != 32u8) || hash_len != idx.hash_len {
+        fail CoreError { msg: "invalid Git reverse index hash length" }
+    }
+    if raw.len < 12u64 {
+        fail CoreError { msg: "invalid Git reverse index header" }
+    }
+    let expected_algo: u32 = if hash_len == 32u8 { 2u32 } else { 1u32 }
+    if !std.bytes.eq(raw[0u64..4u64], b"RIDX")
+        || std.bytes.load_u32_be(raw, 4u64) != 1u32
+        || std.bytes.load_u32_be(raw, 8u64) != expected_algo
+    {
+        fail CoreError { msg: "invalid Git reverse index header" }
+    }
+
+    let count = idx.count.to_u64()
+    let hlen = hash_len.to_u64()
+    let end = 12u64 + count * 4u64
+    if raw.len != end + hlen * 2u64 {
+        fail CoreError { msg: "invalid Git reverse index size" }
+    }
+
+    let expected_checksum = PackIndex.pack_checksum(idx)
+    if !Hash.slice_eq(expected_checksum, raw[end..end + hlen]) {
+        fail CoreError { msg: "git reverse index pack checksum mismatch" }
+    }
+
+    let positions: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let p = std.bytes.load_u32_be(raw, 12u64 + i * 4u64)
+        if p >= idx.count {
+            fail CoreError { msg: "git reverse index position out of bounds" }
+        }
+        positions.push(p)
+    }
+    PackRevIndex { positions: move positions }
+}
+
+/// Builds a reverse pack index via linear-time LSD radix sort when no `.rev` file exists,
+/// matching `internal/gitobj/index.go`.
+pub fn PackRevIndex.build(idx: PackIndex) -> PackRevIndex {
+    let n = idx.count.to_u64()
+    if n == 0u64 {
+        return PackRevIndex { positions: Vec.new<u32>() }
+    }
+
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let scratch: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i.to_u32())
+        scratch.push(0u32)
+    }
+
+    let passes: u64 = if idx.large_end > idx.large_pos { 8u64 } else { 4u64 }
+    for pass in 0..passes {
+        let shift = pass * 8u64
+        let counts: [u32; 256] = [0u32; 256]
+        for i in 0..n {
+            let off = PackIndex.entry_offset(idx, order[i].to_u64())
+            let key = (off >> shift) & 255u64
+            counts[key] = counts[key] + 1u32
+        }
+        let next: [u32; 256] = [0u32; 256]
+        for b in 1..256u64 {
+            next[b] = next[b - 1u64] + counts[b - 1u64]
+        }
+        for i in 0..n {
+            let pos = order[i]
+            let off = PackIndex.entry_offset(idx, pos.to_u64())
+            let key = (off >> shift) & 255u64
+            let dst = next[key].to_u64()
+            scratch[dst] = pos
+            next[key] = next[key] + 1u32
+        }
+        let tmp = move order
+        order = move scratch
+        scratch = move tmp
+    }
+
+    PackRevIndex { positions: move order }
+}
+
+/// Finds the `.idx` entry position for the packed object starting at `offset`.
+pub fn PackRevIndex.find_pos_by_offset(
+    rev: PackRevIndex,
+    idx: PackIndex,
+    offset: u64,
+) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = rev.positions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let idx_pos = rev.positions[mid]
+        let off = PackIndex.entry_offset(idx, idx_pos.to_u64())
+        if off < offset {
+            lo = mid + 1u64
+        } else if off > offset {
+            hi = mid
+        } else {
+            return .Some(idx_pos)
+        }
+    }
+    .None
+}
+
+/// Returns the packfile offset of the next object strictly after `offset`, or `pack_data_end`
+/// if `offset` is at or after the last object in the pack.
+pub fn PackRevIndex.next_offset(
+    rev: PackRevIndex,
+    idx: PackIndex,
+    offset: u64,
+    pack_data_end: u64,
+) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = rev.positions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let off = PackIndex.entry_offset(idx, rev.positions[mid].to_u64())
+        if off <= offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < rev.positions.len() {
+        PackIndex.entry_offset(idx, rev.positions[lo].to_u64())
+    } else {
+        pack_data_end
+    }
+}
+
+priv const DELTA_PREVALIDATE_THRESHOLD: u64 = 262_144u64
+priv const MAX_DELTA_SPANS: u64 = 2048u64
+priv const CHECKPOINT_INTERVAL: u64 = 8u64
+
+@inline
+priv fn read_delta_varint(delta: [u8], mut pos: u64) -> u64 fails { CoreError } {
+    let n: u64 = 0u64
+    let shift: u64 = 0u64
+    while shift < 63u64 && pos < delta.len {
+        let b = delta[pos]
+        pos = pos + 1u64
+        n = n | ((b & 127u8).to_u64() << shift)
+        if (b & 128u8) == 0u8 {
+            return n
+        }
+        shift = shift + 7u64
+    }
+    fail CoreError { msg: "invalid Git delta size" }
+}
+
+/// Parses the source size and target size varints at the start of a Git delta stream.
+/// Returns `(src_size, dst_size, ops_offset)`.
+pub fn parse_delta_sizes(delta: [u8]) -> (u64, u64, u64) fails { CoreError } {
+    let pos: u64 = 0u64
+    let src_size = read_delta_varint(delta, mut pos)?
+    let dst_size = read_delta_varint(delta, mut pos)?
+    (src_size, dst_size, pos)
+}
+
+@inline
+priv fn popcount7(v: u8) -> u64 {
+    let x = v
+    let c: u64 = 0u64
+    if (x & 0x01u8) != 0u8 { c = c + 1u64 }
+    if (x & 0x02u8) != 0u8 { c = c + 1u64 }
+    if (x & 0x04u8) != 0u8 { c = c + 1u64 }
+    if (x & 0x08u8) != 0u8 { c = c + 1u64 }
+    if (x & 0x10u8) != 0u8 { c = c + 1u64 }
+    if (x & 0x20u8) != 0u8 { c = c + 1u64 }
+    if (x & 0x40u8) != 0u8 { c = c + 1u64 }
+    c
+}
+
+priv fn validate_delta_ops(
+    delta: [u8],
+    ops_off: u64,
+    src_size: u64,
+    dst_size: u64,
+) fails { CoreError } {
+    let remaining = dst_size
+    let i = ops_off
+    let n = delta.len
+    while i < n {
+        let cmd = delta[i]
+        i = i + 1u64
+        if (cmd & 0x80u8) != 0u8 {
+            if n - i < popcount7(cmd & 0x7Fu8) {
+                fail CoreError { msg: "truncated Git delta copy" }
+            }
+            let offset: u64 = 0u64
+            let size: u64 = 0u64
+            if (cmd & 0x01u8) != 0u8 { offset = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x02u8) != 0u8 { offset = offset | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x04u8) != 0u8 { offset = offset | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if (cmd & 0x08u8) != 0u8 { offset = offset | (delta[i].to_u64() << 24u64); i = i + 1u64 }
+            if (cmd & 0x10u8) != 0u8 { size = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x20u8) != 0u8 { size = size | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x40u8) != 0u8 { size = size | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if size == 0u64 {
+                size = 65_536u64
+            }
+            if size > remaining || offset > src_size || size > src_size - offset {
+                fail CoreError { msg: "git delta copy out of bounds" }
+            }
+            remaining = remaining - size
+        } else {
+            let size = cmd.to_u64()
+            if size == 0u64 || size > n - i || size > remaining {
+                fail CoreError { msg: "invalid Git delta literal" }
+            }
+            i = i + size
+            remaining = remaining - size
+        }
+    }
+    if remaining != 0u64 {
+        fail CoreError { msg: "git delta result size mismatch" }
+    }
+}
+
+/// Applies a single Git delta stream against `base`, appending reconstructed bytes into `out`.
+/// Validates sizes and bounds (pre-validating targets > 256 KiB before reserving memory).
+pub fn apply_delta_into(
+    base: [u8],
+    delta: [u8],
+    max_out: u64,
+    mut out: Vec<u8>,
+) fails { CoreError } {
+    let (src_size, dst_size, ops_off) = parse_delta_sizes(delta)?
+    if src_size != base.len {
+        fail CoreError { msg: "git delta base size mismatch" }
+    }
+    if dst_size > max_out {
+        fail CoreError { msg: "git delta target size exceeds limit" }
+    }
+    if dst_size > DELTA_PREVALIDATE_THRESHOLD {
+        validate_delta_ops(delta, ops_off, src_size, dst_size)?
+    }
+
+    let start_len = out.len()
+    out.reserve_u8(dst_size)
+    let remaining = dst_size
+    let i = ops_off
+    let n = delta.len
+    while i < n {
+        let cmd = delta[i]
+        i = i + 1u64
+        if (cmd & 0x80u8) != 0u8 {
+            if n - i < popcount7(cmd & 0x7Fu8) {
+                out.truncate(start_len)
+                fail CoreError { msg: "truncated Git delta copy" }
+            }
+            let offset: u64 = 0u64
+            let size: u64 = 0u64
+            if (cmd & 0x01u8) != 0u8 { offset = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x02u8) != 0u8 { offset = offset | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x04u8) != 0u8 { offset = offset | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if (cmd & 0x08u8) != 0u8 { offset = offset | (delta[i].to_u64() << 24u64); i = i + 1u64 }
+            if (cmd & 0x10u8) != 0u8 { size = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x20u8) != 0u8 { size = size | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x40u8) != 0u8 { size = size | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if size == 0u64 {
+                size = 65_536u64
+            }
+            if size > remaining || offset > src_size || size > src_size - offset {
+                out.truncate(start_len)
+                fail CoreError { msg: "git delta copy out of bounds" }
+            }
+            out.push_bytes(base[offset..offset + size])
+            remaining = remaining - size
+        } else {
+            let size = cmd.to_u64()
+            if size == 0u64 || size > n - i || size > remaining {
+                out.truncate(start_len)
+                fail CoreError { msg: "invalid Git delta literal" }
+            }
+            out.push_bytes(delta[i..i + size])
+            i = i + size
+            remaining = remaining - size
+        }
+    }
+    if remaining != 0u64 {
+        out.truncate(start_len)
+        fail CoreError { msg: "git delta result size mismatch" }
+    }
+}
+
+/// Materializes only up to the first `max_prefix` bytes of applying `delta` to `base`,
+/// allowing early binary sniffing without allocating the full reconstructed blob.
+pub fn apply_delta_prefix(
+    base: [u8],
+    delta: [u8],
+    max_prefix: u64,
+    mut out: Vec<u8>,
+) fails { CoreError } {
+    let (src_size, dst_size, ops_off) = parse_delta_sizes(delta)?
+    if src_size != base.len {
+        fail CoreError { msg: "git delta base size mismatch" }
+    }
+    if max_prefix == 0u64 && dst_size > 0u64 {
+        return
+    }
+    let want = if dst_size < max_prefix { dst_size } else { max_prefix }
+    let start_len = out.len()
+    out.reserve_u8(want)
+
+    let written: u64 = 0u64
+    let remaining = dst_size
+    let i = ops_off
+    let n = delta.len
+    while i < n {
+        let cmd = delta[i]
+        i = i + 1u64
+        if (cmd & 0x80u8) != 0u8 {
+            if n - i < popcount7(cmd & 0x7Fu8) {
+                out.truncate(start_len)
+                fail CoreError { msg: "truncated Git delta copy" }
+            }
+            let offset: u64 = 0u64
+            let size: u64 = 0u64
+            if (cmd & 0x01u8) != 0u8 { offset = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x02u8) != 0u8 { offset = offset | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x04u8) != 0u8 { offset = offset | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if (cmd & 0x08u8) != 0u8 { offset = offset | (delta[i].to_u64() << 24u64); i = i + 1u64 }
+            if (cmd & 0x10u8) != 0u8 { size = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x20u8) != 0u8 { size = size | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x40u8) != 0u8 { size = size | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if size == 0u64 {
+                size = 65_536u64
+            }
+            if size > remaining || offset > src_size || size > src_size - offset {
+                out.truncate(start_len)
+                fail CoreError { msg: "git delta copy out of bounds" }
+            }
+            let take = if size < want - written { size } else { want - written }
+            if take > 0u64 {
+                out.push_bytes(base[offset..offset + take])
+                written = written + take
+            }
+            remaining = remaining - size
+            if written >= want && dst_size > 0u64 {
+                return
+            }
+        } else {
+            let size = cmd.to_u64()
+            if size == 0u64 || size > n - i || size > remaining {
+                out.truncate(start_len)
+                fail CoreError { msg: "invalid Git delta literal" }
+            }
+            let take = if size < want - written { size } else { want - written }
+            if take > 0u64 {
+                out.push_bytes(delta[i..i + take])
+                written = written + take
+            }
+            i = i + size
+            remaining = remaining - size
+            if written >= want && dst_size > 0u64 {
+                return
+            }
+        }
+    }
+    if remaining != 0u64 {
+        out.truncate(start_len)
+        fail CoreError { msg: "git delta result size mismatch" }
+    }
+}
+
+priv const SPAN_SRC_BASE: u8 = 0u8
+priv const SPAN_SRC_LITERAL: u8 = 1u8
+priv const SPAN_SRC_CHECKPOINT: u8 = 2u8
+
+@derive(Copy, std.Eq, std.Show)
+priv struct DeltaSpan {
+    end: u64,
+    src_off: u64,
+    len: u64,
+    src: u8,
+}
+
+/// Span-composing delta chain matching `internal/gitpack/spans.go`.
+/// Composes multi-step delta chains in O(ops) with automatic checkpoints every
+/// 8 deltas or when span count exceeds 2048, plus early prefix sniffing.
+pub struct DeltaChain {
+    pub size: u64,
+    pub depth: u64,
+    priv base_len: u64,
+    priv steps_since_checkpoint: u64,
+    priv spans: Vec<DeltaSpan>,
+    priv scratch: Vec<DeltaSpan>,
+    priv literals: Vec<u8>,
+    priv checkpoint: Vec<u8>,
+}
+
+pub fn DeltaChain.new(base_len: u64) -> DeltaChain {
+    let spans: Vec<DeltaSpan> = Vec.with_capacity(16u64)
+    if base_len > 0u64 {
+        spans.push(DeltaSpan {
+            end: base_len,
+            src_off: 0u64,
+            len: base_len,
+            src: SPAN_SRC_BASE,
+        })
+    }
+    DeltaChain {
+        size: base_len,
+        depth: 0u64,
+        base_len: base_len,
+        steps_since_checkpoint: 0u64,
+        spans: move spans,
+        scratch: Vec.with_capacity(16u64),
+        literals: Vec.new<u8>(),
+        checkpoint: Vec.new<u8>(),
+    }
+}
+
+pub fn DeltaChain.reset(mut chain: DeltaChain, base_len: u64) {
+    chain.spans.clear()
+    chain.scratch.clear()
+    chain.literals.clear()
+    chain.checkpoint.clear()
+    chain.size = base_len
+    chain.depth = 0u64
+    chain.base_len = base_len
+    chain.steps_since_checkpoint = 0u64
+    if base_len > 0u64 {
+        chain.spans.push(DeltaSpan {
+            end: base_len,
+            src_off: 0u64,
+            len: base_len,
+            src: SPAN_SRC_BASE,
+        })
+    }
+}
+
+pub fn DeltaChain.span_count(chain: DeltaChain) -> u64 {
+    chain.spans.len()
+}
+
+/// Validates `delta`'s header against the current chain size and `max_out`, returning target size.
+pub fn DeltaChain.target_size(chain: DeltaChain, delta: [u8], max_out: u64) -> u64 fails { CoreError } {
+    let (src_size, dst_size, _) = parse_delta_sizes(delta)?
+    if src_size != chain.size {
+        fail CoreError { msg: "git delta base size mismatch" }
+    }
+    if dst_size > max_out {
+        fail CoreError { msg: "git delta target size exceeds limit" }
+    }
+    dst_size
+}
+
+/// Binary searches `spans` for the first span with `sp.end > offset`.
+@inline
+priv fn find_span_idx(spans: Vec<DeltaSpan>, offset: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if spans[mid].end <= offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn copy_span_slice_into(
+    sp: DeltaSpan,
+    rel_start: u64,
+    count: u64,
+    base: [u8],
+    literals: [u8],
+    checkpoint: [u8],
+    mut out: Vec<u8>,
+) {
+    let s = sp.src_off + rel_start
+    if sp.src == SPAN_SRC_BASE {
+        out.push_bytes(base[s..s + count])
+    } else if sp.src == SPAN_SRC_LITERAL {
+        out.push_bytes(literals[s..s + count])
+    } else {
+        out.push_bytes(checkpoint[s..s + count])
+    }
+}
+
+priv fn copy_chain_range_into(
+    spans: Vec<DeltaSpan>,
+    offset: u64,
+    count: u64,
+    base: [u8],
+    literals: [u8],
+    checkpoint: [u8],
+    mut out: Vec<u8>,
+) {
+    let idx = find_span_idx(spans, offset)
+    let off = offset
+    let rem = count
+    while rem > 0u64 {
+        let sp = spans[idx]
+        let sp_start = sp.end - sp.len
+        let rel = off - sp_start
+        let avail = sp.len - rel
+        let take = if rem < avail { rem } else { avail }
+        copy_span_slice_into(sp, rel, take, base, literals, checkpoint, mut out)
+        off = off + take
+        rem = rem - take
+        idx = idx + 1u64
+    }
+}
+
+priv fn materialize_spans_into(
+    spans: Vec<DeltaSpan>,
+    total_size: u64,
+    base: [u8],
+    literals: [u8],
+    checkpoint: [u8],
+    mut out: Vec<u8>,
+) {
+    out.reserve_u8(total_size)
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        copy_span_slice_into(sp, 0u64, sp.len, base, literals, checkpoint, mut out)
+    }
+}
+
+priv fn materialize_delta_from_chain(
+    spans: Vec<DeltaSpan>,
+    src_size: u64,
+    dst_size: u64,
+    delta: [u8],
+    ops_off: u64,
+    base: [u8],
+    literals: [u8],
+    checkpoint: [u8],
+) -> Vec<u8> fails { CoreError } {
+    if dst_size > DELTA_PREVALIDATE_THRESHOLD {
+        validate_delta_ops(delta, ops_off, src_size, dst_size)?
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(dst_size)
+    let remaining = dst_size
+    let i = ops_off
+    let n = delta.len
+    while i < n {
+        let cmd = delta[i]
+        i = i + 1u64
+        if (cmd & 0x80u8) != 0u8 {
+            if n - i < popcount7(cmd & 0x7Fu8) {
+                fail CoreError { msg: "truncated Git delta copy" }
+            }
+            let offset: u64 = 0u64
+            let size: u64 = 0u64
+            if (cmd & 0x01u8) != 0u8 { offset = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x02u8) != 0u8 { offset = offset | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x04u8) != 0u8 { offset = offset | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if (cmd & 0x08u8) != 0u8 { offset = offset | (delta[i].to_u64() << 24u64); i = i + 1u64 }
+            if (cmd & 0x10u8) != 0u8 { size = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x20u8) != 0u8 { size = size | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x40u8) != 0u8 { size = size | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if size == 0u64 {
+                size = 65_536u64
+            }
+            if size > remaining || offset > src_size || size > src_size - offset {
+                fail CoreError { msg: "git delta copy out of bounds" }
+            }
+            copy_chain_range_into(spans, offset, size, base, literals, checkpoint, mut out)
+            remaining = remaining - size
+        } else {
+            let size = cmd.to_u64()
+            if size == 0u64 || size > n - i || size > remaining {
+                fail CoreError { msg: "invalid Git delta literal" }
+            }
+            out.push_bytes(delta[i..i + size])
+            i = i + size
+            remaining = remaining - size
+        }
+    }
+    if remaining != 0u64 {
+        fail CoreError { msg: "git delta result size mismatch" }
+    }
+    out
+}
+
+/// Applies one delta step onto `chain`, composing spans in O(ops) and automatically
+/// checkpointing every 8 deltas or when spans exceed 2048. Leaves `chain` unchanged on error.
+pub fn DeltaChain.apply_delta(
+    mut chain: DeltaChain,
+    base: [u8],
+    delta: [u8],
+    max_out: u64,
+) fails { CoreError } {
+    if base.len != chain.base_len {
+        fail CoreError { msg: "git delta chain base length mismatch" }
+    }
+    let (src_size, dst_size, ops_off) = parse_delta_sizes(delta)?
+    if src_size != chain.size {
+        fail CoreError { msg: "git delta base size mismatch" }
+    }
+    if dst_size > max_out {
+        fail CoreError { msg: "git delta target size exceeds limit" }
+    }
+
+    // Attempt O(ops) span composition first.
+    let lit_mark = chain.literals.len()
+    chain.scratch.clear()
+    let out_pos: u64 = 0u64
+    let remaining = dst_size
+    let fragmented: bool = false
+    let i = ops_off
+    let n = delta.len
+
+    while i < n {
+        let cmd = delta[i]
+        i = i + 1u64
+        if (cmd & 0x80u8) != 0u8 {
+            if n - i < popcount7(cmd & 0x7Fu8) {
+                chain.literals.truncate(lit_mark)
+                chain.scratch.clear()
+                fail CoreError { msg: "truncated Git delta copy" }
+            }
+            let offset: u64 = 0u64
+            let size: u64 = 0u64
+            if (cmd & 0x01u8) != 0u8 { offset = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x02u8) != 0u8 { offset = offset | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x04u8) != 0u8 { offset = offset | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if (cmd & 0x08u8) != 0u8 { offset = offset | (delta[i].to_u64() << 24u64); i = i + 1u64 }
+            if (cmd & 0x10u8) != 0u8 { size = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x20u8) != 0u8 { size = size | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x40u8) != 0u8 { size = size | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if size == 0u64 {
+                size = 65_536u64
+            }
+            if size > remaining || offset > src_size || size > src_size - offset {
+                chain.literals.truncate(lit_mark)
+                chain.scratch.clear()
+                fail CoreError { msg: "git delta copy out of bounds" }
+            }
+
+            let idx = find_span_idx(chain.spans, offset)
+            let off = offset
+            let rem = size
+            while rem > 0u64 {
+                if chain.scratch.len() >= MAX_DELTA_SPANS {
+                    fragmented = true
+                    break
+                }
+                let sp = chain.spans[idx]
+                let sp_start = sp.end - sp.len
+                let rel = off - sp_start
+                let avail = sp.len - rel
+                let take = if rem < avail { rem } else { avail }
+                out_pos = out_pos + take
+                chain.scratch.push(DeltaSpan {
+                    end: out_pos,
+                    src_off: sp.src_off + rel,
+                    len: take,
+                    src: sp.src,
+                })
+                off = off + take
+                rem = rem - take
+                idx = idx + 1u64
+            }
+            if fragmented {
+                break
+            }
+            remaining = remaining - size
+        } else {
+            let size = cmd.to_u64()
+            if size == 0u64 || size > n - i || size > remaining {
+                chain.literals.truncate(lit_mark)
+                chain.scratch.clear()
+                fail CoreError { msg: "invalid Git delta literal" }
+            }
+            if chain.scratch.len() >= MAX_DELTA_SPANS {
+                fragmented = true
+                break
+            }
+            let lit_off = chain.literals.len()
+            chain.literals.push_bytes(delta[i..i + size])
+            out_pos = out_pos + size
+            chain.scratch.push(DeltaSpan {
+                end: out_pos,
+                src_off: lit_off,
+                len: size,
+                src: SPAN_SRC_LITERAL,
+            })
+            i = i + size
+            remaining = remaining - size
+        }
+    }
+
+    if fragmented {
+        chain.literals.truncate(lit_mark)
+        chain.scratch.clear()
+        let buf = materialize_delta_from_chain(
+            chain.spans,
+            src_size,
+            dst_size,
+            delta,
+            ops_off,
+            base,
+            chain.literals,
+            chain.checkpoint,
+        )?
+        chain.checkpoint = move buf
+        chain.literals.clear()
+        chain.spans.clear()
+        if dst_size > 0u64 {
+            chain.spans.push(DeltaSpan {
+                end: dst_size,
+                src_off: 0u64,
+                len: dst_size,
+                src: SPAN_SRC_CHECKPOINT,
+            })
+        }
+        chain.size = dst_size
+        chain.depth = chain.depth + 1u64
+        chain.steps_since_checkpoint = 0u64
+        return
+    }
+
+    if remaining != 0u64 {
+        chain.literals.truncate(lit_mark)
+        chain.scratch.clear()
+        fail CoreError { msg: "git delta result size mismatch" }
+    }
+
+    // Commit composed spans.
+    let old_spans = move chain.spans
+    chain.spans = move chain.scratch
+    chain.scratch = move old_spans
+    chain.scratch.clear()
+    chain.size = dst_size
+    chain.depth = chain.depth + 1u64
+    chain.steps_since_checkpoint = chain.steps_since_checkpoint + 1u64
+
+    // Periodic checkpoint every 8 deltas collapses spans and frees overwritten literals.
+    if chain.steps_since_checkpoint >= CHECKPOINT_INTERVAL {
+        let buf: Vec<u8> = Vec.with_capacity_u8(chain.size)
+        materialize_spans_into(
+            chain.spans,
+            chain.size,
+            base,
+            chain.literals,
+            chain.checkpoint,
+            mut buf,
+        )
+        chain.checkpoint = move buf
+        chain.literals.clear()
+        chain.spans.clear()
+        if chain.size > 0u64 {
+            chain.spans.push(DeltaSpan {
+                end: chain.size,
+                src_off: 0u64,
+                len: chain.size,
+                src: SPAN_SRC_CHECKPOINT,
+            })
+        }
+        chain.steps_since_checkpoint = 0u64
+    }
+}
+
+/// If `chain` is already materialized in its internal checkpoint buffer, moves that buffer
+/// out with zero copy and leaves `chain` empty.
+pub fn DeltaChain.take_checkpoint_if_ready(mut chain: DeltaChain) -> Option<Vec<u8>> {
+    if chain.spans.len() == 1u64
+        && chain.spans[0].src == SPAN_SRC_CHECKPOINT
+        && chain.spans[0].src_off == 0u64
+        && chain.spans[0].len == chain.checkpoint.len()
+        && chain.size == chain.checkpoint.len()
+    {
+        let out = move chain.checkpoint
+        chain.checkpoint = Vec.new()
+        chain.spans.clear()
+        chain.literals.clear()
+        chain.size = 0u64
+        chain.depth = 0u64
+        chain.steps_since_checkpoint = 0u64
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Releases oversized retained internal buffers on `chain` after reconstructing a large object.
+pub fn DeltaChain.trim_if_large(mut chain: DeltaChain, limit: u64) {
+    if chain.checkpoint.cap() > limit {
+        chain.checkpoint = Vec.new()
+    }
+    if chain.literals.cap() > limit {
+        chain.literals = Vec.new()
+    }
+    chain.spans.clear()
+    chain.scratch.clear()
+    chain.size = 0u64
+    chain.depth = 0u64
+    chain.steps_since_checkpoint = 0u64
+}
+
+/// Materializes the current chain state into `out`.
+pub fn DeltaChain.materialize_into(chain: DeltaChain, base: [u8], mut out: Vec<u8>) {
+    materialize_spans_into(
+        chain.spans,
+        chain.size,
+        base,
+        chain.literals,
+        chain.checkpoint,
+        mut out,
+    )
+}
+
+/// Materializes only up to the first `max_bytes` of the current chain state.
+pub fn DeltaChain.sniff_prefix(chain: DeltaChain, base: [u8], max_bytes: u64) -> Vec<u8> {
+    let want = if chain.size < max_bytes { chain.size } else { max_bytes }
+    let out: Vec<u8> = Vec.with_capacity_u8(want)
+    if want == 0u64 {
+        return out
+    }
+    copy_chain_range_into(
+        chain.spans,
+        0u64,
+        want,
+        base,
+        chain.literals,
+        chain.checkpoint,
+        mut out,
+    )
+    out
+}
+
+/// Sniffs up to `max_bytes` of applying a final `delta` onto `chain` without mutating `chain`
+/// or materializing the full target object. Returns the declared target size.
+pub fn DeltaChain.sniff_next_prefix(
+    chain: DeltaChain,
+    base: [u8],
+    delta: [u8],
+    max_out: u64,
+    max_bytes: u64,
+    mut out: Vec<u8>,
+) -> u64 fails { CoreError } {
+    if base.len != chain.base_len {
+        fail CoreError { msg: "git delta chain base length mismatch" }
+    }
+    let (src_size, dst_size, ops_off) = parse_delta_sizes(delta)?
+    if src_size != chain.size {
+        fail CoreError { msg: "git delta base size mismatch" }
+    }
+    if dst_size > max_out {
+        fail CoreError { msg: "git delta target size exceeds limit" }
+    }
+    if max_bytes == 0u64 && dst_size > 0u64 {
+        return dst_size
+    }
+
+    let want = if dst_size < max_bytes { dst_size } else { max_bytes }
+    let start_len = out.len()
+    out.reserve_u8(want)
+    let written: u64 = 0u64
+    let remaining = dst_size
+    let i = ops_off
+    let n = delta.len
+
+    while i < n {
+        let cmd = delta[i]
+        i = i + 1u64
+        if (cmd & 0x80u8) != 0u8 {
+            if n - i < popcount7(cmd & 0x7Fu8) {
+                out.truncate(start_len)
+                fail CoreError { msg: "truncated Git delta copy" }
+            }
+            let offset: u64 = 0u64
+            let size: u64 = 0u64
+            if (cmd & 0x01u8) != 0u8 { offset = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x02u8) != 0u8 { offset = offset | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x04u8) != 0u8 { offset = offset | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if (cmd & 0x08u8) != 0u8 { offset = offset | (delta[i].to_u64() << 24u64); i = i + 1u64 }
+            if (cmd & 0x10u8) != 0u8 { size = delta[i].to_u64(); i = i + 1u64 }
+            if (cmd & 0x20u8) != 0u8 { size = size | (delta[i].to_u64() << 8u64); i = i + 1u64 }
+            if (cmd & 0x40u8) != 0u8 { size = size | (delta[i].to_u64() << 16u64); i = i + 1u64 }
+            if size == 0u64 {
+                size = 65_536u64
+            }
+            if size > remaining || offset > src_size || size > src_size - offset {
+                out.truncate(start_len)
+                fail CoreError { msg: "git delta copy out of bounds" }
+            }
+            let take = if size < want - written { size } else { want - written }
+            if take > 0u64 {
+                copy_chain_range_into(
+                    chain.spans,
+                    offset,
+                    take,
+                    base,
+                    chain.literals,
+                    chain.checkpoint,
+                    mut out,
+                )
+                written = written + take
+            }
+            remaining = remaining - size
+            if written >= want && dst_size > 0u64 {
+                return dst_size
+            }
+        } else {
+            let size = cmd.to_u64()
+            if size == 0u64 || size > n - i || size > remaining {
+                out.truncate(start_len)
+                fail CoreError { msg: "invalid Git delta literal" }
+            }
+            let take = if size < want - written { size } else { want - written }
+            if take > 0u64 {
+                out.push_bytes(delta[i..i + take])
+                written = written + take
+            }
+            i = i + size
+            remaining = remaining - size
+            if written >= want && dst_size > 0u64 {
+                return dst_size
+            }
+        }
+    }
+    if remaining != 0u64 {
+        out.truncate(start_len)
+        fail CoreError { msg: "git delta result size mismatch" }
+    }
+    dst_size
+}

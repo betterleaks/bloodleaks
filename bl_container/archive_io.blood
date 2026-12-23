@@ -1,0 +1,1753 @@
+namespace bl_container
+
+priv const IO_CHUNK_SIZE: u64 = 65_536u64
+priv const DECOMP_STEP_BYTES: u64 = 65_536u64
+priv const ZSTD_MAX_WINDOW_BYTES: u64 = 134_217_728u64 // 128 MiB -> <= 256 MiB live window
+priv const XZ_MAX_DICT_BYTES: u64 = 67_108_864u64      // 64 MiB matching Go
+priv const XZ_MAX_INPUT_BYTES: u64 = 268_435_456u64    // 256 MiB cap for buffered xz stream
+priv const MAX_SPECIAL_HDR_SIZE: u64 = 1_048_576u64    // 1 MiB matching Go archive/tar
+priv const TAR_BLOCK_SIZE: u64 = 512u64
+
+// ---------------------------------------------------------------------------
+// POSIX Path Helpers (matching Go `path.Clean`, `path.Dir`, `path.Base`, `path.Join`)
+// ---------------------------------------------------------------------------
+
+priv fn posix_clean(p: str) -> str {
+    let b: [u8] = p
+    if b.len == 0u64 {
+        return "."
+    }
+    let rooted: bool = b[0] == '/'
+    let segs: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let leading_dotdots: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        while i < b.len && b[i] == '/' {
+            i += 1u64
+        }
+        let s: u64 = i
+        while i < b.len && b[i] != '/' {
+            i += 1u64
+        }
+        let slen: u64 = i - s
+        if slen == 0u64 {
+            continue
+        }
+        if slen == 1u64 && b[s] == '.' {
+            continue
+        }
+        if slen == 2u64 && b[s] == '.' && b[s + 1u64] == '.' {
+            if !segs.is_empty() {
+                segs.truncate(segs.len() - 1u64)
+            } else if !rooted {
+                leading_dotdots += 1u64
+            }
+            continue
+        }
+        segs.push((s, i))
+    }
+    if rooted && segs.is_empty() {
+        return "/"
+    }
+    if !rooted && segs.is_empty() && leading_dotdots == 0u64 {
+        return "."
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len + 1u64)
+    if rooted {
+        out.push_byte('/')
+    }
+    let emitted: u64 = 0u64
+    for _ in 0u64..leading_dotdots {
+        if emitted > 0u64 {
+            out.push_byte('/')
+        }
+        out.push_str("..")
+        emitted += 1u64
+    }
+    for k in 0u64..segs.len() {
+        if emitted > 0u64 {
+            out.push_byte('/')
+        }
+        let (s, e) = segs[k]
+        out.push_bytes(b[s..e])
+        emitted += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? "."
+}
+
+priv fn posix_dir(p: str) -> str {
+    let b: [u8] = p
+    if b.len == 0u64 {
+        return "."
+    }
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            let prefix: view str = p[0u64..i + 1u64]
+            return posix_clean(prefix.to_owned())
+        }
+    }
+    "."
+}
+
+priv fn posix_base(p: str) -> str {
+    let b: [u8] = p
+    if b.len == 0u64 {
+        return "."
+    }
+    let end: u64 = b.len
+    while end > 0u64 && b[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "/"
+    }
+    let i: u64 = end
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            let seg: view str = p[i + 1u64..end]
+            return seg.to_owned()
+        }
+    }
+    let seg: view str = p[0u64..end]
+    seg.to_owned()
+}
+
+priv fn posix_join(dir: str, name: str) -> str {
+    if dir.is_empty() {
+        return posix_clean(name)
+    }
+    if name.is_empty() {
+        return posix_clean(dir)
+    }
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_byte('/')
+    out.push_str(name)
+    let joined = std.bytes.Bytes.into_str(move out) ?? ""
+    posix_clean(joined)
+}
+
+priv fn strip_trailing_slash(p: str) -> str {
+    let b: [u8] = p
+    let end: u64 = b.len
+    while end > 1u64 && b[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == b.len {
+        return p.clone()
+    }
+    let v: view str = p[0u64..end]
+    v.to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Regular-File & Root-Confined Filesystem Helpers
+// ---------------------------------------------------------------------------
+
+priv fn io_err_to_container(prefix: str, err: std.sys.IoError) -> ContainerError {
+    let detail = std.text.show(err)
+    if prefix.is_empty() {
+        return ContainerError { msg: move detail }
+    }
+    ContainerError { msg: "$prefix: $detail" }
+}
+
+priv fn open_regular_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { ContainerError } {
+    let fd = match (try std.sys.Fs.open(path, .ReadNonBlock)) {
+        .Ok(f) => move f,
+        .Err(err) => fail io_err_to_container("open \"$path\"", err),
+    }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_err_to_container("stat \"$path\"", err)
+        },
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        fail ContainerError { msg: "container input must be a regular file" }
+    }
+    fd
+}
+
+priv fn path_is_within_root(root: str, candidate: str) -> bool {
+    if root == "/" {
+        return candidate.starts_with("/")
+    }
+    if candidate == root {
+        return true
+    }
+    if candidate.len() <= root.len() || !candidate.starts_with(root) {
+        return false
+    }
+    let cb: [u8] = candidate
+    cb[root.len()] == '/'
+}
+
+priv fn resolve_confined_path(root: str, rel_path: str) -> str needs { std.sys.Fs } fails { ContainerError } {
+    let norm = match (try bl_container_core.normalize_outer_archive_path(rel_path)) {
+        .Ok(p) => move p,
+        .Err(err) => fail ContainerError { msg: move err.msg },
+    }
+    if norm.is_empty() || norm == "." {
+        fail ContainerError { msg: "unsafe image archive path \"$rel_path\"" }
+    }
+    let joined = if root == "/" { "/$norm" } else { "$root/$norm" }
+    let resolved = match (try std.sys.Fs.resolve(joined)) {
+        .Ok(r) => move r,
+        .Err(err) => fail io_err_to_container("open \"$rel_path\"", err),
+    }
+    if !path_is_within_root(root, resolved) {
+        fail ContainerError { msg: "path \"$rel_path\" escapes container root" }
+    }
+    resolved
+}
+
+priv fn open_confined_regular(root: str, rel_path: str) -> std.os.Fd needs { std.sys.Fs } fails { ContainerError } {
+    let resolved = resolve_confined_path(root, rel_path)?
+    let fd = match (try std.sys.Fs.open(resolved, .ReadNonBlockNoFollow)) {
+        .Ok(f) => move f,
+        .Err(err) => fail io_err_to_container("open \"$rel_path\"", err),
+    }
+    let st = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_err_to_container("stat \"$rel_path\"", err)
+        },
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        fail ContainerError { msg: "container input must be a regular file" }
+    }
+    fd
+}
+
+priv fn read_fd_range_exact(
+    fd: std.os.Fd,
+    offset: u64,
+    len: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { ContainerError } {
+    let done: u64 = 0u64
+    while done < len {
+        let want = len - done
+        let step = if want < IO_CHUNK_SIZE { want } else { IO_CHUNK_SIZE }
+        let n = match (try std.sys.Fs.read_at(fd, offset + done, step, mut out)) {
+            .Ok(k) => k,
+            .Err(err) => fail io_err_to_container("read", err),
+        }
+        if n == 0u64 {
+            fail ContainerError { msg: "unexpected EOF reading container file" }
+        }
+        done += n
+    }
+}
+
+priv fn read_confined_bounded(
+    root: str,
+    rel_path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { ContainerError } {
+    let fd = open_confined_regular(root, rel_path)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let out = std.bytes.Bytes.new()
+    let off: u64 = 0u64
+    loop {
+        let rem_allowed = if off <= max_bytes { (max_bytes - off) + 1u64 } else { 0u64 }
+        if rem_allowed == 0u64 {
+            fail ContainerError { msg: "metadata exceeds 64 MiB limit" }
+        }
+        let step = if rem_allowed < IO_CHUNK_SIZE { rem_allowed } else { IO_CHUNK_SIZE }
+        let n = match (try std.sys.Fs.read_at(fd, off, step, mut out)) {
+            .Ok(k) => k,
+            .Err(err) => fail io_err_to_container("read \"$rel_path\"", err),
+        }
+        if n == 0u64 {
+            break
+        }
+        off += n
+        if off > max_bytes {
+            fail ContainerError { msg: "metadata exceeds 64 MiB limit" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn dir_file_exists_regular(root: str, rel_path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = (try open_confined_regular(root, rel_path)) else {
+        return false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Local Container Store (Zero-Copy IndexedTar + Confined DirRoot)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv struct TarFileSpan {
+    offset: u64,
+    size: u64,
+}
+
+pub linear enum LocalContainerStore {
+    DirRoot {
+        root: str,
+        cleanup_dir: str,
+        aliases: Map<str, str>,
+        is_oci: bool,
+    },
+    IndexedTar {
+        fd: std.os.Fd,
+        entries: Map<str, TarFileSpan>,
+        aliases: Map<str, str>,
+        is_oci: bool,
+    },
+}
+
+priv fn remove_tree_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path)
+    res.is_ok()
+}
+
+pub fn LocalContainerStore.release(move store: LocalContainerStore) needs { std.sys.Fs } {
+    match move store {
+        .DirRoot { root: _, cleanup_dir, aliases: _, is_oci: _ } => {
+            if !cleanup_dir.is_empty() {
+                let _ = remove_tree_best_effort(cleanup_dir)
+            }
+        },
+        .IndexedTar { fd, entries: _, aliases: _, is_oci: _ } => {
+            std.sys.Fs.close_quiet(move fd)
+        },
+    }
+}
+
+pub fn LocalContainerStore.is_oci(store: LocalContainerStore) -> bool {
+    match store {
+        .DirRoot { is_oci, .. } => is_oci,
+        .IndexedTar { is_oci, .. } => is_oci,
+    }
+}
+
+pub fn LocalContainerStore.resolve_alias(
+    store: LocalContainerStore,
+    norm_path: str,
+) -> str fails { ContainerError } {
+    let res: Result<str, bl_container_core.CoreError> = match store {
+        .DirRoot { aliases, .. } => try bl_container_core.resolve_layer_alias(aliases, norm_path),
+        .IndexedTar { aliases, .. } => try bl_container_core.resolve_layer_alias(aliases, norm_path),
+    }
+    match move res {
+        .Ok(p) => move p,
+        .Err(err) => fail ContainerError { msg: move err.msg },
+    }
+}
+
+pub fn LocalContainerStore.read_path_bounded(
+    store: LocalContainerStore,
+    rel_path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { ContainerError } {
+    match store {
+        .DirRoot { root, .. } => read_confined_bounded(root, rel_path, max_bytes)?,
+        .IndexedTar { fd, entries, .. } => {
+            let norm = match (try bl_container_core.normalize_outer_archive_path(rel_path)) {
+                .Ok(p) => move p,
+                .Err(err) => fail ContainerError { msg: move err.msg },
+            }
+            let .Some(span) = entries.lookup(norm) else {
+                fail ContainerError { msg: "missing archive entry \"$rel_path\"" }
+            }
+            if span.size > max_bytes {
+                fail ContainerError { msg: "metadata exceeds 64 MiB limit" }
+            }
+            let out = std.bytes.Bytes.with_capacity(span.size)
+            read_fd_range_exact(fd, span.offset, span.size, mut out)?
+            std.bytes.Bytes.into_vec(move out)
+        },
+    }
+}
+
+priv fn digest_alg_name(alg: bl_container_core.DigestAlg) -> str {
+    match alg {
+        .Sha256 => "sha256",
+        .Sha512 => "sha512",
+    }
+}
+
+priv fn verify_bytes_digest(data: [u8], spec: bl_container_core.DigestSpec) fails { ContainerError } {
+    let hasher = bl_container_core.StreamDigest.new(spec.alg)
+    hasher.update(data)
+    let got = bl_container_core.StreamDigest.finish_hex(move hasher)
+    if got != spec.hex {
+        fail ContainerError { msg: "container blob digest mismatch" }
+    }
+}
+
+pub fn LocalContainerStore.read_descriptor_bounded(
+    store: LocalContainerStore,
+    desc: bl_container_core.OciDescriptor,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { ContainerError } {
+    if desc.digest.is_empty() {
+        fail ContainerError { msg: "missing blob digest" }
+    }
+    if desc.size < 0i64 {
+        fail ContainerError { msg: "negative container blob size" }
+    }
+    let want_size = desc.size.to_u64()
+    if want_size > max_bytes {
+        fail ContainerError { msg: "blob exceeds metadata size limit" }
+    }
+    let spec = match (try bl_container_core.parse_digest(desc.digest)) {
+        .Ok(s) => move s,
+        .Err(err) => fail ContainerError { msg: move err.msg },
+    }
+    match desc.inline_data {
+        .Some(raw) => {
+            if raw.len() > want_size {
+                fail ContainerError { msg: "container blob size mismatch: longer than descriptor" }
+            }
+            if raw.len() < want_size {
+                fail ContainerError { msg: "container blob size mismatch: shorter than descriptor" }
+            }
+            verify_bytes_digest(raw.view_of(), spec)?
+            raw.clone()
+        },
+        .None => {
+            let alg_s = digest_alg_name(spec.alg)
+            let rel = "blobs/$alg_s/${spec.hex}"
+            let data = store.read_path_bounded(rel, max_bytes)?
+            if data.len() > want_size {
+                fail ContainerError { msg: "container blob size mismatch: longer than descriptor" }
+            }
+            if data.len() < want_size {
+                fail ContainerError { msg: "container blob size mismatch: shorter than descriptor" }
+            }
+            verify_bytes_digest(data.view_of(), spec)?
+            data
+        },
+    }
+}
+
+/// Streams a container blob (inline data, confined DirRoot file, or zero-copy IndexedTar slice)
+/// in 64 KiB chunks into `on_chunk`, enforcing optional exact `expected_size` and `expected_digest`.
+pub fn LocalContainerStore.stream_blob_verified<E>(
+    store: LocalContainerStore,
+    rel_path: str,
+    inline_data: Option<Vec<u8>>,
+    expected_size: Option<u64>,
+    expected_digest: Option<bl_container_core.DigestSpec>,
+    on_chunk: |[u8]| -> () from { on_chunk } fails E,
+) needs { std.sys.Fs } fails { ContainerError, E } {
+    let has_digest: bool = false
+    let want_hex: str = ""
+    let hasher_alg = bl_container_core.DigestAlg.Sha256
+    if expected_digest is .Some(spec) {
+        has_digest = true
+        want_hex = spec.hex.clone()
+        hasher_alg = spec.alg
+    }
+    let hasher = bl_container_core.StreamDigest.new(hasher_alg)
+    let has_want_size: bool = false
+    let want_size: u64 = 0u64
+    if expected_size is .Some(ws) {
+        has_want_size = true
+        want_size = ws
+    }
+    let total_read: u64 = 0u64
+
+    match inline_data {
+        .Some(raw) => {
+            let rv: [u8] = raw.view_of()
+            let pos: u64 = 0u64
+            while pos < rv.len {
+                let rem = rv.len - pos
+                let take = if rem < IO_CHUNK_SIZE { rem } else { IO_CHUNK_SIZE }
+                let chunk: [u8] = rv[pos..pos + take]
+                if has_want_size && (total_read >= want_size || chunk.len > want_size - total_read) {
+                    fail ContainerError { msg: "container blob size mismatch: longer than descriptor" }
+                }
+                total_read += chunk.len
+                if has_digest {
+                    hasher.update(chunk)
+                }
+                on_chunk(chunk)?
+                pos += take
+            }
+        },
+        .None => {
+            match store {
+                .DirRoot { root, .. } => {
+                    let fd = open_confined_regular(root, rel_path)?
+                    defer std.sys.Fs.close_quiet(move fd)
+
+                    let buf = std.bytes.Bytes.with_capacity(IO_CHUNK_SIZE)
+                    let off: u64 = 0u64
+                    loop {
+                        buf.clear()
+                        let step: u64 = if has_want_size {
+                            if total_read >= want_size {
+                                // Probe 1 byte past descriptor size to detect longer blobs.
+                                1u64
+                            } else {
+                                let rem = want_size - total_read
+                                if rem < IO_CHUNK_SIZE { rem } else { IO_CHUNK_SIZE }
+                            }
+                        } else {
+                            IO_CHUNK_SIZE
+                        }
+                        let n = match (try std.sys.Fs.read_at(fd, off, step, mut buf)) {
+                            .Ok(k) => k,
+                            .Err(err) => fail io_err_to_container("read \"$rel_path\"", err),
+                        }
+                        if n == 0u64 {
+                            break
+                        }
+                        if has_want_size && total_read >= want_size {
+                            fail ContainerError { msg: "container blob size mismatch: longer than descriptor" }
+                        }
+                        off += n
+                        total_read += n
+                        let chunk: [u8] = buf.view_of()
+                        if has_digest {
+                            hasher.update(chunk)
+                        }
+                        on_chunk(chunk)?
+                    }
+                },
+                .IndexedTar { fd, entries, .. } => {
+                    let norm = match (try bl_container_core.normalize_outer_archive_path(rel_path)) {
+                        .Ok(p) => move p,
+                        .Err(err) => fail ContainerError { msg: move err.msg },
+                    }
+                    let .Some(span) = entries.lookup(norm) else {
+                        fail ContainerError { msg: "missing archive entry \"$rel_path\"" }
+                    }
+                    let buf = std.bytes.Bytes.with_capacity(IO_CHUNK_SIZE)
+                    let rel_off: u64 = 0u64
+                    while rel_off < span.size {
+                        buf.clear()
+                        let rem = span.size - rel_off
+                        let take = if rem < IO_CHUNK_SIZE { rem } else { IO_CHUNK_SIZE }
+                        let n = match (try std.sys.Fs.read_at(fd, span.offset + rel_off, take, mut buf)) {
+                            .Ok(k) => k,
+                            .Err(err) => fail io_err_to_container("read \"$rel_path\"", err),
+                        }
+                        if n == 0u64 {
+                            fail ContainerError { msg: "unexpected EOF reading archive entry \"$rel_path\"" }
+                        }
+                        if has_want_size && (total_read >= want_size || n > want_size - total_read) {
+                            fail ContainerError { msg: "container blob size mismatch: longer than descriptor" }
+                        }
+                        rel_off += n
+                        total_read += n
+                        let chunk: [u8] = buf.view_of()
+                        if has_digest {
+                            hasher.update(chunk)
+                        }
+                        on_chunk(chunk)?
+                    }
+                },
+            }
+        },
+    }
+
+    if has_want_size && total_read != want_size {
+        fail ContainerError { msg: "container blob size mismatch: shorter than descriptor" }
+    }
+    if has_digest {
+        let got = bl_container_core.StreamDigest.finish_hex(move hasher)
+        if got != want_hex {
+            fail ContainerError { msg: "container blob digest mismatch" }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Decompressor (None / Gzip / Zstd / Xz; rejects Bzip2)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv enum DecompMode {
+    Probing,
+    Raw,
+    Gzip,
+    Zstd,
+    XzBuffer,
+}
+
+priv struct StreamingDecompressor {
+    mode: DecompMode,
+    probe: std.bytes.Bytes,
+    gzip_dec: std.compress.gzip.Decoder,
+    zstd_dec: std.compress.zstd.Decoder,
+    xz_in: Vec<u8>,
+    dec_out: Vec<u8>,
+    total_out: u64,
+    max_out: u64,
+    limit_msg: str,
+}
+
+priv fn StreamingDecompressor.new(max_out: u64, limit_msg: str) -> StreamingDecompressor {
+    let gz_opts = std.compress.gzip.Options { max_out: max_out }
+    let zs_opts = std.compress.zstd.DecodeOptions {
+        max_out: max_out,
+        max_window: ZSTD_MAX_WINDOW_BYTES,
+        reject_large_window: true,
+    }
+    StreamingDecompressor {
+        mode: DecompMode.Probing,
+        probe: std.bytes.Bytes.with_capacity(8u64),
+        gzip_dec: std.compress.gzip.Decoder.with_options(gz_opts),
+        zstd_dec: std.compress.zstd.Decoder.with_options(zs_opts),
+        xz_in: Vec.new<u8>(),
+        dec_out: Vec.with_capacity_u8(DECOMP_STEP_BYTES),
+        total_out: 0u64,
+        max_out: max_out,
+        limit_msg: limit_msg.clone(),
+    }
+}
+
+priv fn map_gzip_err(err: std.compress.gzip.Error, limit_msg: str) -> ContainerError {
+    match err {
+        .OutputTooLarge => ContainerError { msg: limit_msg.clone() },
+        .BadMagic => ContainerError { msg: "invalid gzip header" },
+        .Corrupt => ContainerError { msg: "corrupt gzip stream" },
+        .Truncated => ContainerError { msg: "truncated gzip stream" },
+        .ChecksumMismatch => ContainerError { msg: "gzip checksum mismatch" },
+    }
+}
+
+priv fn map_zstd_err(err: std.compress.zstd.Error, limit_msg: str) -> ContainerError {
+    match err {
+        .OutputTooLarge => ContainerError { msg: limit_msg.clone() },
+        .BadMagic => ContainerError { msg: "invalid zstd header" },
+        .Corrupt => ContainerError { msg: "corrupt zstd stream" },
+        .UnsupportedDict => ContainerError { msg: "unsupported zstd dictionary" },
+        .DictMismatch => ContainerError { msg: "zstd dictionary mismatch" },
+        .WindowTooLarge => ContainerError { msg: "zstd window exceeds memory limit" },
+        .ChecksumMismatch => ContainerError { msg: "zstd checksum mismatch" },
+        .Truncated => ContainerError { msg: "truncated zstd stream" },
+    }
+}
+
+priv fn map_xz_err(err: xz.Error, limit_msg: str) -> ContainerError {
+    match err {
+        .OutputTooLarge => ContainerError { msg: limit_msg.clone() },
+        .DictionaryTooLarge => ContainerError { msg: "xz dictionary exceeds 64 MiB limit" },
+        _ => {
+            let s = std.text.show(err)
+            ContainerError { msg: "invalid xz stream: $s" }
+        },
+    }
+}
+
+priv fn StreamingDecompressor.feed_active<E>(
+    mut d: StreamingDecompressor,
+    chunk: [u8],
+    on_out: |[u8]| -> () from { on_out } fails E,
+) fails { ContainerError, E } {
+    if chunk.len == 0u64 {
+        return
+    }
+    match d.mode {
+        .Probing => {},
+        .Raw => {
+            if d.max_out < std.u64.MAX && (d.total_out > d.max_out || chunk.len > d.max_out - d.total_out) {
+                fail ContainerError { msg: d.limit_msg.clone() }
+            }
+            d.total_out += chunk.len
+            on_out(chunk)?
+        },
+        .Gzip => {
+            let in_off: u64 = 0u64
+            loop {
+                d.dec_out.clear()
+                let slice: [u8] = if in_off < chunk.len { chunk[in_off..chunk.len] } else { b"" }
+                let (consumed, produced) = match (try d.gzip_dec.push_bounded(slice, DECOMP_STEP_BYTES, mut d.dec_out)) {
+                    .Ok(pair) => pair,
+                    .Err(err) => fail map_gzip_err(err, d.limit_msg),
+                }
+                in_off += consumed
+                if produced > 0u64 {
+                    d.total_out += produced
+                    on_out(d.dec_out.view_of())?
+                }
+                if in_off >= chunk.len && produced == 0u64 {
+                    break
+                }
+            }
+        },
+        .Zstd => {
+            let in_off: u64 = 0u64
+            loop {
+                d.dec_out.clear()
+                let slice: [u8] = if in_off < chunk.len { chunk[in_off..chunk.len] } else { b"" }
+                let (consumed, produced) = match (try d.zstd_dec.push_bounded(slice, DECOMP_STEP_BYTES, mut d.dec_out)) {
+                    .Ok(pair) => pair,
+                    .Err(err) => fail map_zstd_err(err, d.limit_msg),
+                }
+                in_off += consumed
+                if produced > 0u64 {
+                    d.total_out += produced
+                    on_out(d.dec_out.view_of())?
+                }
+                if in_off >= chunk.len && produced == 0u64 {
+                    break
+                }
+            }
+        },
+        .XzBuffer => {
+            let cap = if d.max_out < XZ_MAX_INPUT_BYTES { d.max_out } else { XZ_MAX_INPUT_BYTES }
+            if d.xz_in.len() > cap || chunk.len > cap - d.xz_in.len() {
+                fail ContainerError { msg: d.limit_msg.clone() }
+            }
+            d.xz_in.push_bytes(chunk)
+        },
+    }
+}
+
+priv fn StreamingDecompressor.activate_from_probe<E>(
+    mut d: StreamingDecompressor,
+    on_out: |[u8]| -> () from { on_out } fails E,
+) fails { ContainerError, E } {
+    let kind = bl_container_core.detect_compression_magic(d.probe.view_of())
+    match kind {
+        .None => d.mode = DecompMode.Raw,
+        .Gzip => d.mode = DecompMode.Gzip,
+        .Zstd => d.mode = DecompMode.Zstd,
+        .Xz => d.mode = DecompMode.XzBuffer,
+        .Bzip2 => fail ContainerError { msg: "bzip2 container compression is not supported" },
+    }
+    let staged = std.bytes.Bytes.into_vec(move d.probe)
+    d.probe = std.bytes.Bytes.new()
+    if staged.len() > 0u64 {
+        d.feed_active<E>(staged.view_of(), on_out)?
+    }
+}
+
+priv fn StreamingDecompressor.push<E>(
+    mut d: StreamingDecompressor,
+    chunk: [u8],
+    on_out: |[u8]| -> () from { on_out } fails E,
+) fails { ContainerError, E } {
+    if chunk.len == 0u64 {
+        return
+    }
+    if d.mode is .Probing {
+        let need = if d.probe.len() < 6u64 { 6u64 - d.probe.len() } else { 0u64 }
+        let take = if chunk.len < need { chunk.len } else { need }
+        if take > 0u64 {
+            d.probe.push_bytes(chunk[0u64..take])
+        }
+        if d.probe.len() < 6u64 {
+            return
+        }
+        d.activate_from_probe<E>(on_out)?
+        if take < chunk.len {
+            d.feed_active<E>(chunk[take..chunk.len], on_out)?
+        }
+        return
+    }
+    d.feed_active<E>(chunk, on_out)?
+}
+
+priv fn StreamingDecompressor.finish<E>(
+    mut d: StreamingDecompressor,
+    on_out: |[u8]| -> () from { on_out } fails E,
+) fails { ContainerError, E } {
+    if d.mode is .Probing {
+        if d.probe.len() == 0u64 {
+            return
+        }
+        d.activate_from_probe<E>(on_out)?
+    }
+    match d.mode {
+        .Probing | .Raw => {},
+        .Gzip => {
+            while !d.gzip_dec.is_finished() {
+                d.dec_out.clear()
+                let made = match (try d.gzip_dec.finish_bounded(DECOMP_STEP_BYTES, mut d.dec_out)) {
+                    .Ok(n) => n,
+                    .Err(err) => fail map_gzip_err(err, d.limit_msg),
+                }
+                if made > 0u64 {
+                    d.total_out += made
+                    on_out(d.dec_out.view_of())?
+                } else if !d.gzip_dec.is_finished() {
+                    fail ContainerError { msg: "truncated gzip stream" }
+                }
+            }
+        },
+        .Zstd => {
+            d.dec_out.clear()
+            let _ = match (try d.zstd_dec.finish_reuse(mut d.dec_out)) {
+                .Ok(n) => n,
+                .Err(err) => fail map_zstd_err(err, d.limit_msg),
+            }
+            if d.dec_out.len() > 0u64 {
+                d.total_out += d.dec_out.len()
+                on_out(d.dec_out.view_of())?
+            }
+        },
+        .XzBuffer => {
+            let opts = xz.Options {
+                max_out: d.max_out,
+                max_dict: XZ_MAX_DICT_BYTES,
+                max_blocks: xz.DEFAULT_MAX_BLOCKS,
+            }
+            let decoded = match (try xz.decompress_with(d.xz_in.view_of(), opts)) {
+                .Ok(v) => move v,
+                .Err(err) => fail map_xz_err(err, d.limit_msg),
+            }
+            d.xz_in.clear()
+            let dv: [u8] = decoded.view_of()
+            let pos: u64 = 0u64
+            while pos < dv.len {
+                let rem = dv.len - pos
+                let step = if rem < DECOMP_STEP_BYTES { rem } else { DECOMP_STEP_BYTES }
+                d.total_out += step
+                on_out(dv[pos..pos + step])?
+                pos += step
+            }
+        },
+    }
+}
+
+/// Streams a layer blob with exact stored-size + stored-digest verification,
+/// automatic decompression (None/Gzip/Zstd/Xz), AND uncompressed `diff_id` verification!
+pub fn stream_layer_decompressed<E>(
+    store: LocalContainerStore,
+    rel_path: str,
+    inline_data: Option<Vec<u8>>,
+    stored_size: Option<u64>,
+    stored_digest: Option<bl_container_core.DigestSpec>,
+    diff_id: Option<bl_container_core.DigestSpec>,
+    on_uncompressed: |[u8]| -> () from { on_uncompressed } fails E,
+) needs { std.sys.Fs } fails { ContainerError, E } {
+    let has_diff: bool = false
+    let want_diff_hex: str = ""
+    let diff_alg = bl_container_core.DigestAlg.Sha256
+    if diff_id is .Some(ds) {
+        has_diff = true
+        want_diff_hex = ds.hex.clone()
+        diff_alg = ds.alg
+    }
+    let diff_hasher = bl_container_core.StreamDigest.new(diff_alg)
+    let decomp = StreamingDecompressor.new(std.u64.MAX, "decompressed layer exceeds size limit")
+
+    store.stream_blob_verified<E>(
+        rel_path,
+        inline_data,
+        stored_size,
+        stored_digest,
+        { comp_chunk =>
+            decomp.push<E>(comp_chunk, { dec_chunk =>
+                if has_diff {
+                    diff_hasher.update(dec_chunk)
+                }
+                on_uncompressed(dec_chunk)?
+            })?
+        },
+    )?
+
+    decomp.finish<E>({ dec_chunk =>
+        if has_diff {
+            diff_hasher.update(dec_chunk)
+        }
+        on_uncompressed(dec_chunk)?
+    })?
+
+    if has_diff {
+        let got_diff = bl_container_core.StreamDigest.finish_hex(move diff_hasher)
+        if got_diff != want_diff_hex {
+            fail ContainerError { msg: "container blob digest mismatch" }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Temp-Copy Uncompressed Outer `.tar` Header-Seeking Indexer
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv enum OuterTarFormat {
+    V7,
+    Ustar,
+    Star,
+    Gnu,
+}
+
+priv enum IndexTarOutcome {
+    Indexed {
+        entries: Map<str, TarFileSpan>,
+        aliases: Map<str, str>,
+        is_oci: bool,
+    },
+    NeedsFallback,
+}
+
+priv fn tar_block_pad(size: u64) -> u64 {
+    let rem = size & 511u64
+    if rem == 0u64 {
+        return 0u64
+    }
+    512u64 - rem
+}
+
+priv fn tar_all_zero(b: [u8]) -> bool {
+    for i in 0u64..b.len {
+        if b[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tar_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tar_cstr(b: [u8]) -> str {
+    let end = std.bytes.find_byte(b, 0u64, b.len, 0u8)
+    std.text.from_utf8_lossy(b[0u64..end])
+}
+
+priv fn tar_is_ascii_str(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        if b[i] == 0u8 || b[i] >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tar_octal(b: [u8]) -> i64 fails { ContainerError } {
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && (b[start] == ' ' || b[start] == 0u8) {
+        start += 1u64
+    }
+    while end > start && (b[end - 1u64] == ' ' || b[end - 1u64] == 0u8) {
+        end -= 1u64
+    }
+    if start >= end {
+        return 0i64
+    }
+    let nul = std.bytes.find_byte(b, start, end, 0u8)
+    let limit = if nul < end { nul } else { end }
+    let acc: u64 = 0u64
+    for i in start..limit {
+        let c = b[i]
+        if c < '0' || c > '7' {
+            fail ContainerError { msg: "invalid tar octal field" }
+        }
+        if (acc >> 61u64) > 0u64 {
+            fail ContainerError { msg: "tar octal field overflow" }
+        }
+        acc = (acc << 3u64) | (c - '0').to_u64()
+    }
+    if (acc >> 63u64) > 0u64 {
+        fail ContainerError { msg: "tar octal field exceeds i64" }
+    }
+    acc.to_i64()
+}
+
+priv fn tar_numeric(b: [u8]) -> i64 fails { ContainerError } {
+    if b.len > 0u64 && (b[0] & 0x80u8) != 0u8 {
+        let inv: u8 = if (b[0] & 0x40u8) != 0u8 { 0xffu8 } else { 0x00u8 }
+        let x: u64 = 0u64
+        for i in 0u64..b.len {
+            let c: u8 = b[i] ^ inv
+            if i == 0u64 {
+                c = c & 0x7fu8
+            }
+            if (x >> 56u64) > 0u64 {
+                fail ContainerError { msg: "tar base-256 numeric overflow" }
+            }
+            x = (x << 8u64) | c.to_u64()
+        }
+        if (x >> 63u64) > 0u64 {
+            fail ContainerError { msg: "tar base-256 numeric overflow" }
+        }
+        if inv == 0xffu8 {
+            return -x.to_i64() - 1i64
+        }
+        return x.to_i64()
+    }
+    tar_octal(b)?
+}
+
+priv fn tar_nonneg(b: [u8]) -> u64 fails { ContainerError } {
+    let v = tar_numeric(b)?
+    if v < 0i64 {
+        fail ContainerError { msg: "negative tar numeric field" }
+    }
+    v.to_u64()
+}
+
+priv fn tar_check_hdr_format(blk: [u8]) -> OuterTarFormat fails { ContainerError } {
+    let want = tar_octal(blk[148u64..156u64])?
+    let unsigned_sum: i64 = 0i64
+    let signed_sum: i64 = 0i64
+    for i in 0u64..512u64 {
+        let c: u8 = if i >= 148u64 && i < 156u64 { 0x20u8 } else { blk[i] }
+        unsigned_sum += c.to_i64()
+        let sb: i64 = if c >= 128u8 { c.to_i64() - 256i64 } else { c.to_i64() }
+        signed_sum += sb
+    }
+    if want != unsigned_sum && want != signed_sum {
+        fail ContainerError { msg: "invalid tar header checksum" }
+    }
+    let magic: [u8] = blk[257u64..263u64]
+    let version: [u8] = blk[263u64..265u64]
+    let trailer: [u8] = blk[508u64..512u64]
+    if tar_bytes_eq(magic, b"ustar\x00") && tar_bytes_eq(trailer, b"tar\x00") {
+        return OuterTarFormat.Star
+    }
+    if tar_bytes_eq(magic, b"ustar\x00") {
+        return OuterTarFormat.Ustar
+    }
+    if tar_bytes_eq(magic, b"ustar ") && tar_bytes_eq(version, b" \x00") {
+        return OuterTarFormat.Gnu
+    }
+    OuterTarFormat.V7
+}
+
+priv fn tar_parse_pax_map(raw: [u8]) -> Map<str, str> fails { ContainerError } {
+    let out: Map<str, str> = Map.new<str, str>()
+    let pos: u64 = 0u64
+    while pos < raw.len {
+        let sp = std.bytes.find_byte(raw, pos, raw.len, ' ')
+        if sp >= raw.len || sp == pos {
+            fail ContainerError { msg: "invalid PAX record length" }
+        }
+        let .Ok(len_str) = (try std.text.from_utf8_slice(raw[pos..sp])) else {
+            fail ContainerError { msg: "invalid PAX record length" }
+        }
+        let rl_opt: Option<u64> = try std.num.parse_u64(len_str)
+        let .Some(rec_len) = rl_opt else {
+            fail ContainerError { msg: "invalid PAX record length" }
+        }
+        let rem = raw.len - pos
+        let hdr_len = (sp - pos) + 1u64
+        if rec_len < 5u64 || rec_len > rem || rec_len <= hdr_len {
+            fail ContainerError { msg: "invalid PAX record length" }
+        }
+        let rec_end = pos + rec_len
+        if raw[rec_end - 1u64] != '\n' {
+            fail ContainerError { msg: "PAX record missing trailing newline" }
+        }
+        let body_start = sp + 1u64
+        let body_end = rec_end - 1u64
+        let eq = std.bytes.find_byte(raw, body_start, body_end, '=')
+        if eq >= body_end {
+            fail ContainerError { msg: "PAX record missing '='" }
+        }
+        let k = std.text.from_utf8_lossy(raw[body_start..eq])
+        let v = std.text.from_utf8_lossy(raw[eq + 1u64..body_end])
+        let kb: [u8] = k
+        if k.is_empty() || k.contains("=") || std.bytes.find_byte(kb, 0u64, kb.len, 0u8) < kb.len {
+            fail ContainerError { msg: "invalid PAX record key" }
+        }
+        out.insert(move k, move v)
+        pos = rec_end
+    }
+    out
+}
+
+priv fn check_alias_ancestor_conflict(aliases: Map<str, str>, p: str) fails { ContainerError } {
+    let cur = p.clone()
+    while cur != "." && !cur.is_empty() {
+        if aliases.contains(cur) {
+            fail ContainerError { msg: "outer archive entry \"$p\" conflicts with link \"$cur\"" }
+        }
+        let parent = posix_dir(cur)
+        if parent == cur {
+            break
+        }
+        cur = move parent
+    }
+}
+
+priv fn validate_podman_alias_target(
+    p: str,
+    typeflag: u8,
+    size: u64,
+    linkname: str,
+    mut alias_bytes: u64,
+) -> str fails { ContainerError } {
+    let lb: [u8] = linkname
+    if posix_base(p) != "layer.tar"
+        || size != 0u64
+        || linkname.is_empty()
+        || (lb.len > 0u64 && lb[0] == '/')
+        || std.bytes.find_byte(lb, 0u64, lb.len, '\\') < lb.len
+        || std.bytes.find_byte(lb, 0u64, lb.len, ':') < lb.len
+        || std.bytes.find_byte(lb, 0u64, lb.len, 0u8) < lb.len
+    {
+        fail ContainerError { msg: "unsupported outer archive link \"$p\"" }
+    }
+    let raw_target: str = if typeflag == '2' {
+        posix_join(posix_dir(p), linkname)
+    } else {
+        linkname.clone()
+    }
+    let target = match (try bl_container_core.normalize_outer_archive_path(raw_target)) {
+        .Ok(t) => move t,
+        .Err(err) => fail ContainerError { msg: move err.msg },
+    }
+    let cost = p.len() + target.len()
+    if cost > bl_container_core.MAX_ALIAS_BYTES - alias_bytes {
+        fail ContainerError { msg: "outer archive link paths exceed 64 MiB" }
+    }
+    alias_bytes += cost
+    target
+}
+
+priv fn record_parent_dirs_checked(
+    mut dirs: Set<str>,
+    files: Map<str, TarFileSpan>,
+    p: str,
+    include_self: bool,
+) fails { ContainerError } {
+    let cur = if include_self { p.clone() } else { posix_dir(p) }
+    while cur != "." && !cur.is_empty() {
+        if files.contains(cur) {
+            fail ContainerError { msg: "outer archive entry \"$p\" conflicts with existing file \"$cur\"" }
+        }
+        dirs.insert(cur.clone())
+        let parent = posix_dir(cur)
+        if parent == cur {
+            break
+        }
+        cur = move parent
+    }
+}
+
+priv fn index_uncompressed_outer_tar(
+    fd: std.os.Fd,
+    file_size: u64,
+    limit: u64,
+) -> IndexTarOutcome needs { std.sys.Fs } fails { ContainerError } {
+    let entries: Map<str, TarFileSpan> = Map.new<str, TarFileSpan>()
+    let dirs: Set<str> = Set.new<str>()
+    let aliases: Map<str, str> = Map.new<str, str>()
+    let pending_pax: Map<str, str> = Map.new<str, str>()
+    let has_pending_pax: bool = false
+    let pending_long_name: str = ""
+    let has_long_name: bool = false
+    let pending_long_link: str = ""
+    let has_long_link: bool = false
+
+    let blk_buf = std.bytes.Bytes.with_capacity(TAR_BLOCK_SIZE)
+    let tail_buf = std.bytes.Bytes.with_capacity(IO_CHUNK_SIZE)
+    let off: u64 = 0u64
+    let used: u64 = 0u64
+    let entry_count: u64 = 0u64
+    let alias_bytes: u64 = 0u64
+
+    while off < file_size {
+        if file_size - off < TAR_BLOCK_SIZE {
+            fail ContainerError { msg: "unexpected EOF in tar header" }
+        }
+        blk_buf.clear()
+        read_fd_range_exact(fd, off, TAR_BLOCK_SIZE, mut blk_buf)?
+        off += TAR_BLOCK_SIZE
+
+        let blk: [u8] = blk_buf.view_of()
+        if tar_all_zero(blk) {
+            // Check optional second zero block and verify all trailing bytes are zero.
+            if off < file_size {
+                if file_size - off < TAR_BLOCK_SIZE {
+                    fail ContainerError { msg: "unexpected EOF after tar zero block" }
+                }
+                blk_buf.clear()
+                read_fd_range_exact(fd, off, TAR_BLOCK_SIZE, mut blk_buf)?
+                if !tar_all_zero(blk_buf.view_of()) {
+                    fail ContainerError { msg: "invalid tar header after zero block" }
+                }
+                off += TAR_BLOCK_SIZE
+            }
+            while off < file_size {
+                tail_buf.clear()
+                let rem = file_size - off
+                let step = if rem < IO_CHUNK_SIZE { rem } else { IO_CHUNK_SIZE }
+                read_fd_range_exact(fd, off, step, mut tail_buf)?
+                if !tar_all_zero(tail_buf.view_of()) {
+                    fail ContainerError { msg: "nonzero data after tar end marker" }
+                }
+                off += step
+            }
+            break
+        }
+
+        let fmt = tar_check_hdr_format(blk)?
+        let typeflag: u8 = blk[156u64]
+        let name = tar_cstr(blk[0u64..100u64])
+        let linkname = tar_cstr(blk[157u64..257u64])
+        let size = tar_nonneg(blk[124u64..136u64])?
+        let _ = tar_numeric(blk[100u64..108u64])?
+        let _ = tar_numeric(blk[108u64..116u64])?
+        let _ = tar_numeric(blk[116u64..124u64])?
+        let _ = tar_numeric(blk[136u64..148u64])?
+
+        if !(fmt is .V7) {
+            let prefix: str = ""
+            match fmt {
+                .Ustar => prefix = tar_cstr(blk[345u64..500u64]),
+                .Star => prefix = tar_cstr(blk[345u64..476u64]),
+                .Gnu => {
+                    let atime_bad: bool = blk[345u64] != 0u8 && (try tar_numeric(blk[345u64..357u64])).is_err()
+                    let ctime_bad: bool = blk[357u64] != 0u8 && (try tar_numeric(blk[357u64..369u64])).is_err()
+                    if atime_bad || ctime_bad {
+                        let cand = tar_cstr(blk[345u64..500u64])
+                        if tar_is_ascii_str(cand) {
+                            prefix = move cand
+                        }
+                    }
+                },
+                .V7 => {},
+            }
+            if !prefix.is_empty() {
+                name = "$prefix/$name"
+            }
+        }
+
+        // Special meta-headers ('x', 'L', 'K'): small payload read inline.
+        if typeflag == 'x' || typeflag == 'L' || typeflag == 'K' {
+            if size > MAX_SPECIAL_HDR_SIZE {
+                fail ContainerError { msg: "tar special header exceeds 1 MiB" }
+            }
+            let pad = tar_block_pad(size)
+            if size > file_size - off || pad > (file_size - off) - size {
+                fail ContainerError { msg: "unexpected EOF in tar special header" }
+            }
+            let spec_buf = std.bytes.Bytes.with_capacity(size)
+            read_fd_range_exact(fd, off, size, mut spec_buf)?
+            off += size + pad
+            if typeflag == 'L' {
+                pending_long_name = tar_cstr(spec_buf.view_of())
+                has_long_name = true
+            } else if typeflag == 'K' {
+                pending_long_link = tar_cstr(spec_buf.view_of())
+                has_long_link = true
+            } else {
+                pending_pax = tar_parse_pax_map(spec_buf.view_of())?
+                has_pending_pax = true
+            }
+            continue
+        }
+
+        // Apply PAX overrides and check for PAX sparse fallback.
+        if has_pending_pax {
+            let is_pax_sparse: bool = pending_pax.contains("GNU.sparse.major")
+                || pending_pax.contains("GNU.sparse.minor")
+                || pending_pax.contains("GNU.sparse.map")
+                || pending_pax.contains("GNU.sparse.offset")
+            if is_pax_sparse {
+                return IndexTarOutcome.NeedsFallback
+            }
+            if pending_pax.get_view("path") is .Some(pv) && !pv.is_empty() {
+                name = pv.to_owned()
+            }
+            if pending_pax.get_view("linkpath") is .Some(lv) && !lv.is_empty() {
+                linkname = lv.to_owned()
+            }
+            if pending_pax.get_view("size") is .Some(sv) && !sv.is_empty() {
+                let sz_opt: Option<u64> = try std.num.parse_u64(sv)
+                let .Some(ps) = sz_opt else {
+                    fail ContainerError { msg: "invalid PAX size record" }
+                }
+                size = ps
+            }
+            pending_pax.clear()
+            has_pending_pax = false
+        }
+
+        if has_long_name {
+            name = pending_long_name.clone()
+            pending_long_name = ""
+            has_long_name = false
+        }
+        if has_long_link {
+            linkname = pending_long_link.clone()
+            pending_long_link = ""
+            has_long_link = false
+        }
+
+        if typeflag == 0u8 {
+            if name.ends_with("/") {
+                typeflag = '5'
+            } else {
+                typeflag = '0'
+            }
+        }
+
+        entry_count += 1u64
+        if entry_count > bl_container_core.MAX_ARCHIVE_ENTRIES {
+            fail ContainerError { msg: "image archive exceeds one million entries" }
+        }
+
+        let p = match (try bl_container_core.normalize_outer_archive_path(name)) {
+            .Ok(norm) => move norm,
+            .Err(err) => fail ContainerError { msg: move err.msg },
+        }
+        check_alias_ancestor_conflict(aliases, p)?
+
+        if typeflag == '5' {
+            if p != "." {
+                record_parent_dirs_checked(mut dirs, entries, p, true)?
+            }
+            continue
+        }
+
+        if typeflag == '2' || typeflag == '1' {
+            let target = validate_podman_alias_target(p, typeflag, size, linkname, mut alias_bytes)?
+            record_parent_dirs_checked(mut dirs, entries, p, false)?
+            if entries.contains(p) || dirs.contains(p) || aliases.contains(p) {
+                fail ContainerError { msg: "outer archive link \"$p\" conflicts with an existing entry" }
+            }
+            aliases.insert(move p, move target)
+            continue
+        }
+
+        if typeflag != '0' {
+            fail ContainerError { msg: "unsupported outer archive entry type for \"$p\" (links are not followed)" }
+        }
+
+        if p.is_empty() || p == "." {
+            fail ContainerError { msg: "unsafe image archive path \"$name\"" }
+        }
+        if size > limit - used {
+            fail ContainerError { msg: "expanded image archive exceeds --max-archive-size" }
+        }
+        used += size
+
+        if entries.contains(p) || dirs.contains(p) {
+            fail ContainerError { msg: "duplicate or conflicting outer archive entry \"$p\"" }
+        }
+        record_parent_dirs_checked(mut dirs, entries, p, false)?
+
+        let data_off = off
+        let pad = tar_block_pad(size)
+        if size > file_size - off || pad > (file_size - off) - size {
+            fail ContainerError { msg: "unexpected EOF in outer tar archive" }
+        }
+        // Seek directly past the regular file payload: ZERO payload bytes read!
+        off += size + pad
+        entries.insert(move p, TarFileSpan { offset: data_off, size: size })
+    }
+
+    // Validate every Podman alias chain (max depth 32, acyclic, targets existing regular file).
+    let alias_keys: [str] = aliases.keys_view()
+    for i in 0u64..alias_keys.len {
+        let aname = alias_keys[i]
+        let resolved = match (try bl_container_core.resolve_layer_alias(aliases, aname)) {
+            .Ok(r) => move r,
+            .Err(err) => fail ContainerError { msg: move err.msg },
+        }
+        if !entries.contains(resolved) {
+            fail ContainerError { msg: "outer archive link \"$aname\" must target a regular file" }
+        }
+    }
+
+    let is_oci = entries.contains("index.json")
+    IndexTarOutcome.Indexed {
+        entries: move entries,
+        aliases: move aliases,
+        is_oci: is_oci,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compressed Outer Archive Unpacker (Private Temp Dir + StreamTar)
+// ---------------------------------------------------------------------------
+
+priv fn resolve_tmp_base() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(v) => {
+            let trimmed = strip_trailing_slash(v)
+            if trimmed.is_empty() { "/tmp" } else { move trimmed }
+        },
+        .None => "/tmp",
+    }
+}
+
+priv fn create_private_temp_dir(tmp_base: str) -> str needs { std.sys.Fs } fails { ContainerError } {
+    let base = if tmp_base.is_empty() { "/tmp" } else { strip_trailing_slash(tmp_base) }
+    let (pid, nonce) = std.sys.Fs.temp_seed("bl-container")
+    for attempt in 0u64..256u64 {
+        let cand = "$base/bloodleaks-container-$pid-$nonce-$attempt"
+        match (try std.sys.Fs.create_dir_mode(cand, 448u32)) {
+            .Ok(()) => return cand,
+            .Err(err) => {
+                if attempt == 255u64 {
+                    fail io_err_to_container("create temp dir \"$cand\"", err)
+                }
+            },
+        }
+    }
+    fail ContainerError { msg: "could not create temporary container directory" }
+}
+
+priv fn pump_outer_unpack(
+    mut st: bl_container_core.StreamTar,
+    root_dir: str,
+    limit: u64,
+    mut aliases: Map<str, str>,
+    mut dirs: Set<str>,
+    mut files: Set<str>,
+    mut used: u64,
+    mut entry_count: u64,
+    mut alias_bytes: u64,
+    mut cur_out_fd: Option<std.os.Fd>,
+) needs { std.sys.Fs } fails { ContainerError } {
+    loop {
+        let step = match (try st.next()) {
+            .Ok(s) => move s,
+            .Err(err) => fail ContainerError { msg: move err.msg },
+        }
+        match move step {
+            .Entry(hdr) => {
+                entry_count += 1u64
+                if entry_count > bl_container_core.MAX_ARCHIVE_ENTRIES {
+                    fail ContainerError { msg: "image archive exceeds one million entries" }
+                }
+                let p = match (try bl_container_core.normalize_outer_archive_path(hdr.name)) {
+                    .Ok(norm) => move norm,
+                    .Err(err) => fail ContainerError { msg: move err.msg },
+                }
+                check_alias_ancestor_conflict(aliases, p)?
+
+                if hdr.typeflag == '5' {
+                    if p != "." {
+                        let cur = p.clone()
+                        while cur != "." && !cur.is_empty() {
+                            if files.contains(cur) {
+                                fail ContainerError { msg: "outer archive entry \"$p\" conflicts with existing file \"$cur\"" }
+                            }
+                            dirs.insert(cur.clone())
+                            let par = posix_dir(cur)
+                            if par == cur { break }
+                            cur = move par
+                        }
+                        let full_dir = "$root_dir/$p"
+                        if (try std.sys.Fs.make_dir_all(full_dir)) is .Err(err) {
+                            fail io_err_to_container("mkdir \"$p\"", err)
+                        }
+                    }
+                } else if hdr.typeflag == '2' || hdr.typeflag == '1' {
+                    let target = validate_podman_alias_target(
+                        p,
+                        hdr.typeflag,
+                        hdr.size,
+                        hdr.linkname,
+                        mut alias_bytes,
+                    )?
+                    let par = posix_dir(p)
+                    if par != "." {
+                        let cur = par.clone()
+                        while cur != "." && !cur.is_empty() {
+                            if files.contains(cur) {
+                                fail ContainerError { msg: "outer archive link \"$p\" conflicts with existing file \"$cur\"" }
+                            }
+                            dirs.insert(cur.clone())
+                            let gp = posix_dir(cur)
+                            if gp == cur { break }
+                            cur = move gp
+                        }
+                        let full_par = "$root_dir/$par"
+                        if (try std.sys.Fs.make_dir_all(full_par)) is .Err(err) {
+                            fail io_err_to_container("mkdir \"$par\"", err)
+                        }
+                    }
+                    if files.contains(p) || dirs.contains(p) || aliases.contains(p) {
+                        fail ContainerError { msg: "outer archive link \"$p\" conflicts with an existing entry" }
+                    }
+                    aliases.insert(move p, move target)
+                } else if hdr.typeflag == '0' || hdr.typeflag == 0u8 {
+                    if p.is_empty() || p == "." {
+                        fail ContainerError { msg: "unsafe image archive path \"${hdr.name}\"" }
+                    }
+                    if hdr.size > limit - used {
+                        fail ContainerError { msg: "expanded image archive exceeds --max-archive-size" }
+                    }
+                    used += hdr.size
+                    if files.contains(p) || dirs.contains(p) {
+                        fail ContainerError { msg: "duplicate or conflicting outer archive entry \"$p\"" }
+                    }
+                    let par = posix_dir(p)
+                    if par != "." {
+                        let cur = par.clone()
+                        while cur != "." && !cur.is_empty() {
+                            if files.contains(cur) {
+                                fail ContainerError { msg: "outer archive entry \"$p\" conflicts with existing file \"$cur\"" }
+                            }
+                            dirs.insert(cur.clone())
+                            let gp = posix_dir(cur)
+                            if gp == cur { break }
+                            cur = move gp
+                        }
+                        let full_par = "$root_dir/$par"
+                        if (try std.sys.Fs.make_dir_all(full_par)) is .Err(err) {
+                            fail io_err_to_container("mkdir \"$par\"", err)
+                        }
+                    }
+                    let full_file = "$root_dir/$p"
+                    let out_fd = match (try std.sys.Fs.open(full_file, .CreateNew)) {
+                        .Ok(f) => move f,
+                        .Err(err) => fail io_err_to_container("create \"$p\"", err),
+                    }
+                    files.insert(move p)
+                    let prev = move cur_out_fd
+                    cur_out_fd = .Some(move out_fd)
+                    if move prev is .Some(old_fd) {
+                        std.sys.Fs.close_quiet(move old_fd)
+                    }
+                } else {
+                    fail ContainerError { msg: "unsupported outer archive entry type for \"$p\" (links are not followed)" }
+                }
+            },
+            .Data { start, len } => {
+                if len > 0u64 {
+                    if cur_out_fd is .Some(ofd) {
+                        let buf_slice: [u8] = st.buffer()
+                        let slice: [u8] = buf_slice[start..start + len]
+                        if (try std.sys.Fs.write_all(ofd, slice)) is .Err(err) {
+                            fail io_err_to_container("write unpacked file", err)
+                        }
+                    }
+                }
+            },
+            .EntryEnd => {
+                let prev = move cur_out_fd
+                cur_out_fd = .None
+                if move prev is .Some(ofd) {
+                    if (try std.sys.Fs.close(move ofd)) is .Err(err) {
+                        fail io_err_to_container("close unpacked file", err)
+                    }
+                }
+            },
+            .NeedMore | .End => break,
+        }
+    }
+}
+
+priv fn unpack_outer_archive_to_temp(
+    move fd: std.os.Fd,
+    limit: u64,
+    tmp_base: str,
+) -> LocalContainerStore needs { std.sys.Fs } fails { ContainerError } {
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let temp_dir = create_private_temp_dir(tmp_base)?
+    let cleanup_needed: bool = true
+    defer {
+        if cleanup_needed {
+            let _ = remove_tree_best_effort(temp_dir)
+        }
+    }
+
+    let root_dir = match (try std.sys.Fs.resolve(temp_dir)) {
+        .Ok(r) => strip_trailing_slash(r),
+        .Err(err) => fail io_err_to_container("resolve temp dir", err),
+    }
+
+    let aliases: Map<str, str> = Map.new<str, str>()
+    let dirs: Set<str> = Set.new<str>()
+    let files: Set<str> = Set.new<str>()
+    let used: u64 = 0u64
+    let entry_count: u64 = 0u64
+    let alias_bytes: u64 = 0u64
+
+    let st = bl_container_core.StreamTar.new()
+    st.set_max_tail_bytes(0u64) // Outer stream bounded by `limit`; zero-tail enforced.
+
+    let cur_out_fd: Option<std.os.Fd> = .None
+    defer {
+        if move cur_out_fd is .Some(ofd) {
+            std.sys.Fs.close_quiet(move ofd)
+        }
+    }
+
+    let decomp = StreamingDecompressor.new(limit, "expanded image archive exceeds --max-archive-size")
+
+    let read_buf = std.bytes.Bytes.with_capacity(IO_CHUNK_SIZE)
+    let file_off: u64 = 0u64
+    loop {
+        read_buf.clear()
+        let n = match (try std.sys.Fs.read_at(fd, file_off, IO_CHUNK_SIZE, mut read_buf)) {
+            .Ok(k) => k,
+            .Err(err) => fail io_err_to_container("read archive", err),
+        }
+        if n == 0u64 {
+            break
+        }
+        file_off += n
+        decomp.push<ContainerError>(read_buf.view_of(), { dec_chunk =>
+            st.push(dec_chunk)
+            pump_outer_unpack(
+                mut st,
+                root_dir,
+                limit,
+                mut aliases,
+                mut dirs,
+                mut files,
+                mut used,
+                mut entry_count,
+                mut alias_bytes,
+                mut cur_out_fd,
+            )?
+        })?
+    }
+    decomp.finish<ContainerError>({ dec_chunk =>
+        st.push(dec_chunk)
+        pump_outer_unpack(
+            mut st,
+            root_dir,
+            limit,
+            mut aliases,
+            mut dirs,
+            mut files,
+            mut used,
+            mut entry_count,
+            mut alias_bytes,
+            mut cur_out_fd,
+        )?
+    })?
+    st.finish()
+    pump_outer_unpack(
+        mut st,
+        root_dir,
+        limit,
+        mut aliases,
+        mut dirs,
+        mut files,
+        mut used,
+        mut entry_count,
+        mut alias_bytes,
+        mut cur_out_fd,
+    )?
+
+    // Validate every Podman alias chain against unpacked regular files.
+    let alias_keys: [str] = aliases.keys_view()
+    for i in 0u64..alias_keys.len {
+        let aname = alias_keys[i]
+        let resolved = match (try bl_container_core.resolve_layer_alias(aliases, aname)) {
+            .Ok(r) => move r,
+            .Err(err) => fail ContainerError { msg: move err.msg },
+        }
+        if !dir_file_exists_regular(root_dir, resolved) {
+            fail ContainerError { msg: "outer archive link \"$aname\" must target a regular file" }
+        }
+    }
+
+    let is_oci = dir_file_exists_regular(root_dir, "index.json")
+    cleanup_needed = false
+    LocalContainerStore.DirRoot {
+        root: move root_dir,
+        cleanup_dir: temp_dir.clone(),
+        aliases: move aliases,
+        is_oci: is_oci,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Open Entrypoints for Archives & OCI Layouts
+// ---------------------------------------------------------------------------
+
+pub fn open_oci_layout(dir: str) -> LocalContainerStore needs { std.sys.Fs } fails { ContainerError } {
+    let resolved = match (try std.sys.Fs.resolve(dir)) {
+        .Ok(r) => strip_trailing_slash(r),
+        .Err(err) => fail io_err_to_container("open OCI layout \"$dir\"", err),
+    }
+    let st = match (try std.sys.Fs.stat(resolved)) {
+        .Ok(s) => s,
+        .Err(err) => fail io_err_to_container("stat OCI layout \"$dir\"", err),
+    }
+    if !(st.kind is .Dir) {
+        fail ContainerError { msg: "OCI layout \"$dir\" is not a directory" }
+    }
+    LocalContainerStore.DirRoot {
+        root: move resolved,
+        cleanup_dir: "",
+        aliases: Map.new<str, str>(),
+        is_oci: true,
+    }
+}
+
+pub fn open_container_archive(
+    file_path: str,
+    max_archive_size: u64,
+    tmp_base: str,
+) -> LocalContainerStore needs { std.sys.Fs } fails { ContainerError } {
+    let limit = if max_archive_size == 0u64 {
+        DEFAULT_MAX_ARCHIVE_SIZE
+    } else {
+        max_archive_size
+    }
+    let fd = open_regular_file(file_path)?
+    let file_size = match (try std.sys.Fs.size(fd)) {
+        .Ok(sz) => sz,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_err_to_container("stat \"$file_path\"", err)
+        },
+    }
+    let head = std.bytes.Bytes.with_capacity(8u64)
+    let probe_len = if file_size < 6u64 { file_size } else { 6u64 }
+    if probe_len > 0u64 {
+        if (try read_fd_range_exact(fd, 0u64, probe_len, mut head)) is .Err(err) {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        }
+    }
+    let comp = bl_container_core.detect_compression_magic(head.view_of())
+    if comp is .Bzip2 {
+        std.sys.Fs.close_quiet(move fd)
+        fail ContainerError { msg: "bzip2 container archive compression is not supported" }
+    }
+    if comp is .None {
+        if file_size > limit {
+            std.sys.Fs.close_quiet(move fd)
+            fail ContainerError { msg: "expanded image archive exceeds --max-archive-size" }
+        }
+        match (try index_uncompressed_outer_tar(fd, file_size, limit)) {
+            .Ok(.Indexed { entries, aliases, is_oci }) => {
+                return LocalContainerStore.IndexedTar {
+                    fd: move fd,
+                    entries: move entries,
+                    aliases: move aliases,
+                    is_oci: is_oci,
+                }
+            },
+            .Ok(.NeedsFallback) => {
+                return unpack_outer_archive_to_temp(move fd, limit, tmp_base)?
+            },
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail err
+            },
+        }
+    }
+    unpack_outer_archive_to_temp(move fd, limit, tmp_base)?
+}

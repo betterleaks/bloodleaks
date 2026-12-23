@@ -1,0 +1,1350 @@
+namespace bl_container_core
+
+@derive(std.Eq, std.Show)
+pub struct CoreError {
+    pub msg: str,
+}
+
+pub const MAX_METADATA_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const MAX_ATTRIBUTION_BYTES: u64 = 4096u64
+pub const MAX_INDEX_DEPTH: u64 = 32u64
+pub const MAX_MANIFEST_VISITS: u64 = 10_000u64
+pub const MAX_LAYER_TAIL_BYTES: u64 = 16_777_216u64 // 16 MiB
+pub const MAX_ARCHIVE_ENTRIES: u64 = 1_000_000u64
+pub const MAX_LAYER_PATH_BYTES: u64 = 67_108_864u64 // 64 MiB
+pub const MAX_ALIAS_DEPTH: u64 = 32u64
+pub const MAX_ALIAS_BYTES: u64 = 67_108_864u64 // 64 MiB
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CompressionKind {
+    None,
+    Gzip,
+    Zstd,
+    Bzip2,
+    Xz,
+}
+
+/// Detects supported container compression formats by magic bytes, matching Go `sources/container/io.go`.
+pub fn detect_compression_magic(head: [u8]) -> CompressionKind {
+    if head.len >= 2u64 && head[0] == 0x1fu8 && head[1] == 0x8bu8 {
+        return CompressionKind.Gzip
+    }
+    if head.len >= 4u64
+        && head[0] == 0x28u8
+        && head[1] == 0xb5u8
+        && head[2] == 0x2fu8
+        && head[3] == 0xfdu8
+    {
+        return CompressionKind.Zstd
+    }
+    if head.len >= 3u64
+        && head[0] == 0x42u8
+        && head[1] == 0x5au8
+        && head[2] == 0x68u8
+    {
+        return CompressionKind.Bzip2
+    }
+    if head.len >= 6u64
+        && head[0] == 0xfdu8
+        && head[1] == 0x37u8
+        && head[2] == 0x7au8
+        && head[3] == 0x58u8
+        && head[4] == 0x5au8
+        && head[5] == 0x00u8
+    {
+        return CompressionKind.Xz
+    }
+    CompressionKind.None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DigestAlg {
+    Sha256,
+    Sha512,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DigestSpec {
+    pub alg: DigestAlg,
+    pub hex: str,
+    pub raw: str,
+}
+
+/// Parses an OCI/Docker digest (`sha256:<64 lower hex>` or `sha512:<128 lower hex>`).
+pub fn parse_digest(s: str) -> DigestSpec fails { CoreError } {
+    let b: [u8] = s
+    if s.starts_with("sha256:") {
+        if b.len != 71u64 {
+            fail CoreError { msg: "invalid sha256 digest length" }
+        }
+        for i in 7u64..71u64 {
+            if !std.enc.is_lower_hex_byte(b[i]) {
+                fail CoreError { msg: "invalid sha256 digest hex" }
+            }
+        }
+        let hex_v: view str = s[7u64..71u64]
+        return DigestSpec {
+            alg: DigestAlg.Sha256,
+            hex: hex_v.to_owned(),
+            raw: s.clone(),
+        }
+    }
+    if s.starts_with("sha512:") {
+        if b.len != 135u64 {
+            fail CoreError { msg: "invalid sha512 digest length" }
+        }
+        for i in 7u64..135u64 {
+            if !std.enc.is_lower_hex_byte(b[i]) {
+                fail CoreError { msg: "invalid sha512 digest hex" }
+            }
+        }
+        let hex_v: view str = s[7u64..135u64]
+        return DigestSpec {
+            alg: DigestAlg.Sha512,
+            hex: hex_v.to_owned(),
+            raw: s.clone(),
+        }
+    }
+    fail CoreError { msg: "unsupported or invalid digest \"$s\"" }
+}
+
+pub struct StreamDigest {
+    priv alg: DigestAlg,
+    priv sha256: std.crypto.Sha256,
+    priv sha512: std.crypto.Sha512,
+}
+
+pub fn StreamDigest.new(alg: DigestAlg) -> StreamDigest {
+    StreamDigest {
+        alg,
+        sha256: std.crypto.Sha256.new(),
+        sha512: std.crypto.Sha512.new(),
+    }
+}
+
+pub fn StreamDigest.update(mut d: StreamDigest, chunk: [u8]) {
+    match d.alg {
+        .Sha256 => d.sha256.update(chunk),
+        .Sha512 => d.sha512.update(chunk),
+    }
+}
+
+pub fn StreamDigest.finish_hex(move d: StreamDigest) -> str {
+    match d.alg {
+        .Sha256 => {
+            let sum = d.sha256.finish()
+            std.enc.hex_32(sum)
+        },
+        .Sha512 => {
+            let sum = d.sha512.finish()
+            std.enc.hex_str(sum)
+        },
+    }
+}
+
+pub fn StreamDigest.finish_digest_str(move d: StreamDigest) -> str {
+    let alg = d.alg
+    let h = StreamDigest.finish_hex(move d)
+    match alg {
+        .Sha256 => "sha256:$h",
+        .Sha512 => "sha512:$h",
+    }
+}
+
+pub fn sha256_digest_str(data: [u8]) -> str {
+    let sum = std.crypto.sha256(data)
+    let h = std.enc.hex_32(sum)
+    "sha256:$h"
+}
+
+@derive(std.Eq, std.Show)
+pub struct Platform {
+    pub os: str,
+    pub arch: str,
+    pub variant: str,
+    pub os_version: str,
+}
+
+pub fn Platform.empty() -> Platform {
+    Platform {
+        os: "",
+        arch: "",
+        variant: "",
+        os_version: "",
+    }
+}
+
+pub fn Platform.is_empty(p: Platform) -> bool {
+    p.os.is_empty() && p.arch.is_empty() && p.variant.is_empty() && p.os_version.is_empty()
+}
+
+/// Formats `p` identically to `go-containerregistry`'s `v1.Platform.String()`:
+/// `os[/arch[/variant]][:os_version]` (empty string when `os` is empty).
+pub fn Platform.format(p: Platform) -> str {
+    if p.os.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(
+        p.os.len() + p.arch.len() + p.variant.len() + p.os_version.len() + 3u64,
+    )
+    out.push_str(p.os)
+    if !p.arch.is_empty() {
+        out.push_byte('/')
+        out.push_str(p.arch)
+    }
+    if !p.variant.is_empty() {
+        out.push_byte('/')
+        out.push_str(p.variant)
+    }
+    if !p.os_version.is_empty() {
+        out.push_byte(':')
+        out.push_str(p.os_version)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Parses a CLI `--platform` filter (`os/arch` or `os/arch/variant`, none empty).
+pub fn parse_platform_filter(s: str) -> Platform fails { CoreError } {
+    if s.is_empty() {
+        fail CoreError { msg: "invalid platform \"\": expected os/architecture[/variant]" }
+    }
+    let b: [u8] = s
+    let slash1 = std.bytes.find_byte(b, 0u64, b.len, '/')
+    if slash1 == 0u64 || slash1 >= b.len {
+        fail CoreError { msg: "invalid platform \"$s\": expected os/architecture[/variant]" }
+    }
+    let os_v: view str = s[0u64..slash1]
+    let after1 = slash1 + 1u64
+    if after1 >= b.len {
+        fail CoreError { msg: "invalid platform \"$s\"" }
+    }
+    let slash2 = std.bytes.find_byte(b, after1, b.len, '/')
+    if slash2 >= b.len {
+        let arch_v: view str = s[after1..b.len]
+        return Platform {
+            os: os_v.to_owned(),
+            arch: arch_v.to_owned(),
+            variant: "",
+            os_version: "",
+        }
+    }
+    if slash2 == after1 || slash2 + 1u64 >= b.len {
+        fail CoreError { msg: "invalid platform \"$s\"" }
+    }
+    let after2 = slash2 + 1u64
+    let slash3 = std.bytes.find_byte(b, after2, b.len, '/')
+    if slash3 < b.len {
+        fail CoreError { msg: "invalid platform \"$s\": expected os/architecture[/variant]" }
+    }
+    let arch_v: view str = s[after1..slash2]
+    let var_v: view str = s[after2..b.len]
+    Platform {
+        os: os_v.to_owned(),
+        arch: arch_v.to_owned(),
+        variant: var_v.to_owned(),
+        os_version: "",
+    }
+}
+
+/// Matches Go `container.go:334-347` platform selection rules.
+pub fn platform_matches(filters: Vec<Platform>, p: Platform) -> bool {
+    if filters.is_empty() || p.os.is_empty() || p.os == "unknown" {
+        return true
+    }
+    for i in 0u64..filters.len() {
+        let f = filters[i]
+        if p.os == f.os && p.arch == f.arch && (f.variant.is_empty() || p.variant == f.variant) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_runtime_platform(p: Platform) -> bool {
+    !p.os.is_empty() && p.os != "unknown" && !p.arch.is_empty()
+}
+
+/// Exact 9 Docker/OCI layer media types from Go `sources/container/content.go:48`.
+pub fn is_layer_media_type(mt: str) -> bool {
+    mt == "application/vnd.docker.image.rootfs.diff.tar.gzip"
+        || mt == "application/vnd.docker.image.rootfs.diff.tar"
+        || mt == "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip"
+        || mt == "application/vnd.oci.image.layer.v1.tar+gzip"
+        || mt == "application/vnd.oci.image.layer.v1.tar+zstd"
+        || mt == "application/vnd.oci.image.layer.v1.tar"
+        || mt == "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip"
+        || mt == "application/vnd.oci.image.layer.nondistributable.v1.tar"
+        || mt == "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd"
+}
+
+pub fn is_config_media_type(mt: str) -> bool {
+    mt == "application/vnd.oci.image.config.v1+json"
+        || mt == "application/vnd.docker.container.image.v1+json"
+}
+
+pub fn is_encrypted_media_type(mt: str) -> bool {
+    mt.ends_with("+encrypted")
+}
+
+pub fn is_json_media_type(mt: str) -> bool {
+    mt == "application/json" || mt.ends_with("+json")
+}
+
+pub struct OciDescriptor {
+    pub media_type: str,
+    pub digest: str,
+    pub size: i64,
+    pub has_size: bool,
+    pub platform: Platform,
+    pub has_platform: bool,
+    pub annotations: Map<str, str>,
+    pub inline_data: Option<Vec<u8>>,
+}
+
+pub fn OciDescriptor.empty() -> OciDescriptor {
+    OciDescriptor {
+        media_type: "",
+        digest: "",
+        size: 0i64,
+        has_size: false,
+        platform: Platform.empty(),
+        has_platform: false,
+        annotations: Map.new<str, str>(),
+        inline_data: .None,
+    }
+}
+
+pub enum ManifestDoc {
+    Index {
+        descriptors: Vec<OciDescriptor>,
+    },
+    Image {
+        config: OciDescriptor,
+        layers: Vec<OciDescriptor>,
+        annotations: Map<str, str>,
+    },
+}
+
+pub struct HistoryEntry {
+    pub raw_json: Vec<u8>,
+    pub empty_layer: bool,
+}
+
+pub struct ImageConfig {
+    pub os: str,
+    pub arch: str,
+    pub variant: str,
+    pub author: str,
+    pub labels: Map<str, str>,
+    pub diff_ids: Vec<str>,
+    pub history: Vec<HistoryEntry>,
+    pub stripped_config_json: Vec<u8>,
+}
+
+pub struct DockerSaveEntry {
+    pub config: str,
+    pub repo_tags: Vec<str>,
+    pub layers: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ImageAttribution {
+    pub authors: str,
+    pub source_url: str,
+    pub revision: str,
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len {
+        return false
+    }
+    for i in 0u64..ab.len {
+        let ca: u8 = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb: u8 = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_go_base64(s: str) -> Vec<u8> fails { CoreError } {
+    let raw: [u8] = s
+    let has_cr_lf: bool = std.bytes.find_byte(raw, 0u64, raw.len, '\n') < raw.len
+        || std.bytes.find_byte(raw, 0u64, raw.len, '\r') < raw.len
+    if !has_cr_lf {
+        let .Ok(decoded) = (try std.enc.base64_decode_vec(raw, .Standard)) else {
+            fail CoreError { msg: "invalid base64 in OCI descriptor data" }
+        }
+        return decoded
+    }
+    let clean = std.bytes.Bytes.with_capacity(raw.len)
+    for i in 0u64..raw.len {
+        let c = raw[i]
+        if c != '\r' && c != '\n' {
+            clean.push_byte(c)
+        }
+    }
+    let .Ok(decoded) = (try std.enc.base64_decode_vec(clean.view_of(), .Standard)) else {
+        fail CoreError { msg: "invalid base64 in OCI descriptor data" }
+    }
+    decoded
+}
+
+priv fn parse_json_str_or_null(raw: [u8], pos: u64) -> (str, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return ("", end)
+    }
+    if raw[p] != '"' {
+        fail CoreError { msg: "expected JSON string" }
+    }
+    json_decode_string(raw, p)?
+}
+
+priv fn parse_json_i64_value(raw: [u8], pos: u64) -> (i64, bool, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return (0i64, false, end)
+    }
+    let end = json_scan_number(raw, p)?
+    let num_slice: [u8] = raw[p..end]
+    let .Ok(num_str) = (try std.text.from_utf8_slice(num_slice)) else {
+        fail CoreError { msg: "invalid integer in JSON" }
+    }
+    let val_opt: Option<i64> = try std.num.parse_i64(num_str)
+    let .Some(val) = val_opt else {
+        fail CoreError { msg: "invalid integer \"$num_str\" in JSON" }
+    }
+    (val, true, end)
+}
+
+priv fn parse_json_bool_or_null(raw: [u8], pos: u64) -> (bool, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return (false, end)
+    }
+    if raw[p] == 't' {
+        let end = json_scan_literal(raw, p, b"true")?
+        return (true, end)
+    }
+    if raw[p] == 'f' {
+        let end = json_scan_literal(raw, p, b"false")?
+        return (false, end)
+    }
+    fail CoreError { msg: "expected JSON boolean" }
+}
+
+priv fn parse_json_str_map_or_null(raw: [u8], pos: u64) -> (Map<str, str>, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    let out: Map<str, str> = Map.new<str, str>()
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return (move out, end)
+    }
+    if raw[p] != '{' {
+        fail CoreError { msg: "expected JSON object for string map" }
+    }
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == '}' {
+        return (move out, p + 1u64)
+    }
+    loop {
+        if p >= raw.len || raw[p] != '"' {
+            fail CoreError { msg: "expected JSON object key" }
+        }
+        let (k, after_k) = json_decode_string(raw, p)?
+        p = json_skip_ws(raw, after_k)
+        if p >= raw.len || raw[p] != ':' {
+            fail CoreError { msg: "expected ':' in JSON object" }
+        }
+        let (v, after_v) = parse_json_str_or_null(raw, p + 1u64)?
+        out.insert(move k, move v)
+        p = json_skip_ws(raw, after_v)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated JSON object" }
+        }
+        if raw[p] == '}' {
+            return (move out, p + 1u64)
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "expected ',' or '}' in JSON object" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+}
+
+priv fn parse_json_str_array_or_null(raw: [u8], pos: u64) -> (Vec<str>, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    let out: Vec<str> = Vec.new<str>()
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return (move out, end)
+    }
+    if raw[p] != '[' {
+        fail CoreError { msg: "expected JSON array of strings" }
+    }
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == ']' {
+        return (move out, p + 1u64)
+    }
+    loop {
+        let (v, after_v) = parse_json_str_or_null(raw, p)?
+        out.push(move v)
+        p = json_skip_ws(raw, after_v)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated JSON array" }
+        }
+        if raw[p] == ']' {
+            return (move out, p + 1u64)
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "expected ',' or ']' in JSON array" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+}
+
+priv fn parse_platform_obj(raw: [u8], pos: u64) -> (Platform, bool, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return (Platform.empty(), false, end)
+    }
+    if raw[p] != '{' {
+        fail CoreError { msg: "expected JSON object for platform" }
+    }
+    let plat = Platform.empty()
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == '}' {
+        return (move plat, true, p + 1u64)
+    }
+    loop {
+        if p >= raw.len || raw[p] != '"' {
+            fail CoreError { msg: "expected JSON object key" }
+        }
+        let (k, after_k) = json_decode_string(raw, p)?
+        p = json_skip_ws(raw, after_k)
+        if p >= raw.len || raw[p] != ':' {
+            fail CoreError { msg: "expected ':' in JSON object" }
+        }
+        let vp = json_skip_ws(raw, p + 1u64)
+        let after_v: u64 = if k == "os" {
+            let (v, e) = parse_json_str_or_null(raw, vp)?
+            plat.os = move v
+            e
+        } else if k == "architecture" {
+            let (v, e) = parse_json_str_or_null(raw, vp)?
+            plat.arch = move v
+            e
+        } else if k == "variant" {
+            let (v, e) = parse_json_str_or_null(raw, vp)?
+            plat.variant = move v
+            e
+        } else if k == "os.version" {
+            let (v, e) = parse_json_str_or_null(raw, vp)?
+            plat.os_version = move v
+            e
+        } else {
+            json_skip_value(raw, vp)?
+        }
+        p = json_skip_ws(raw, after_v)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated JSON object" }
+        }
+        if raw[p] == '}' {
+            return (move plat, true, p + 1u64)
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "expected ',' or '}' in JSON object" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+}
+
+priv fn parse_descriptor_obj(raw: [u8], pos: u64) -> (OciDescriptor, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    let desc = OciDescriptor.empty()
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return (move desc, end)
+    }
+    if raw[p] != '{' {
+        fail CoreError { msg: "expected JSON object for OCI descriptor" }
+    }
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == '}' {
+        return (move desc, p + 1u64)
+    }
+    loop {
+        if p >= raw.len || raw[p] != '"' {
+            fail CoreError { msg: "expected JSON object key" }
+        }
+        let (k, after_k) = json_decode_string(raw, p)?
+        p = json_skip_ws(raw, after_k)
+        if p >= raw.len || raw[p] != ':' {
+            fail CoreError { msg: "expected ':' in JSON object" }
+        }
+        let vp = json_skip_ws(raw, p + 1u64)
+        let after_v: u64 = if k == "mediaType" {
+            let (v, e) = parse_json_str_or_null(raw, vp)?
+            desc.media_type = move v
+            e
+        } else if k == "digest" {
+            let (v, e) = parse_json_str_or_null(raw, vp)?
+            desc.digest = move v
+            e
+        } else if k == "size" {
+            let (v, has, e) = parse_json_i64_value(raw, vp)?
+            desc.size = v
+            desc.has_size = has
+            e
+        } else if k == "platform" {
+            let (pl, has, e) = parse_platform_obj(raw, vp)?
+            desc.platform = move pl
+            desc.has_platform = has
+            e
+        } else if k == "annotations" {
+            let (ann, e) = parse_json_str_map_or_null(raw, vp)?
+            desc.annotations = move ann
+            e
+        } else if k == "data" {
+            if vp < raw.len && raw[vp] == 'n' {
+                let e = json_scan_literal(raw, vp, b"null")?
+                desc.inline_data = .None
+                e
+            } else {
+                let (b64_s, e) = parse_json_str_or_null(raw, vp)?
+                let decoded = decode_go_base64(b64_s)?
+                desc.inline_data = .Some(move decoded)
+                e
+            }
+        } else {
+            json_skip_value(raw, vp)?
+        }
+        p = json_skip_ws(raw, after_v)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated JSON object" }
+        }
+        if raw[p] == '}' {
+            return (move desc, p + 1u64)
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "expected ',' or '}' in JSON object" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+}
+
+priv fn parse_descriptor_array_or_null(raw: [u8], pos: u64) -> (Vec<OciDescriptor>, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    let out: Vec<OciDescriptor> = Vec.new<OciDescriptor>()
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return (move out, end)
+    }
+    if raw[p] != '[' {
+        fail CoreError { msg: "expected JSON array of descriptors" }
+    }
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == ']' {
+        return (move out, p + 1u64)
+    }
+    loop {
+        let (d, after_d) = parse_descriptor_obj(raw, p)?
+        out.push(move d)
+        p = json_skip_ws(raw, after_d)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated JSON array" }
+        }
+        if raw[p] == ']' {
+            return (move out, p + 1u64)
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "expected ',' or ']' in JSON array" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+}
+
+/// Validates an OCI layout marker JSON (`{"imageLayoutVersion":"1.0.0"}`).
+pub fn validate_oci_layout(raw: [u8]) fails { CoreError } {
+    let p = json_skip_ws(raw, 0u64)
+    if p >= raw.len || raw[p] != '{' {
+        fail CoreError { msg: "invalid oci-layout JSON: expected object" }
+    }
+    let version: str = ""
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == '}' {
+        p += 1u64
+    } else {
+        loop {
+            if p >= raw.len || raw[p] != '"' {
+                fail CoreError { msg: "invalid oci-layout JSON" }
+            }
+            let (k, after_k) = json_decode_string(raw, p)?
+            p = json_skip_ws(raw, after_k)
+            if p >= raw.len || raw[p] != ':' {
+                fail CoreError { msg: "invalid oci-layout JSON" }
+            }
+            let vp = json_skip_ws(raw, p + 1u64)
+            let after_v: u64 = if k == "imageLayoutVersion" {
+                let (v, e) = parse_json_str_or_null(raw, vp)?
+                version = move v
+                e
+            } else {
+                json_skip_value(raw, vp)?
+            }
+            p = json_skip_ws(raw, after_v)
+            if p >= raw.len {
+                fail CoreError { msg: "unterminated oci-layout JSON" }
+            }
+            if raw[p] == '}' {
+                p += 1u64
+                break
+            }
+            if raw[p] != ',' {
+                fail CoreError { msg: "invalid oci-layout JSON" }
+            }
+            p = json_skip_ws(raw, p + 1u64)
+        }
+    }
+    if json_skip_ws(raw, p) != raw.len {
+        fail CoreError { msg: "trailing data in oci-layout JSON" }
+    }
+    if version != "1.0.0" {
+        fail CoreError { msg: "unsupported OCI layout version \"$version\"" }
+    }
+}
+
+/// Parses an OCI/Docker schemaVersion 2 image index or image manifest.
+pub fn parse_manifest_or_index(raw: [u8]) -> ManifestDoc fails { CoreError } {
+    let p = json_skip_ws(raw, 0u64)
+    if p >= raw.len || raw[p] != '{' {
+        fail CoreError { msg: "invalid manifest JSON: expected object" }
+    }
+    let schema_version: i64 = 0i64
+    let has_manifests: bool = false
+    let descriptors: Vec<OciDescriptor> = Vec.new<OciDescriptor>()
+    let config = OciDescriptor.empty()
+    let layers: Vec<OciDescriptor> = Vec.new<OciDescriptor>()
+    let annotations: Map<str, str> = Map.new<str, str>()
+
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == '}' {
+        p += 1u64
+    } else {
+        loop {
+            if p >= raw.len || raw[p] != '"' {
+                fail CoreError { msg: "invalid manifest JSON: expected key" }
+            }
+            let (k, after_k) = json_decode_string(raw, p)?
+            p = json_skip_ws(raw, after_k)
+            if p >= raw.len || raw[p] != ':' {
+                fail CoreError { msg: "invalid manifest JSON: expected ':'" }
+            }
+            let vp = json_skip_ws(raw, p + 1u64)
+            let after_v: u64 = if k == "schemaVersion" {
+                let (v, _, e) = parse_json_i64_value(raw, vp)?
+                schema_version = v
+                e
+            } else if k == "manifests" {
+                has_manifests = true
+                let (ds, e) = parse_descriptor_array_or_null(raw, vp)?
+                descriptors = move ds
+                e
+            } else if k == "config" {
+                let (c, e) = parse_descriptor_obj(raw, vp)?
+                config = move c
+                e
+            } else if k == "layers" {
+                let (ls, e) = parse_descriptor_array_or_null(raw, vp)?
+                layers = move ls
+                e
+            } else if k == "annotations" {
+                let (ann, e) = parse_json_str_map_or_null(raw, vp)?
+                annotations = move ann
+                e
+            } else {
+                json_skip_value(raw, vp)?
+            }
+            p = json_skip_ws(raw, after_v)
+            if p >= raw.len {
+                fail CoreError { msg: "unterminated manifest JSON" }
+            }
+            if raw[p] == '}' {
+                p += 1u64
+                break
+            }
+            if raw[p] != ',' {
+                fail CoreError { msg: "invalid manifest JSON: expected ',' or '}'" }
+            }
+            p = json_skip_ws(raw, p + 1u64)
+        }
+    }
+    if json_skip_ws(raw, p) != raw.len {
+        fail CoreError { msg: "trailing data in manifest JSON" }
+    }
+    if schema_version != 2i64 {
+        fail CoreError { msg: "unsupported image schema (expected Docker schema 2 or OCI)" }
+    }
+    if has_manifests {
+        return ManifestDoc.Index { descriptors: move descriptors }
+    }
+    ManifestDoc.Image {
+        config: move config,
+        layers: move layers,
+        annotations: move annotations,
+    }
+}
+
+priv fn parse_config_inner(raw: [u8], pos: u64) -> (Map<str, str>, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    let labels: Map<str, str> = Map.new<str, str>()
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return (move labels, end)
+    }
+    if raw[p] != '{' {
+        fail CoreError { msg: "expected JSON object for config.config" }
+    }
+    let saw_exact_labels: bool = false
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == '}' {
+        return (move labels, p + 1u64)
+    }
+    loop {
+        if p >= raw.len || raw[p] != '"' {
+            fail CoreError { msg: "expected JSON key in config.config" }
+        }
+        let (k, after_k) = json_decode_string(raw, p)?
+        p = json_skip_ws(raw, after_k)
+        if p >= raw.len || raw[p] != ':' {
+            fail CoreError { msg: "expected ':' in config.config" }
+        }
+        let vp = json_skip_ws(raw, p + 1u64)
+        let after_v: u64 = if k == "Labels" {
+            let (m, e) = parse_json_str_map_or_null(raw, vp)?
+            labels = move m
+            saw_exact_labels = true
+            e
+        } else if !saw_exact_labels && ascii_eq_ignore_case(k, "Labels") {
+            let (m, e) = parse_json_str_map_or_null(raw, vp)?
+            labels = move m
+            e
+        } else {
+            json_skip_value(raw, vp)?
+        }
+        p = json_skip_ws(raw, after_v)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated config.config JSON" }
+        }
+        if raw[p] == '}' {
+            return (move labels, p + 1u64)
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "expected ',' or '}' in config.config" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+}
+
+priv fn parse_rootfs_inner(raw: [u8], pos: u64) -> (Vec<str>, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    let diff_ids: Vec<str> = Vec.new<str>()
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return (move diff_ids, end)
+    }
+    if raw[p] != '{' {
+        fail CoreError { msg: "expected JSON object for rootfs" }
+    }
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == '}' {
+        return (move diff_ids, p + 1u64)
+    }
+    loop {
+        if p >= raw.len || raw[p] != '"' {
+            fail CoreError { msg: "expected JSON key in rootfs" }
+        }
+        let (k, after_k) = json_decode_string(raw, p)?
+        p = json_skip_ws(raw, after_k)
+        if p >= raw.len || raw[p] != ':' {
+            fail CoreError { msg: "expected ':' in rootfs" }
+        }
+        let vp = json_skip_ws(raw, p + 1u64)
+        let after_v: u64 = if k == "diff_ids" {
+            let (ids, e) = parse_json_str_array_or_null(raw, vp)?
+            diff_ids = move ids
+            e
+        } else {
+            json_skip_value(raw, vp)?
+        }
+        p = json_skip_ws(raw, after_v)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated rootfs JSON" }
+        }
+        if raw[p] == '}' {
+            return (move diff_ids, p + 1u64)
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "expected ',' or '}' in rootfs" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+}
+
+priv fn parse_history_entry_empty_layer(raw: [u8]) -> bool fails { CoreError } {
+    let p = json_skip_ws(raw, 0u64)
+    if p >= raw.len || raw[p] != '{' {
+        return false
+    }
+    let empty_layer: bool = false
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == '}' {
+        return false
+    }
+    loop {
+        if p >= raw.len || raw[p] != '"' {
+            fail CoreError { msg: "invalid history entry JSON" }
+        }
+        let (k, after_k) = json_decode_string(raw, p)?
+        p = json_skip_ws(raw, after_k)
+        if p >= raw.len || raw[p] != ':' {
+            fail CoreError { msg: "invalid history entry JSON" }
+        }
+        let vp = json_skip_ws(raw, p + 1u64)
+        let after_v: u64 = if k == "empty_layer" {
+            let (b, e) = parse_json_bool_or_null(raw, vp)?
+            empty_layer = b
+            e
+        } else {
+            json_skip_value(raw, vp)?
+        }
+        p = json_skip_ws(raw, after_v)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated history entry JSON" }
+        }
+        if raw[p] == '}' {
+            return empty_layer
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "invalid history entry JSON" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+}
+
+priv fn parse_history_array(raw: [u8], pos: u64) -> (Vec<HistoryEntry>, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    let out: Vec<HistoryEntry> = Vec.new<HistoryEntry>()
+    if p >= raw.len {
+        fail CoreError { msg: "unexpected end of JSON" }
+    }
+    if raw[p] == 'n' {
+        let end = json_scan_literal(raw, p, b"null")?
+        return (move out, end)
+    }
+    if raw[p] != '[' {
+        fail CoreError { msg: "expected JSON array for history" }
+    }
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == ']' {
+        return (move out, p + 1u64)
+    }
+    loop {
+        let elem_start = json_skip_ws(raw, p)
+        let elem_end = json_skip_value(raw, elem_start)?
+        let elem_slice: [u8] = raw[elem_start..elem_end]
+        let empty_layer = parse_history_entry_empty_layer(elem_slice)?
+        out.push(HistoryEntry {
+            raw_json: elem_slice.to_vec(),
+            empty_layer,
+        })
+        p = json_skip_ws(raw, elem_end)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated history array" }
+        }
+        if raw[p] == ']' {
+            return (move out, p + 1u64)
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "expected ',' or ']' in history array" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+}
+
+@derive(Copy)
+priv struct RawSpan {
+    start: u64,
+    end: u64,
+}
+
+/// Parses an OCI/Docker image config JSON, extracts key fields + per-entry history slices,
+/// and builds `stripped_config_json` with `"history"` removed and top-level keys sorted.
+pub fn parse_image_config(raw: [u8]) -> ImageConfig fails { CoreError } {
+    let p = json_skip_ws(raw, 0u64)
+    if p >= raw.len || raw[p] != '{' {
+        fail CoreError { msg: "invalid image config JSON: expected object" }
+    }
+    let os: str = ""
+    let arch: str = ""
+    let variant: str = ""
+    let author: str = ""
+    let labels: Map<str, str> = Map.new<str, str>()
+    let diff_ids: Vec<str> = Vec.new<str>()
+    let history: Vec<HistoryEntry> = Vec.new<HistoryEntry>()
+    let kept_spans: Map<str, RawSpan> = Map.new<str, RawSpan>()
+
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == '}' {
+        p += 1u64
+    } else {
+        loop {
+            if p >= raw.len || raw[p] != '"' {
+                fail CoreError { msg: "invalid image config JSON: expected key" }
+            }
+            let (k, after_k) = json_decode_string(raw, p)?
+            p = json_skip_ws(raw, after_k)
+            if p >= raw.len || raw[p] != ':' {
+                fail CoreError { msg: "invalid image config JSON: expected ':'" }
+            }
+            let vp = json_skip_ws(raw, p + 1u64)
+            let after_v: u64 = if k == "os" {
+                let (v, e) = parse_json_str_or_null(raw, vp)?
+                os = move v
+                e
+            } else if k == "architecture" {
+                let (v, e) = parse_json_str_or_null(raw, vp)?
+                arch = move v
+                e
+            } else if k == "variant" {
+                let (v, e) = parse_json_str_or_null(raw, vp)?
+                variant = move v
+                e
+            } else if k == "author" {
+                let (v, e) = parse_json_str_or_null(raw, vp)?
+                author = move v
+                e
+            } else if k == "config" {
+                let (m, e) = parse_config_inner(raw, vp)?
+                labels = move m
+                e
+            } else if k == "rootfs" {
+                let (ids, e) = parse_rootfs_inner(raw, vp)?
+                diff_ids = move ids
+                e
+            } else if k == "history" {
+                let (hs, e) = parse_history_array(raw, vp)?
+                history = move hs
+                e
+            } else {
+                json_skip_value(raw, vp)?
+            }
+            if k != "history" {
+                kept_spans.insert(move k, RawSpan { start: vp, end: after_v })
+            }
+            p = json_skip_ws(raw, after_v)
+            if p >= raw.len {
+                fail CoreError { msg: "unterminated image config JSON" }
+            }
+            if raw[p] == '}' {
+                p += 1u64
+                break
+            }
+            if raw[p] != ',' {
+                fail CoreError { msg: "invalid image config JSON: expected ',' or '}'" }
+            }
+            p = json_skip_ws(raw, p + 1u64)
+        }
+    }
+    if json_skip_ws(raw, p) != raw.len {
+        fail CoreError { msg: "trailing data in image config JSON" }
+    }
+
+    // Build stripped_config_json with sorted top-level keys (matching Go `json.Marshal`).
+    let keys_slice: [str] = kept_spans.keys_view()
+    let sorted_keys: Vec<str> = Vec.with_capacity(keys_slice.len)
+    for i in 0u64..keys_slice.len {
+        sorted_keys.push(keys_slice[i].clone())
+    }
+    sorted_keys.sort()
+
+    let stripped = std.bytes.Bytes.with_capacity(raw.len + 16u64)
+    stripped.push_byte('{')
+    for i in 0u64..sorted_keys.len() {
+        if i > 0u64 {
+            stripped.push_byte(',')
+        }
+        let key_v = sorted_keys[i]
+        push_json_str_go_html(mut stripped, key_v)
+        stripped.push_byte(':')
+        if kept_spans.get_view(key_v) is .Some(span) {
+            push_json_compact_go_html(mut stripped, raw[span.start..span.end])
+        }
+    }
+    stripped.push_byte('}')
+
+    ImageConfig {
+        os: move os,
+        arch: move arch,
+        variant: move variant,
+        author: move author,
+        labels: move labels,
+        diff_ids: move diff_ids,
+        history: move history,
+        stripped_config_json: std.bytes.Bytes.into_vec(move stripped),
+    }
+}
+
+priv fn parse_docker_save_entry(raw: [u8], pos: u64) -> (DockerSaveEntry, u64) fails { CoreError } {
+    let p = json_skip_ws(raw, pos)
+    if p >= raw.len || raw[p] != '{' {
+        fail CoreError { msg: "expected JSON object in Docker archive manifest" }
+    }
+    let config: str = ""
+    let repo_tags: Vec<str> = Vec.new<str>()
+    let layers: Vec<str> = Vec.new<str>()
+    let exact_config: bool = false
+    let exact_tags: bool = false
+    let exact_layers: bool = false
+
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == '}' {
+        return (
+            DockerSaveEntry {
+                config: move config,
+                repo_tags: move repo_tags,
+                layers: move layers,
+            },
+            p + 1u64,
+        )
+    }
+    loop {
+        if p >= raw.len || raw[p] != '"' {
+            fail CoreError { msg: "expected JSON key in Docker archive manifest" }
+        }
+        let (k, after_k) = json_decode_string(raw, p)?
+        p = json_skip_ws(raw, after_k)
+        if p >= raw.len || raw[p] != ':' {
+            fail CoreError { msg: "expected ':' in Docker archive manifest" }
+        }
+        let vp = json_skip_ws(raw, p + 1u64)
+        let after_v: u64 = if k == "Config" {
+            let (v, e) = parse_json_str_or_null(raw, vp)?
+            config = move v
+            exact_config = true
+            e
+        } else if !exact_config && ascii_eq_ignore_case(k, "Config") {
+            let (v, e) = parse_json_str_or_null(raw, vp)?
+            config = move v
+            e
+        } else if k == "RepoTags" {
+            let (v, e) = parse_json_str_array_or_null(raw, vp)?
+            repo_tags = move v
+            exact_tags = true
+            e
+        } else if !exact_tags && ascii_eq_ignore_case(k, "RepoTags") {
+            let (v, e) = parse_json_str_array_or_null(raw, vp)?
+            repo_tags = move v
+            e
+        } else if k == "Layers" {
+            let (v, e) = parse_json_str_array_or_null(raw, vp)?
+            layers = move v
+            exact_layers = true
+            e
+        } else if !exact_layers && ascii_eq_ignore_case(k, "Layers") {
+            let (v, e) = parse_json_str_array_or_null(raw, vp)?
+            layers = move v
+            e
+        } else {
+            json_skip_value(raw, vp)?
+        }
+        p = json_skip_ws(raw, after_v)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated Docker archive manifest entry" }
+        }
+        if raw[p] == '}' {
+            return (
+                DockerSaveEntry {
+                    config: move config,
+                    repo_tags: move repo_tags,
+                    layers: move layers,
+                },
+                p + 1u64,
+            )
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "expected ',' or '}' in Docker archive manifest" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+}
+
+/// Parses a Docker save `manifest.json` array (rejecting empty arrays).
+pub fn parse_docker_save_manifest(raw: [u8]) -> Vec<DockerSaveEntry> fails { CoreError } {
+    let p = json_skip_ws(raw, 0u64)
+    if p >= raw.len || raw[p] != '[' {
+        fail CoreError { msg: "invalid Docker archive manifest: expected JSON array" }
+    }
+    let out: Vec<DockerSaveEntry> = Vec.new<DockerSaveEntry>()
+    p = json_skip_ws(raw, p + 1u64)
+    if p < raw.len && raw[p] == ']' {
+        if json_skip_ws(raw, p + 1u64) != raw.len {
+            fail CoreError { msg: "trailing data in Docker archive manifest" }
+        }
+        fail CoreError { msg: "empty Docker archive manifest" }
+    }
+    loop {
+        let (entry, after_e) = parse_docker_save_entry(raw, p)?
+        out.push(move entry)
+        p = json_skip_ws(raw, after_e)
+        if p >= raw.len {
+            fail CoreError { msg: "unterminated Docker archive manifest" }
+        }
+        if raw[p] == ']' {
+            p += 1u64
+            break
+        }
+        if raw[p] != ',' {
+            fail CoreError { msg: "expected ',' or ']' in Docker archive manifest" }
+        }
+        p = json_skip_ws(raw, p + 1u64)
+    }
+    if json_skip_ws(raw, p) != raw.len {
+        fail CoreError { msg: "trailing data in Docker archive manifest" }
+    }
+    if out.is_empty() {
+        fail CoreError { msg: "empty Docker archive manifest" }
+    }
+    out
+}
+
+priv fn trim_space_unicode(s: str) -> str {
+    // Handles ASCII whitespace (` `, `\t`, `\n`, `\v`, `\f`, `\r`) and common Unicode space
+    // (U+0085 NEL, U+00A0 NBSP, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF).
+    let b: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end {
+        let dec = std.text.decode_char(s, start)
+        if !is_unicode_space(dec.c) {
+            break
+        }
+        start += dec.len
+    }
+    while end > start {
+        let prev = s.floor_char_boundary(end - 1u64)
+        let dec = std.text.decode_char(s, prev)
+        if !is_unicode_space(dec.c) {
+            break
+        }
+        end = prev
+    }
+    let trimmed: view str = s[start..end]
+    trimmed.to_owned()
+}
+
+priv fn is_unicode_space(ch: u32) -> bool {
+    if ch <= 0x20u32 {
+        return ch == 0x09u32 || ch == 0x0au32 || ch == 0x0bu32 || ch == 0x0cu32 || ch == 0x0du32 || ch == 0x20u32
+    }
+    ch == 0x85u32
+        || ch == 0xa0u32
+        || ch == 0x1680u32
+        || (ch >= 0x2000u32 && ch <= 0x200au32)
+        || ch == 0x2028u32
+        || ch == 0x2029u32
+        || ch == 0x202fu32
+        || ch == 0x205fu32
+        || ch == 0x3000u32
+}
+
+priv fn map_trimmed(m: Map<str, str>, key: str) -> str {
+    if m.get_view(key) is .Some(v) {
+        return trim_space_unicode(v)
+    }
+    ""
+}
+
+priv fn pick_attribution_field(
+    cfg: ImageConfig,
+    manifest_annotations: Map<str, str>,
+    oci_key: str,
+    is_authors: bool,
+) -> str {
+    let val: str = map_trimmed(cfg.labels, oci_key)
+    if val.is_empty() {
+        val = map_trimmed(manifest_annotations, oci_key)
+    }
+    if val.is_empty() && is_authors {
+        val = map_trimmed(cfg.labels, "maintainer")
+        if val.is_empty() {
+            val = trim_space_unicode(cfg.author)
+        }
+    }
+    if val.len() > MAX_ATTRIBUTION_BYTES {
+        return ""
+    }
+    val
+}
+
+/// Extracts OCI image attribution with exact precedence, whitespace trimming, and 4096-byte cap,
+/// matching Go `sources/container/container.go:408-429`.
+pub fn extract_attribution(cfg: ImageConfig, manifest_annotations: Map<str, str>) -> ImageAttribution {
+    ImageAttribution {
+        authors: pick_attribution_field(cfg, manifest_annotations, "org.opencontainers.image.authors", true),
+        source_url: pick_attribution_field(cfg, manifest_annotations, "org.opencontainers.image.source", false),
+        revision: pick_attribution_field(cfg, manifest_annotations, "org.opencontainers.image.revision", false),
+    }
+}
+
+/// Encodes Docker save `RepoTags` as a JSON array string `["tag1","tag2"]`.
+pub fn format_repo_tags_json(tags: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0u64..tags.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, tags[i])
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str(move out) ?? "[]"
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "bl_redact"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "bl_types" }
+        Dep { name: "bl_aho" }
+        Dep { name: "bl_expr" }
+        Dep { name: "bl_config" }
+        Dep { name: "bl_scan" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

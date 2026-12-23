@@ -1,0 +1,718 @@
+namespace bl_analyze
+
+// ---------------------------------------------------------------------------
+// Synthetic 2048-bit Test RSA Key (test-only fixture, assembled without raw PEM header literal)
+// ---------------------------------------------------------------------------
+
+priv fn test_rsa_pem() -> str {
+    let hdr_l = "-----"
+    let b64 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQClv2jkfpAjIBBL\n"
+    let b64_2 = "kDOdxUl282Q+8EGHkv5MDcYW3UV5AeXoHLjErQHAC7Wox9eHqYrffqGqdp3kqYDj\n"
+    let b64_3 = "Ud3c0m7q/n5GuMtfvmkC0FYdx69s2LCGeeL/G0POiS8sKf1EQfOk9GD4OQbHBHEe\n"
+    let b64_4 = "k2bsdq4R+wPmR2MjuPcj1Y8Tbcx/LhcTs1fHid+3HpAp/PNoY+dGyBVoljZv81qm\n"
+    let b64_5 = "26/juR8UTIPd/lkJD9pfxkWzcexcEC/AeBYaEd5/fsjCgY4BoLBGvnMa0JOkpG0s\n"
+    let b64_6 = "UQAqqM91FLRwt2Fx9YtPkScLglTGwnSOv+euNz4G6aXLu8G8tHNSCLJBsi9cyj77\n"
+    let b64_7 = "LILzjvFhAgMBAAECggEABlmgnE/YZu2lA2i5619DYuSW58ZlHYysFVFj7dpS/ZoU\n"
+    let b64_8 = "edfZFyCFG33v+J8ygMuv2E1EFW2+HhqFna/vVlKPc6E3DcNa2mmpquZQnbKybcuF\n"
+    let b64_9 = "Vzj8FmU53UivJDbddnrahzFsIkUz0GybrhjmPH+cvpclmI+rc2HqX0MqoR7t3LJh\n"
+    let b64_10 = "RdoGAY1ie+eCX/k50XD17PiDD5rJSdgGYVqB536p/c1yWiFcO51ZzGptZB6JXPNc\n"
+    let b64_11 = "9FpdapP1YXZUqCfMA8Uw5zGTH/5cEmtOq4RlQe5Vr/iCSEbDP58kN+huLGIddtkp\n"
+    let b64_12 = "WbuMwiKTo621CpoRloCvlXPyvHjdy8/3AaQeFEX9ZQKBgQDh8JBxHdukiTzCSwHl\n"
+    let b64_13 = "I4T72qaA5CCQugpYQf716v3sAUwO4xeejyZ3Jm6WSj3fFtMIpBz5ABF4LX8vX20j\n"
+    let b64_14 = "Gd/LKs11LDy3LQNyNh9ODNm1JhWMg76CROfxMaDmr2GEUJ8lIJaleAplaNlg/Vjf\n"
+    let b64_15 = "3Q8JTvSSEv0i+5THQYj7Z+7r+wKBgQC7zLl1vqzm6sNibdMqGyVFr3kEcnvIlB9W\n"
+    let b64_16 = "eHESdHcw9MUSCbrrkUVjw/NW3yTzvz9TvAM35BEkAUL/KWtoyujtUhZKp+0pXa1e\n"
+    let b64_17 = "7/PMj46QMgVNccd4gzLvUTA7umDT8Ip8ocMMCJztsFViqfnkxaqE1BOozVTD358b\n"
+    let b64_18 = "QCHADYcdUwKBgFtmhgg8m+4j1oCC93FKvTFlcpYRs1rY5/ZsPEgfmDkxDSO4moV6\n"
+    let b64_19 = "Q4VP9sy1m/Hzuct1GINik66aOSlg4TWh8fauig8spiM0AoDhhCh+6lNt5KnDYf4x\n"
+    let b64_20 = "AeOAwCaSLFDqjHboiAjIVuxPTiD+XEWzl7GcTzQImn7cZ4Nz74ZEtVKhAoGAQ1/3\n"
+    let b64_21 = "SV7W+SFQZ4evMnP6sz141TedYSCC/arIJi7SdCXcbdQ/0zOTCW/LZWc5ApmiRpA1\n"
+    let b64_22 = "N2ADJj+toY1ik334guvoQ3BrjWOmR2EevkzigKjxbg9b2Mh5BZLDEyqSgnbRuFTw\n"
+    let b64_23 = "fOi6JCwW9ga1OHYR7wWG6BCCUKNxmX0wno474zECgYEAgTidjyDTytcalR9HthID\n"
+    let b64_24 = "Ot2WArPq3pfMgN0Ohh+qrqf5euS/GSo7IdRDHQKnUAEMnwdVmr0BHUVKmsvuO0ek\n"
+    let b64_25 = "P/913NVkiuyPSibKyGI+R46krVBlwNcYDpt+rh/xzMsDEBpmk40eyl8BiRIMXeoZ\n"
+    let b64_26 = "OGB/AzIsVkokam9Drvg4ApI=\n"
+    "${hdr_l}BEGIN PRIVATE KEY${hdr_l}\n${b64}${b64_2}${b64_3}${b64_4}${b64_5}${b64_6}${b64_7}${b64_8}${b64_9}${b64_10}${b64_11}${b64_12}${b64_13}${b64_14}${b64_15}${b64_16}${b64_17}${b64_18}${b64_19}${b64_20}${b64_21}${b64_22}${b64_23}${b64_24}${b64_25}${b64_26}${hdr_l}END PRIVATE KEY${hdr_l}\n"
+}
+
+priv fn hex_decode(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < b.len {
+        let hi = hex_nibble(b[i])
+        let lo = hex_nibble(b[i + 1u64])
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    move out
+}
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { return c - 48u8 }
+    if c >= 65u8 && c <= 70u8 { return c - 65u8 + 10u8 }
+    if c >= 97u8 && c <= 102u8 { return c - 97u8 + 10u8 }
+    0u8
+}
+
+priv fn test_rsa_modulus() -> Vec<u8> {
+    let h1 = "A5BF68E47E902320104B90339DC54976F3643EF0418792FE4C0DC616DD457901E5E81CB8C4AD01C00BB5A8C7D787A98ADF7EA1AA769DE4A980E351DDDCD26EEA"
+    let h2 = "FE7E46B8CB5FBE6902D0561DC7AF6CD8B08679E2FF1B43CE892F2C29FD4441F3A4F460F83906C704711E9366EC76AE11FB03E6476323B8F723D58F136DCC7F2E"
+    let h3 = "1713B357C789DFB71E9029FCF36863E746C8156896366FF35AA6DBAFE3B91F144C83DDFE59090FDA5FC645B371EC5C102FC078161A11DE7F7EC8C2818E01A0B0"
+    let h4 = "46BE731AD093A4A46D2C51002AA8CF7514B470B76171F58B4F91270B8254C6C2748EBFE7AE373E06E9A5CBBBC1BCB4735208B241B22F5CCA3EFB2C82F38EF161"
+    hex_decode("${h1}${h2}${h3}${h4}")
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Local HTTP/1.1 Mock Server (real TCP loopback socket on port 0)
+// ---------------------------------------------------------------------------
+
+priv struct MockServerState {
+    hits: Map<str, u64>,
+    last_auth: str,
+}
+
+priv linear struct MockHandler {
+    state: std.sync.Shared<std.sync.Mutex<MockServerState>>,
+}
+
+priv fn extract_header_from_raw(raw_headers: str, target_lower: str) -> str {
+    for line in raw_headers.split("\r\n") {
+        let lb: [u8] = line
+        let colon: u64 = lb.len
+        let i: u64 = 0u64
+        while i < lb.len {
+            if lb[i] == 58u8 {
+                colon = i
+                break
+            }
+            i += 1u64
+        }
+        if colon < lb.len {
+            let name = ascii_lower_str(std.text.from_utf8_lossy(lb[0u64..colon]).trim())
+            if name == target_lower {
+                return std.text.from_utf8_lossy(lb[(colon + 1u64)..lb.len]).trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn record_mock_hit(state: std.sync.Shared<std.sync.Mutex<MockServerState>>, path: str, auth: str) {
+    std.sync.Shared.with_mutex<MockServerState, ()>(state, |mut st: MockServerState| {
+        let prev: u64 = st.hits.get(path) ?? 0u64
+        st.hits.insert(path.clone(), prev + 1u64)
+        st.last_auth = auth.clone()
+    })
+}
+
+priv fn get_mock_hits(state: std.sync.Shared<std.sync.Mutex<MockServerState>>, path: str) -> u64 {
+    std.sync.Shared.with_mutex<MockServerState, u64>(state, |mut st: MockServerState| -> u64 {
+        st.hits.get(path) ?? 0u64
+    })
+}
+
+impl http.Handler for MockHandler {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        let _ = h
+        let _ = head
+        let _ = rx
+        let _ = date
+        let _ = tx
+        true
+    }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let target_full = std.text.from_utf8_lossy(rx[req.head.target.off..(req.head.target.off + req.head.target.len)])
+        let path = std.text.from_utf8_lossy(rx[req.head.target.off..(req.head.target.off + req.head.path_len)])
+        let raw_hdrs = std.text.from_utf8_lossy(rx[req.head.headers.off..(req.head.headers.off + req.head.headers.len)])
+        let body = std.text.from_utf8_lossy(rx[req.body.off..(req.body.off + req.body.len)])
+        let auth = extract_header_from_raw(raw_hdrs, "authorization")
+        record_mock_hit(h.state, path, auth)
+
+        let resp: http.Response = if path == "/v1/user" {
+            if auth == "Bearer tok_valid_admin" {
+                http.Response.text(200u16, "{\"id\":42,\"username\":\"alice\",\"email\":\"alice@example.com\",\"org\":\"acme\",\"role\":\"admin\"}")
+                    .with_content_type("application/json")
+                    .with_header("X-OAuth-Scopes", "repo, admin:org")
+            } else if auth == "Bearer tok_revoked" {
+                http.Response.text(401u16, "{\"error\":\"token_revoked\"}")
+                    .with_content_type("application/json")
+            } else if auth == "Bearer tok_invalid" {
+                http.Response.text(401u16, "{\"error\":\"invalid_token\"}")
+                    .with_content_type("application/json")
+            } else {
+                http.Response.text(429u16, "{\"error\":\"rate_limited\"}")
+                    .with_content_type("application/json")
+            }
+        } else if path == "/v1/permissions" {
+            if auth == "Bearer tok_valid_admin" {
+                http.Response.text(200u16, "{\"can_read\":true,\"can_write\":true,\"can_admin\":true,\"org_id\":\"org-1\",\"domains\":[\"acme.io\",\"acme.com\"]}")
+                    .with_content_type("application/json")
+            } else {
+                http.Response.text(403u16, "{\"error\":\"forbidden\"}").with_content_type("application/json")
+            }
+        } else if path == "/v1/combo" {
+            let api_key = extract_header_from_raw(raw_hdrs, "x-api-key")
+            let api_secret = extract_header_from_raw(raw_hdrs, "x-api-secret")
+            if api_key == "KEY_GOOD" && api_secret == "SEC_GOOD" {
+                http.Response.text(200u16, "{\"ok\":true,\"user\":\"combo_user\"}").with_content_type("application/json")
+            } else {
+                http.Response.text(401u16, "{\"ok\":false}").with_content_type("application/json")
+            }
+        } else if path == "/aws/sts" {
+            let xdate = extract_header_from_raw(raw_hdrs, "x-amz-date")
+            let xsha = extract_header_from_raw(raw_hdrs, "x-amz-content-sha256")
+            if auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAVALID00000000001/") && !xdate.is_empty() && !xsha.is_empty() && body.contains("GetCallerIdentity") {
+                let xml_ok = "<GetCallerIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/alice</Arn><UserId>AIDAEXAMPLE123</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>"
+                http.Response.text(200u16, xml_ok).with_content_type("text/xml")
+            } else {
+                let xml_err = "<ErrorResponse><Error><Code>InvalidClientTokenId</Code><Message>The security token included in the request is invalid.</Message></Error></ErrorResponse>"
+                http.Response.text(403u16, xml_err).with_content_type("text/xml")
+            }
+        } else if path == "/gcp/token" {
+            if body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer") && body.contains("assertion=") {
+                http.Response.text(200u16, "{\"access_token\":\"ya29.mock_sa_token\",\"token_type\":\"Bearer\",\"expires_in\":3600}")
+                    .with_content_type("application/json")
+            } else if body.contains("grant_type=refresh_token") && body.contains("refresh_token=1%2Fgood_refresh") {
+                http.Response.text(200u16, "{\"access_token\":\"ya29.mock_user_token\",\"token_type\":\"Bearer\"}")
+                    .with_content_type("application/json")
+            } else {
+                http.Response.text(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Bad grant\"}")
+                    .with_content_type("application/json")
+            }
+        } else if path == "/azure/storage" {
+            let xver = extract_header_from_raw(raw_hdrs, "x-ms-version")
+            let xdate = extract_header_from_raw(raw_hdrs, "x-ms-date")
+            if auth.starts_with("SharedKey acctgood:") && !xver.is_empty() && !xdate.is_empty() && target_full.contains("comp=list") {
+                let xml_ok = "<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults><Containers><Container><Name>logs</Name></Container><Container><Name>backups</Name></Container></Containers></EnumerationResults>"
+                http.Response.text(200u16, xml_ok).with_content_type("application/xml")
+            } else {
+                let xml_err = "<Error><Code>AuthenticationFailed</Code><Message>MAC signature mismatch</Message></Error>"
+                http.Response.text(403u16, xml_err).with_content_type("application/xml")
+            }
+        } else if path == "/azure/sp" {
+            if body.contains("grant_type=client_credentials") && body.contains("client_secret=sp_secret_good") {
+                http.Response.text(200u16, "{\"access_token\":\"eyJ.mock.azure\"}").with_content_type("application/json")
+            } else {
+                http.Response.text(401u16, "{\"error\":\"invalid_client\",\"error_description\":\"Invalid client secret\"}").with_content_type("application/json")
+            }
+        } else if path == "/azure/appcfg" {
+            let csha = extract_header_from_raw(raw_hdrs, "x-ms-content-sha256")
+            if auth.starts_with("HMAC-SHA256 Credential=cfg_good&SignedHeaders=date;host;x-ms-content-sha256&Signature=") && !csha.is_empty() {
+                http.Response.text(200u16, "{\"items\":[]}").with_content_type("application/json")
+            } else {
+                http.Response.text(401u16, "{\"error\":\"unauthorized\"}").with_content_type("application/json")
+            }
+        } else if path == "/azure/sb" {
+            if auth.starts_with("SharedAccessSignature sr=") && auth.contains("&skn=RootManageSharedAccessKey") {
+                http.Response.text(200u16, "<feed></feed>").with_content_type("application/atom+xml")
+            } else {
+                http.Response.text(401u16, "<Error><Code>401</Code><Message>Unauthorized</Message></Error>").with_content_type("application/xml")
+            }
+        } else {
+            http.Response.text(404u16, "{\"error\":\"not_found\"}").with_content_type("application/json")
+        }
+
+        http.write_response(mut tx, move resp, date, close, http.BodyMode.Full)
+    }
+}
+
+priv fn make_mock_handler(state: std.sync.Shared<std.sync.Mutex<MockServerState>>, _shard: u64) -> MockHandler {
+    MockHandler { state: std.sync.Shared.share(state) }
+}
+
+priv fn close_mock_handler(move h: MockHandler) {
+    let MockHandler { state } = move h
+    std.sync.Shared.release_mutex<MockServerState>(move state)
+}
+
+priv fn run_mock_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    state: std.sync.Shared<std.sync.Mutex<MockServerState>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)? }
+    let bfd = listener.borrow()
+    let _ = try {
+        http.serve_sharded_until<MockHandler>(
+            [bfd],
+            stop,
+            10u64,
+            |shard: u64| -> MockHandler { make_mock_handler(state, shard) },
+            |move h: MockHandler| { close_mock_handler(move h) },
+        )?
+    }
+}
+
+priv fn make_test_finding(rule_id: str, secret: str) -> bl_types.Finding {
+    let m = bl_types.Match.empty()
+    m.value = secret.clone()
+    bl_types.Finding {
+        rule_id: rule_id.clone(),
+        description: "test rule",
+        confidence: "high",
+        encodings: Vec.new(),
+        match_info: move m,
+        attributes: Map.new(),
+        location: bl_types.Location { path: "test.env", start_line: 1u64, end_line: 1u64 },
+        analysis: bl_types.Analysis.empty(),
+        component_sets: Vec.new(),
+        component_sets_truncated: false,
+        tags: Vec.new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "pure-Blood RSA PKCS#1 v1.5 SHA-256 sign verified by tls.rsa_pkcs1_verify" {
+    let pem = test_rsa_pem()
+    let msg = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJ0ZXN0QGV4YW1wbGUuaWFtLmdzZXJ2aWNlYWNjb3VudC5jb20ifQ"
+    let sig_opt = rsa_pkcs1_v15_sign_sha256(pem, msg)
+    assert sig_opt is .Some
+    let sig = match move sig_opt {
+        .Some(s) => move s,
+        .None => Vec.new(),
+    }
+    assert sig.len() == 256u64
+
+    // Cryptographically verify our pure-Blood Montgomery CRT signature using Blood's `tls.rsa_pkcs1_verify`!
+    let n = test_rsa_modulus()
+    let e: [u8; 3] = [0x01u8, 0x00u8, 0x01u8] // 65537
+    let digest = std.crypto.sha256(msg)
+    tls.rsa_pkcs1_verify(n.view_of(), e, tls.HashAlg.Sha256, digest, sig.view_of())?
+
+    // Also test full JWT creation
+    let jwt_opt = create_gcp_service_account_jwt("svc@proj.iam.gserviceaccount.com", pem, "https://oauth2.googleapis.com/token", 1700000000i64)
+    assert jwt_opt is .Some
+}
+
+test "closed-schema validation and analysis parsers, cache key, and status rollup" {
+    // 1. Validation closed schema
+    let ok_val = parse_validation_result(bl_expr.ExprVal.Map {
+        entries: [
+            ("result", bl_expr.ExprVal.Str { v: "VALID" }),
+            ("reason", bl_expr.ExprVal.Str { v: "active" }),
+            ("metadata", bl_expr.ExprVal.Map { entries: [("plan", bl_expr.ExprVal.Str { v: "pro" })] }),
+            ("analysis", bl_expr.ExprVal.Map { entries: [("private_id", bl_expr.ExprVal.Int { v: 99i64 })] }),
+        ],
+    })
+    assert ok_val.status == "valid"
+    assert ok_val.reason == "active"
+    assert ok_val.metadata.len() == 1u64
+    assert ok_val.analysis.len() == 1u64
+
+    // Unknown field rejected
+    let bad_val = parse_validation_result(bl_expr.ExprVal.Map {
+        entries: [
+            ("result", bl_expr.ExprVal.Str { v: "valid" }),
+            ("body", bl_expr.ExprVal.Str { v: "leaked_response" }),
+        ],
+    })
+    assert bad_val.status == "error"
+    assert bad_val.reason.contains("unknown validation result field")
+
+    // 2. Analysis closed schema + canonical capability ordering + severity + domain sorting + note dedup
+    let an_res = parse_analysis_result(bl_expr.ExprVal.Map {
+        entries: [
+            ("identity", bl_expr.ExprVal.Map {
+                entries: [
+                    ("username", bl_expr.ExprVal.Str { v: "  alice  " }),
+                    ("account", bl_expr.ExprVal.Map {
+                        entries: [
+                            ("name", bl_expr.ExprVal.Str { v: "Acme" }),
+                            ("domains", bl_expr.ExprVal.List {
+                                items: [
+                                    bl_expr.ExprVal.Str { v: "z.com" },
+                                    bl_expr.ExprVal.Str { v: "a.com" },
+                                    bl_expr.ExprVal.Str { v: "z.com" },
+                                ],
+                            }),
+                        ],
+                    }),
+                ],
+            }),
+            ("capabilities", bl_expr.ExprVal.List {
+                items: [
+                    bl_expr.ExprVal.Str { v: "admin" },
+                    bl_expr.ExprVal.Str { v: "read" },
+                ],
+            }),
+            ("metadata", bl_expr.ExprVal.Map {
+                entries: [
+                    ("notes", bl_expr.ExprVal.List {
+                        items: [
+                            bl_expr.ExprVal.Str { v: "first" },
+                            bl_expr.ExprVal.Str { v: "first" },
+                            bl_expr.ExprVal.Str { v: "second" },
+                        ],
+                    }),
+                ],
+            }),
+        ],
+    })
+    assert an_res is .Ok
+    if an_res is .Ok(an) {
+        assert an.severity == "high"
+        assert an.capabilities.len() == 2u64
+        assert an.capabilities[0] == "read"
+        assert an.capabilities[1] == "admin"
+        if an.identity is .Some(id) {
+            assert id.username == "alice"
+            if id.account is .Some(acc) {
+                assert acc.domains.len() == 2u64
+                assert acc.domains[0] == "a.com"
+                assert acc.domains[1] == "z.com"
+            } else { assert false }
+        } else { assert false }
+    }
+
+    // Reserved metadata key analysis_error rejected
+    let bad_an = parse_analysis_result(bl_expr.ExprVal.Map {
+        entries: [
+            ("metadata", bl_expr.ExprVal.Map {
+                entries: [("analysis_error", bl_expr.ExprVal.Str { v: "spoofed" })],
+            }),
+        ],
+    })
+    assert bad_an is .Err
+
+    // Status rollup precedence: valid > needs_validation > revoked > unknown > invalid > error > ""
+    assert better_status("invalid", "valid") == "valid"
+    assert better_status("revoked", "needs_validation") == "needs_validation"
+    assert better_status("unknown", "revoked") == "revoked"
+    assert better_status("invalid", "unknown") == "unknown"
+    assert better_status("error", "invalid") == "invalid"
+}
+
+test "live pure-Blood mock HTTP server: validate+analyze, dedup cache, components, debug redaction, limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let listener = http.listen_on(http.LOOPBACK, 0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let base_url = "http://127.0.0.1:${port}"
+    let stop = std.sync.Atomic.new<bool>(false)
+    let mock_state = std.sync.Shared.new_mutex<MockServerState>(MockServerState {
+        hits: Map.new(),
+        last_auth: "",
+    })
+    defer std.sync.Shared.release_mutex<MockServerState>(move mock_state)
+
+    scope {
+        let srv = fork {
+            run_mock_server(listener, stop, mock_state)
+        }
+        defer {
+            stop.store(true, std.sync.Ordering.Release)
+            let _ = srv.join()
+        }
+
+        let cfg = bl_types.Config {
+            title: "mock-test",
+            rules: [
+                bl_types.Rule {
+                    id: "mock-token",
+                    description: "Mock API Token",
+                    regex: "(tok_[a-z_]+)",
+                    keywords: ["tok_"],
+                    tags: ["mock"],
+                    components: Vec.new(),
+                    validate_expr: "let r = http.get(\"${base_url}/v1/user\", {\"Authorization\": \"Bearer \" + finding.secret}); r.status == 200 ? {\"result\": \"valid\", \"reason\": \"active\", \"metadata\": {\"org\": r.json.org}, \"analysis\": {\"user_id\": r.json.id, \"username\": r.json.username, \"email\": r.json.email, \"org\": r.json.org, \"scopes\": r.headers[\"x-oauth-scopes\"] ?? \"\"}} : r.status == 401 ? {\"result\": r.json.error == \"token_revoked\" ? \"revoked\" : \"invalid\", \"reason\": r.json.error} : validate.unknown(r)",
+                    analyze_expr: "let p = http.get(\"${base_url}/v1/permissions\", {\"Authorization\": \"Bearer \" + finding.secret}); {\"identity\": {\"id\": string(validation.analysis.user_id), \"username\": validation.analysis.username, \"email\": validation.analysis.email, \"account\": {\"id\": p.json.org_id, \"name\": validation.analysis.org, \"domains\": p.json.domains}}, \"capabilities\": analysis.capabilities({\"read\": p.json.can_read, \"write\": p.json.can_write, \"admin\": p.json.can_admin}), \"metadata\": {\"notes\": [\"role verified\", \"role verified\"]}}",
+                },
+                bl_types.Rule {
+                    id: "combo-key",
+                    description: "Combo Key",
+                    regex: "(KEY_[A-Z]+)",
+                    keywords: ["KEY_"],
+                    tags: Vec.new(),
+                    components: Vec.new(),
+                    skip_report: true,
+                },
+                bl_types.Rule {
+                    id: "combo-secret",
+                    description: "Combo Secret",
+                    regex: "(SEC_[A-Z]+)",
+                    keywords: ["SEC_"],
+                    tags: Vec.new(),
+                    components: [bl_types.Component { rule_id: "combo-key", optional: false }],
+                    validate_expr: "let r = http.get(\"${base_url}/v1/combo\", {\"X-Api-Key\": components[\"combo-key\"].secret, \"X-Api-Secret\": finding.secret}); r.status == 200 ? {\"result\": \"valid\", \"reason\": \"combo active\"} : {\"result\": \"invalid\", \"reason\": \"bad combo\"}",
+                },
+            ],
+        }
+
+        // 1. Parallel validate + analyze with 4 duplicates of tok_valid_admin + 1 revoked + 1 invalid + 1 unknown (429)
+        let opts = RuntimeOptions.default()
+        opts.workers = 4u64
+        let analyzer = Analyzer.new(cfg, opts)?
+        defer analyzer.close()
+        assert analyzer.has_validation()
+        assert analyzer.has_analysis()
+
+        let findings: Vec<bl_types.Finding> = [
+            make_test_finding("mock-token", "tok_valid_admin"),
+            make_test_finding("mock-token", "tok_valid_admin"),
+            make_test_finding("mock-token", "tok_valid_admin"),
+            make_test_finding("mock-token", "tok_valid_admin"),
+            make_test_finding("mock-token", "tok_revoked"),
+            make_test_finding("mock-token", "tok_invalid"),
+            make_test_finding("mock-token", "tok_rate_limited"),
+        ]
+        let resolved = analyzer.analyze_findings(move findings, true)?
+        assert resolved.len() == 7u64
+        assert "${resolved[0].analysis.status}:${resolved[0].analysis.status_reason}" == "valid:active"
+        assert resolved[0].analysis.severity == "high"
+        assert resolved[0].analysis.capabilities.len() == 3u64
+        if resolved[0].analysis.identity is .Some(id) {
+            assert id.username == "alice"
+            assert id.email == "alice@example.com"
+            if id.account is .Some(acc) {
+                assert acc.id == "org-1"
+                assert acc.domains.len() == 2u64
+                assert acc.domains[0] == "acme.com"
+                assert acc.domains[1] == "acme.io"
+            } else { assert false }
+        } else { assert false }
+        // All 4 duplicates got identical full analysis
+        assert resolved[3].analysis.status == "valid"
+        assert resolved[3].analysis.severity == "high"
+        // Statuses for revoked, invalid, unknown (429)
+        assert resolved[4].analysis.status == "revoked"
+        assert resolved[5].analysis.status == "invalid"
+        assert resolved[6].analysis.status == "unknown"
+        // Dedup cache reduced /v1/user + /v1/permissions requests dramatically (< 7 hits on /v1/user)
+        let perm_hits = get_mock_hits(mock_state, "/v1/permissions")
+        assert perm_hits <= 4u64 // workers may race on first miss, typically 1-2
+
+        // 2. Composite rule with 2 component sets: 1 bad + 1 good -> prunes to valid set!
+        let f_combo = make_test_finding("combo-secret", "SEC_GOOD")
+        let bad_c = bl_types.Match.empty()
+        bad_c.value = "KEY_WRONG"
+        let good_c = bl_types.Match.empty()
+        good_c.value = "KEY_GOOD"
+        f_combo.component_sets = [
+            bl_types.ComponentSet {
+                components: [bl_types.ComponentFinding { rule_id: "combo-key", match_info: move bad_c, location: bl_types.Location {}, encodings: Vec.new() }],
+                analysis: bl_types.Analysis.empty(),
+            },
+            bl_types.ComponentSet {
+                components: [bl_types.ComponentFinding { rule_id: "combo-key", match_info: move good_c, location: bl_types.Location {}, encodings: Vec.new() }],
+                analysis: bl_types.Analysis.empty(),
+            },
+        ]
+        let r_combo = analyzer.validate_finding(move f_combo)?
+        assert r_combo.analysis.status == "valid"
+        assert r_combo.component_sets.len() == 1u64
+        assert r_combo.component_sets[0].components[0].match_info.value == "KEY_GOOD"
+
+        // 3. Direct Credential API + Debug redaction (sensitive header + secret scrubbed!)
+        let dbg_opts = RuntimeOptions.default()
+        dbg_opts.debug = true
+        let dbg_an = Analyzer.new(cfg, dbg_opts)?
+        defer dbg_an.close()
+        let cred_rep = dbg_an.analyze_credential(CredentialInput {
+            rule_id: "mock-token",
+            secret: "tok_valid_admin",
+        })?
+        assert cred_rep.analysis.status == "valid"
+        assert !cred_rep.analysis.debug.is_empty()
+        let jsonl = format_credential_report_jsonl(cred_rep)
+        assert !jsonl.contains("tok_valid_admin")
+        assert jsonl.contains("[redacted]")
+        assert jsonl.contains("\"severity\":\"high\"")
+        let pretty = format_credential_report_pretty(cred_rep, true)
+        assert pretty.contains("VALID")
+        assert pretty.contains("HIGH")
+        assert pretty.contains("identity.username")
+        assert !pretty.contains("\x1b[")
+        let pretty_col = format_credential_report_pretty(cred_rep, false)
+        assert pretty_col.contains("\x1b[1;38;2;0;210;106mVALID\x1b[0m")
+        assert pretty_col.contains("\x1b[1;38;2;239;68;68mHIGH\x1b[0m")
+        assert format_credential_report_simple(cred_rep, true) == "VALID\n"
+        assert format_credential_report_simple(cred_rep, false) == "\x1b[1;38;2;0;210;106mVALID\x1b[0m\n"
+
+        // 4. Max requests per target limit hit -> status == needs_validation + metadata
+        let lim_opts = RuntimeOptions.default()
+        lim_opts.workers = 1u64
+        lim_opts.max_requests_per_target = 1u64
+        let lim_an = Analyzer.new(cfg, lim_opts)?
+        defer lim_an.close()
+        let lim_findings: Vec<bl_types.Finding> = [
+            make_test_finding("mock-token", "tok_invalid"),
+            make_test_finding("mock-token", "tok_revoked"),
+        ]
+        let lim_res = lim_an.analyze_findings(move lim_findings, false)?
+        assert lim_res[0].analysis.status == "invalid"
+        assert lim_res[1].analysis.status == "needs_validation"
+        assert bl_types.json_entries_has_key(lim_res[1].analysis.status_metadata, "betterleaks_max_requests_hit")
+    }
+    }
+}
+
+test "live pure-Blood mock HTTP server: AWS SigV4, GCP RS256 & authorized_user, and all 4 Azure validators" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let listener = http.listen_on(http.LOOPBACK, 0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let base_url = "http://127.0.0.1:${port}"
+    let stop = std.sync.Atomic.new<bool>(false)
+    let mock_state = std.sync.Shared.new_mutex<MockServerState>(MockServerState {
+        hits: Map.new(),
+        last_auth: "",
+    })
+    defer std.sync.Shared.release_mutex<MockServerState>(move mock_state)
+
+    scope {
+        let srv = fork {
+            run_mock_server(listener, stop, mock_state)
+        }
+        defer {
+            stop.store(true, std.sync.Ordering.Release)
+            let _ = srv.join()
+        }
+
+        let cfg = bl_types.Config {
+            title: "cloud-test",
+            rules: [
+                bl_types.Rule {
+                    id: "aws-access-token",
+                    keywords: ["AKIA"],
+                    tags: Vec.new(),
+                    components: Vec.new(),
+                    skip_report: true,
+                },
+                bl_types.Rule {
+                    id: "aws-secret",
+                    keywords: Vec.new(),
+                    tags: Vec.new(),
+                    components: [bl_types.Component { rule_id: "aws-access-token", optional: false }],
+                    validate_expr: "let r = aws.validate(components[\"aws-access-token\"].secret, finding.secret); r.status == 200 ? {\"result\": \"valid\", \"reason\": \"AWS active\", \"metadata\": {\"arn\": r.arn, \"account\": r.account}, \"analysis\": {\"arn\": r.arn, \"account\": r.account, \"userid\": r.userid}} : r.status == 403 ? {\"result\": \"invalid\", \"reason\": r.error_code ?? \"denied\"} : validate.unknown(r)",
+                    analyze_expr: "{\"identity\": {\"id\": validation.analysis.userid, \"username\": split(validation.analysis.arn, \"/\")[-1], \"account\": {\"id\": validation.analysis.account}}}",
+                },
+                bl_types.Rule {
+                    id: "gcp-cred",
+                    keywords: Vec.new(),
+                    tags: Vec.new(),
+                    components: Vec.new(),
+                    validate_expr: "let r = gcp.validate(finding.secret); r.status == 200 ? {\"result\": \"valid\", \"reason\": \"GCP active\", \"metadata\": {\"project_id\": r.project_id ?? \"\", \"credential_type\": r.credential_type}} : r.status == 400 ? {\"result\": \"invalid\", \"reason\": r.error_code ?? \"bad\"} : validate.unknown(r)",
+                },
+                bl_types.Rule {
+                    id: "azure-storage",
+                    keywords: Vec.new(),
+                    tags: Vec.new(),
+                    components: Vec.new(),
+                    validate_expr: "let r = azure.validateStorage(finding.captures.account, finding.secret); r.status == 200 ? {\"result\": \"valid\", \"reason\": \"storage active\", \"metadata\": {\"containers\": r.containers}} : r.status == 403 ? {\"result\": \"invalid\", \"reason\": r.error_code ?? \"denied\"} : validate.unknown(r)",
+                },
+                bl_types.Rule {
+                    id: "azure-sp",
+                    keywords: Vec.new(),
+                    tags: Vec.new(),
+                    components: Vec.new(),
+                    validate_expr: "let r = azure.validateServicePrincipal(finding.captures.tenant, finding.captures.client, finding.secret); r.status == 200 ? {\"result\": \"valid\", \"reason\": \"sp active\"} : r.status == 401 ? {\"result\": \"invalid\", \"reason\": r.error_code ?? \"denied\"} : validate.unknown(r)",
+                },
+                bl_types.Rule {
+                    id: "azure-appcfg",
+                    keywords: Vec.new(),
+                    tags: Vec.new(),
+                    components: Vec.new(),
+                    validate_expr: "let r = azure.validateAppConfig(\"https://mycfg.azconfig.io\", finding.captures.id, finding.secret); r.status == 200 ? {\"result\": \"valid\", \"reason\": \"appcfg active\"} : r.status == 401 ? {\"result\": \"invalid\", \"reason\": \"denied\"} : validate.unknown(r)",
+                },
+                bl_types.Rule {
+                    id: "azure-sb",
+                    keywords: Vec.new(),
+                    tags: Vec.new(),
+                    components: Vec.new(),
+                    validate_expr: "let r = azure.validateServiceBusSAS(finding.secret); r.status == 200 ? {\"result\": \"valid\", \"reason\": \"sb active\"} : r.status == 401 ? {\"result\": \"invalid\", \"reason\": \"denied\"} : validate.unknown(r)",
+                },
+            ],
+        }
+
+        let opts = RuntimeOptions.default()
+        opts.sts_endpoint = "${base_url}/aws/sts"
+        opts.gcp_token_endpoint = "${base_url}/gcp/token"
+        opts.azure_storage_endpoint = "${base_url}/azure/storage?comp=list"
+        opts.azure_token_endpoint = "${base_url}/azure/sp"
+        opts.azure_app_config_endpoint = "${base_url}/azure/appcfg?api-version=1.0"
+        opts.azure_service_bus_endpoint = "${base_url}/azure/sb"
+
+        let analyzer = Analyzer.new(cfg, opts)?
+        defer analyzer.close()
+
+        // 1. AWS SigV4 valid + analysis
+        let aws_comps: Map<str, CredentialComponentInput> = Map.new()
+        aws_comps.insert("aws-access-token", CredentialComponentInput { secret: "AKIAVALID00000000001" })
+        let aws_rep = analyzer.analyze_credential(CredentialInput {
+            rule_id: "aws-secret",
+            secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            components: move aws_comps,
+        })?
+        assert "${aws_rep.analysis.status}:${aws_rep.analysis.status_reason}" == "valid:AWS active"
+        if aws_rep.analysis.identity is .Some(id) {
+            assert id.id == "AIDAEXAMPLE123"
+            assert id.username == "alice"
+        } else { assert false }
+
+        // AWS SigV4 invalid (403 XML ErrorResponse)
+        let aws_bad_comps: Map<str, CredentialComponentInput> = Map.new()
+        aws_bad_comps.insert("aws-access-token", CredentialComponentInput { secret: "AKIABAD0000000000000" })
+        let aws_bad = analyzer.validate_credential(CredentialInput {
+            rule_id: "aws-secret",
+            secret: "badsecret",
+            components: move aws_bad_comps,
+        })?
+        assert aws_bad.analysis.status == "invalid"
+        assert aws_bad.analysis.status_reason == "InvalidClientTokenId"
+
+        // 2. GCP service_account (real RS256 PKCS#1 v1.5 JWT signed by our pure-Blood Montgomery CRT engine!)
+        let escaped_pem = test_rsa_pem().replace("\n", "\\n")
+        let sa_json = "{\"type\":\"service_account\",\"project_id\":\"demo-proj\",\"client_email\":\"svc@demo-proj.iam.gserviceaccount.com\",\"private_key\":\"${escaped_pem}\"}"
+        let gcp_sa = analyzer.validate_credential(CredentialInput { rule_id: "gcp-cred", secret: sa_json })?
+        assert gcp_sa.analysis.status == "valid"
+
+        // GCP authorized_user
+        let au_json = "{\"type\":\"authorized_user\",\"client_id\":\"cid-1\",\"client_secret\":\"csec-1\",\"refresh_token\":\"1/good_refresh\"}"
+        let gcp_au = analyzer.validate_credential(CredentialInput { rule_id: "gcp-cred", secret: au_json })?
+        assert gcp_au.analysis.status == "valid"
+
+        // 3. Azure Storage (SharedKey HMAC-SHA256 + XML container list)
+        let az_st_caps: Map<str, str> = Map.new()
+        az_st_caps.insert("account", "acctgood")
+        let az_st = analyzer.validate_credential(CredentialInput {
+            rule_id: "azure-storage",
+            secret: "dGVzdC1henVyZS1zdG9yYWdlLWtleS0xMjM0NTY3ODkw",
+            captures: move az_st_caps,
+        })?
+        assert az_st.analysis.status == "valid"
+
+        // 4. Azure Service Principal
+        let az_sp_caps: Map<str, str> = Map.new()
+        az_sp_caps.insert("tenant", "contoso.onmicrosoft.com")
+        az_sp_caps.insert("client", "client-uuid-1")
+        let az_sp = analyzer.validate_credential(CredentialInput {
+            rule_id: "azure-sp",
+            secret: "sp_secret_good",
+            captures: move az_sp_caps,
+        })?
+        assert az_sp.analysis.status == "valid"
+
+        // 5. Azure App Config (HMAC-SHA256)
+        let az_ac_caps: Map<str, str> = Map.new()
+        az_ac_caps.insert("id", "cfg_good")
+        let az_ac = analyzer.validate_credential(CredentialInput {
+            rule_id: "azure-appcfg",
+            secret: "dGVzdC1henVyZS1hcHBjZmcta2V5LTEyMzQ1Njc4OTA=",
+            captures: move az_ac_caps,
+        })?
+        assert az_ac.analysis.status == "valid"
+
+        // 6. Azure Service Bus SAS
+        let az_sb = analyzer.validate_credential(CredentialInput {
+            rule_id: "azure-sb",
+            secret: "Endpoint=sb://demo.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=testkey12345=",
+        })?
+        assert az_sb.analysis.status == "valid"
+    }
+    }
+}

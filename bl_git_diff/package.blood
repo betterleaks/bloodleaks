@@ -1,0 +1,6 @@
+Package {
+    name: "bl_git_diff"
+    version: "0.1.0"
+    caps: []
+    deps: []
+}

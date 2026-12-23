@@ -1,0 +1,2167 @@
+namespace bloodleaks
+
+// ---------------------------------------------------------------------------
+// CLI Argument Parsing Tests
+// ---------------------------------------------------------------------------
+
+test "parse_cli_args handles exact benchreal command line" {
+    let args: Vec<str> = [
+        "--regex-engine=re2",
+        "--log-level=error",
+        "--no-color",
+        "fs",
+        "--silent",
+        "--exit-code=0",
+        "--validate=false",
+        "--analyze=false",
+        "--redact",
+        "--jsonl",
+        "--output=/tmp/out.jsonl",
+        "/path/to/repo",
+    ]
+    let parsed = parse_cli_args(args)?
+    assert parsed.command == CommandKind.Filesystem
+    assert parsed.regex_engine == "re2"
+    assert parsed.log_level == "error"
+    assert parsed.no_color == true
+    assert parsed.silent == true
+    assert parsed.exit_code == 0u8
+    assert parsed.validate == .Some(false)
+    assert parsed.analyze == .Some(false)
+    assert parsed.redact == 100u64
+    assert parsed.jsonl == true
+    assert parsed.output == "/tmp/out.jsonl"
+    assert parsed.positionals.len() == 1u64
+    assert parsed.positionals[0] == "/path/to/repo"
+}
+
+test "parse_cli_args routes flags before subcommand and expands shorthands" {
+    let args: Vec<str> = [
+        "-c", "custom.toml",
+        "--redact=50",
+        "-dr", "rule-a",
+        "-dr=rule-b,rule-c",
+        "-ir=rule-d",
+        "-j", "4",
+        "filesystem",
+        "--follow-symlinks",
+        "--max-archive-depth=3",
+        "--max-decode-depth", "2",
+        "--max-target-megabytes=10",
+        "--confidence=HIGH",
+        "--match-context", "2L",
+        "--allow-signature", "my:allow",
+        "-o", "report.json",
+        "dir1",
+        "dir2",
+    ]
+    let parsed = parse_cli_args(args)?
+    assert parsed.command == CommandKind.Filesystem
+    assert parsed.config_path == "custom.toml"
+    assert parsed.redact == 50u64
+    assert parsed.disable_rules.len() == 3u64
+    assert parsed.disable_rules[0] == "rule-a"
+    assert parsed.disable_rules[1] == "rule-b"
+    assert parsed.disable_rules[2] == "rule-c"
+    assert parsed.isolate_rules.len() == 1u64
+    assert parsed.isolate_rules[0] == "rule-d"
+    assert parsed.jobs == 4u64
+    assert parsed.follow_symlinks == true
+    assert parsed.max_archive_depth == 3u64
+    assert parsed.max_decode_depth == 2u64
+    assert parsed.max_target_megabytes == 10u64
+    assert parsed.confidence == "high"
+    assert parsed.match_context == "2L"
+    assert parsed.allow_signatures.len() == 1u64
+    assert parsed.allow_signatures[0] == "my:allow"
+    assert parsed.output == "report.json"
+    assert parsed.positionals.len() == 2u64
+    assert parsed.positionals[0] == "dir1"
+    assert parsed.positionals[1] == "dir2"
+}
+
+test "parse_cli_args respects double-dash delimiter and implicit auto" {
+    let a1: Vec<str> = ["--", "fs", "-dr"]
+    let p1 = parse_cli_args(a1)?
+    assert p1.command == CommandKind.Auto
+    assert p1.positionals.len() == 2u64
+    assert p1.positionals[0] == "fs"
+    assert p1.positionals[1] == "-dr"
+
+    let a2: Vec<str> = ["./some-dir"]
+    let p2 = parse_cli_args(a2)?
+    assert p2.command == CommandKind.Auto
+    assert p2.positionals.len() == 1u64
+    assert p2.positionals[0] == "./some-dir"
+
+    let a3: Vec<str> = []
+    let p3 = parse_cli_args(a3)?
+    assert p3.command == CommandKind.Help
+}
+
+test "parse_cli_args handles version and config subcommands" {
+    let p_ver = parse_cli_args(["version"])?
+    assert p_ver.command == CommandKind.Version
+
+    let p_vflag = parse_cli_args(["-V"])?
+    assert p_vflag.command == CommandKind.Version
+
+    let p_chk = parse_cli_args(["config", "check", "my.toml"])?
+    assert p_chk.command == CommandKind.ConfigCheck
+    assert p_chk.positionals.len() == 1u64
+    assert p_chk.positionals[0] == "my.toml"
+
+    let p_show = parse_cli_args(["config", "show", "ids"])?
+    assert p_show.command == CommandKind.ConfigShowIds
+
+    let p_show_path = parse_cli_args(["config", "show", "other.toml"])?
+    assert p_show_path.command == CommandKind.ConfigShowToml
+    assert p_show_path.positionals.len() == 1u64
+    assert p_show_path.positionals[0] == "other.toml"
+
+    let p_hash = parse_cli_args(["config", "hash", "--rule", "aws-access-token"])?
+    assert p_hash.command == CommandKind.ConfigHash
+    assert p_hash.hash_rule == "aws-access-token"
+}
+
+test "parse_cli_args rejects invalid options" {
+    let bad_redact: Result<CliArgs, CliParseError> = try parse_cli_args(["fs", "--redact=101", "."])
+    assert bad_redact.is_err()
+
+    let bad_engine: Result<CliArgs, CliParseError> = try parse_cli_args(["--regex-engine=pcre", "fs", "."])
+    assert bad_engine.is_err()
+
+    let bad_sigs: Result<CliArgs, CliParseError> = try parse_cli_args(["fs", "--no-allow-signatures", "--allow-signature=x", "."])
+    assert bad_sigs.is_err()
+
+    let bad_conf: Result<CliArgs, CliParseError> = try parse_cli_args(["fs", "--confidence=extreme", "."])
+    assert bad_conf.is_err()
+
+    let bad_ctx: Result<CliArgs, CliParseError> = try parse_cli_args(["fs", "--match-context=notawindow", "."])
+    assert bad_ctx.is_err()
+
+    let unknown: Result<CliArgs, CliParseError> = try parse_cli_args(["fs", "--does-not-exist", "."])
+    assert unknown.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Stream Boundary Chunking Tests
+// ---------------------------------------------------------------------------
+
+test "compute_chunks handles empty and small inputs" {
+    let empty: Vec<u8> = Vec.new()
+    let c0 = compute_chunks(empty.view_of(), 100u64, 25u64)
+    assert c0.len() == 0u64
+
+    let small: [u8] = "hello\nworld"
+    let c1 = compute_chunks(small, 100u64, 25u64)
+    assert c1.len() == 1u64
+    assert c1[0].start == 0u64
+    assert c1[0].end == 11u64
+    assert c1[0].start_line == 1u64
+    assert c1[0].start_column_offset == 0u64
+    assert c1[0].first_fragment == true
+}
+
+test "compute_chunks stops at existing double newline without peeking" {
+    // 10 bytes ending with \n\n followed by 10 more bytes
+    let data: [u8] = "abcdefgh\n\n0123456789"
+    let chunks = compute_chunks(data, 10u64, 25u64)
+    assert chunks.len() == 2u64
+    assert chunks[0].start == 0u64
+    assert chunks[0].end == 10u64
+    assert chunks[0].start_line == 1u64
+    assert chunks[0].start_column_offset == 0u64
+    assert chunks[0].first_fragment == true
+
+    assert chunks[1].start == 10u64
+    assert chunks[1].end == 20u64
+    assert chunks[1].start_line == 3u64
+    assert chunks[1].start_column_offset == 0u64
+    assert chunks[1].first_fragment == false
+}
+
+test "compute_chunks peeks to double newline ignoring spaces tabs and CR" {
+    // Initial 10 bytes: "aaaaaaaaaa", peek has "bb\n \t\r\nccc" -> boundary after second \n at index 17
+    let data: [u8] = "aaaaaaaaaabb\n \t\r\nccc"
+    let chunks = compute_chunks(data, 10u64, 25u64)
+    assert chunks.len() == 2u64
+    assert chunks[0].start == 0u64
+    assert chunks[0].end == 17u64
+    assert chunks[0].start_line == 1u64
+    assert chunks[0].start_column_offset == 0u64
+
+    assert chunks[1].start == 17u64
+    assert chunks[1].end == 20u64
+    assert chunks[1].start_line == 3u64
+    assert chunks[1].start_column_offset == 0u64
+    assert chunks[1].first_fragment == false
+}
+
+test "compute_chunks seeds lookahead strictly from final byte matching Go" {
+    // Initial 10 bytes end with "\n " (not two newlines; final byte is ' ', not '\n').
+    // Next byte is '\n', followed by "x\n\ny".
+    // Go seeds lookahead newlineCount=0 because final byte is ' ', so it skips the first '\n'
+    // and breaks after the '\n\n' at index 14!
+    let data: [u8] = "01234567\n \nx\n\ny"
+    let chunks = compute_chunks(data, 10u64, 25u64)
+    assert chunks.len() == 2u64
+    assert chunks[0].start == 0u64
+    assert chunks[0].end == 14u64
+    assert chunks[1].start == 14u64
+    assert chunks[1].end == 15u64
+    assert chunks[1].start_line == 5u64
+    assert chunks[1].start_column_offset == 0u64
+
+    // Conversely, when initial 10 bytes end with '\n', immediate '\n' completes the boundary at 11.
+    let data2: [u8] = "012345678\n\nabcd"
+    let chunks2 = compute_chunks(data2, 10u64, 25u64)
+    assert chunks2.len() == 2u64
+    assert chunks2[0].end == 11u64
+    assert chunks2[1].start == 11u64
+    assert chunks2[1].start_line == 3u64
+    assert chunks2[1].start_column_offset == 0u64
+}
+
+test "compute_chunks tracks StartLine and StartColumnOffset across long line splits" {
+    // Single 30-byte line with no newlines, buf_size=10, max_peek=5 -> chunks of 15 and 15
+    let single: [u8] = "0123456789abcdefghij0123456789"
+    let c = compute_chunks(single, 10u64, 5u64)
+    assert c.len() == 2u64
+    assert c[0].start == 0u64 && c[0].end == 15u64
+    assert c[0].start_line == 1u64 && c[0].start_column_offset == 0u64
+    assert c[1].start == 15u64 && c[1].end == 30u64
+    assert c[1].start_line == 1u64 && c[1].start_column_offset == 15u64
+
+    // Multi-line where chunk ends mid-line: "abc\ndefghijklmnop" (len 17), buf=6, peek=4 -> chunk 0 is "abc\ndefghi" (10 bytes, 1 newline at idx 3, 6 bytes after)
+    let multi: [u8] = "abc\ndefghijklmnop"
+    let cm = compute_chunks(multi, 6u64, 4u64)
+    assert cm.len() == 2u64
+    assert cm[0].start == 0u64 && cm[0].end == 10u64
+    assert cm[1].start == 10u64 && cm[1].end == 17u64
+    assert cm[1].start_line == 2u64
+    assert cm[1].start_column_offset == 6u64
+}
+
+// ---------------------------------------------------------------------------
+// Path Helpers & remove_nested_paths Tests
+// ---------------------------------------------------------------------------
+
+test "join_walk_path and clean_walk_root match Go filepath semantics" {
+    assert join_walk_path(".", "foo.txt") == "foo.txt"
+    assert join_walk_path("", "foo.txt") == "foo.txt"
+    assert join_walk_path("sub", "foo.txt") == "sub/foo.txt"
+    assert join_walk_path("/", "etc") == "/etc"
+    assert join_walk_path("/tmp/repo", "src") == "/tmp/repo/src"
+    assert clean_walk_root("./") == "."
+    assert clean_walk_root("./sub/dir/") == "sub/dir"
+    assert clean_walk_root("/a/b/") == "/a/b"
+}
+
+test "remove_nested_paths_with_cwd drops descendants and keeps siblings" {
+    let p1 = remove_nested_paths_with_cwd(["root", "root/sub", "root/sub/deep"], "/work")
+    assert p1.len() == 1u64
+    assert p1[0] == "root"
+
+    let p2 = remove_nested_paths_with_cwd(["root/sub", "root"], "/work")
+    assert p2.len() == 1u64
+    assert p2[0] == "root"
+
+    // Prefix sibling ("root" vs "root2") must NOT be dropped
+    let p3 = remove_nested_paths_with_cwd(["root", "root2"], "/work")
+    assert p3.len() == 2u64
+    assert p3[0] == "root"
+    assert p3[1] == "root2"
+
+    // Mixed relative and absolute overlapping paths
+    let p4 = remove_nested_paths_with_cwd(["/work/repo/sub", "repo"], "/work")
+    assert p4.len() == 1u64
+    assert p4[0] == "repo"
+
+    // Root "/" covers any absolute path
+    let p5 = remove_nested_paths_with_cwd(["/", "/etc/hosts"], "/work")
+    assert p5.len() == 1u64
+    assert p5[0] == "/"
+}
+
+// ---------------------------------------------------------------------------
+// Ignore-File Fingerprint Loader Tests
+// ---------------------------------------------------------------------------
+
+test "parse_fingerprint and parse_ignore_content match Go fingerprint semantics" {
+    let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    let lower = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    assert parse_fingerprint(upper)? == lower
+
+    let hmac_in = "hmac-sha256:ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    let hmac_want = "hmac-sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    assert parse_fingerprint(hmac_in)? == hmac_want
+
+    // Reject sha256: prefix, wrong length, bad hex
+    let bad_prefix: Result<str, IgnoreError> = try parse_fingerprint("sha256:$lower")
+    assert bad_prefix.is_err()
+    let bad_len: Result<str, IgnoreError> = try parse_fingerprint("deadbeef")
+    assert bad_len.is_err()
+    let bad_hex: Result<str, IgnoreError> = try parse_fingerprint("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+    assert bad_hex.is_err()
+
+    let content = "# comment line\n\n  $upper  \nbad-line-here\n$lower\n$hmac_in\n"
+    let loaded = parse_ignore_content(content)
+    // Deduplicates upper and lower into one plain entry + one hmac entry
+    assert loaded.hashes.len() == 2u64
+    assert loaded.hashes[0] == lower
+    assert loaded.hashes[1] == hmac_want
+    assert loaded.has_plain == true
+    assert loaded.has_hmac == true
+    assert loaded.diagnostics.len() == 1u64
+    assert loaded.diagnostics[0].line == 4u64
+
+    // Mixed plain+hmac must fail BOTH with and without HMAC key
+    let chk_no_key: Result<(), IgnoreError> = try validate_ignore_hmac_mode(loaded, false)
+    assert chk_no_key.is_err()
+    let chk_with_key: Result<(), IgnoreError> = try validate_ignore_hmac_mode(loaded, true)
+    assert chk_with_key.is_err()
+
+    let plain_only = parse_ignore_content("$lower\n")
+    validate_ignore_hmac_mode(plain_only, false)?
+    let plain_with_key: Result<(), IgnoreError> = try validate_ignore_hmac_mode(plain_only, true)
+    assert plain_with_key.is_err()
+
+    let hmac_only = parse_ignore_content("$hmac_in\n")
+    validate_ignore_hmac_mode(hmac_only, true)?
+    let hmac_without_key: Result<(), IgnoreError> = try validate_ignore_hmac_mode(hmac_only, false)
+    assert hmac_without_key.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// JSON, JSONL & Pretty Report Formatting Tests
+// ---------------------------------------------------------------------------
+
+priv fn sample_finding() -> bl_types.Finding {
+    let caps: Map<str, str> = Map.new()
+    caps.insert("token", "AKIAIOSFODNN7EXAMPLE")
+
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("resource", "fs.content")
+    attrs.insert("path", "should/be/stripped")
+    attrs.insert("fs.first_fragment", "true")
+    attrs.insert("git.message", "first line\nsecond line")
+
+    let comp_m = bl_types.Match.empty()
+    comp_m.full = "region=us-east-1"
+    comp_m.value = "us-east-1"
+
+    let comp = bl_types.ComponentFinding {
+        rule_id: "aws-region",
+        rule_hash: "",
+        optional: true,
+        match_info: move comp_m,
+        location: bl_types.Location { path: "app.env", start_line: 3u64, end_line: 3u64, start_column: 1u64, end_column: 16u64 },
+        encodings: Vec.new(),
+        decode_depth: 0u64,
+    }
+    let cset = bl_types.ComponentSet { components: [move comp] }
+
+    let m = bl_types.Match.empty()
+    m.full = "AWS_KEY=AKIAIOSFODNN7EXAMPLE"
+    m.value = "AKIAIOSFODNN7EXAMPLE"
+    m.entropy_str = "3.68"
+    m.fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    m.captures = move caps
+    m.line = "AWS_KEY=AKIAIOSFODNN7EXAMPLE"
+
+    bl_types.Finding {
+        rule_id: "aws-access-token",
+        rule_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        description: "AWS Access Key",
+        confidence: "high",
+        encodings: ["base64"],
+        decode_depth: 1u64,
+        match_info: move m,
+        attributes: move attrs,
+        location: bl_types.Location {
+            path: "app.env",
+            start_line: 2u64,
+            end_line: 2u64,
+            start_column: 9u64,
+            end_column: 28u64,
+        },
+        component_sets: [move cset],
+        component_sets_truncated: false,
+        tags: ["aws", "key"],
+    }
+}
+
+test "JSON and JSONL report serialization matches Betterleaks v2 schema" {
+    let f = sample_finding()
+    let meta = bl_types.ScanMetadata {
+        state: "complete",
+        error_msg: "",
+        source: bl_types.SourceMetadata {
+            source_type: "filesystem",
+            targets: ["/repo"],
+            files_scanned: 12u64,
+            files_skipped: 1u64,
+        },
+        started: "2026-12-23T04:00:00Z",
+        finished: "2026-12-23T04:00:01Z",
+        betterleaks_version: bl_types.VERSION,
+        config_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        bytes_scanned: 4096u64,
+        num_findings: 0u64,
+        confidence_counts: bl_types.ConfidenceCounts { high: 0u64, medium: 0u64, low: 0u64, none: 0u64, other: 0u64 },
+        severity_counts: bl_types.SeverityCounts { high: 0u64, medium: 0u64, unknown: 0u64, none: 0u64 },
+        status_counts: bl_types.StatusCounts { valid: 0u64, invalid: 0u64, revoked: 0u64, needs_validation: 0u64, unknown: 0u64, error: 0u64, none: 0u64 },
+    }
+    count_finding_into(mut meta, f)
+    assert meta.num_findings == 1u64
+    assert meta.confidence_counts.high == 1u64
+    assert meta.severity_counts.none == 1u64
+    assert meta.status_counts.none == 1u64
+
+    let findings: Vec<bl_types.Finding> = [move f]
+
+    // Verify JSON report parses cleanly with std.json.Cursor
+    let json_bytes = format_json_report(findings, meta)
+    let json_str = json_bytes.to_str()?
+    assert json_str.contains("\"entropy\":3.68")
+    assert !json_str.contains("\"entropy\":\"3.68\"")
+    assert !json_str.contains("fs.first_fragment")
+    assert json_str.contains("\"git.message\":\"first line...\"")
+
+    let cur = std.json.Cursor.new(json_bytes.view_of())
+    assert cur.field("schema_version")?.as_str()? == "1"
+    let scan_cur = cur.field("scan")?
+    assert scan_cur.field("state")?.as_str()? == "complete"
+    assert scan_cur.field("bytes_scanned")?.as_u64()? == 4096u64
+    assert scan_cur.field("num_findings")?.as_u64()? == 1u64
+    assert scan_cur.field("source")?.field("type")?.as_str()? == "filesystem"
+    assert scan_cur.field("source")?.field("metadata")?.field("fs.files_scanned")?.as_u64()? == 12u64
+    assert scan_cur.field("source")?.field("metadata")?.field("fs.files_skipped")?.as_u64()? == 1u64
+    assert scan_cur.field("confidence_counts")?.field("high")?.as_u64()? == 1u64
+
+    // Verify JSONL report has exact 2 lines: finding envelope + scan trailer
+    let jsonl_bytes = format_jsonl_report(findings, meta)
+    let jsonl_str = jsonl_bytes.to_str()?
+    let lines = jsonl_str.trim_end().split("\n")
+    assert lines.len() == 2u64
+
+    let line0 = std.json.Cursor.new(lines[0])
+    assert line0.field("schema_version")?.as_str()? == "1"
+    assert line0.field("finding")?.field("rule_id")?.as_str()? == "aws-access-token"
+    assert line0.field("finding")?.field("decode_depth")?.as_u64()? == 1u64
+    assert line0.field("finding")?.field("location")?.field("path")?.as_str()? == "app.env"
+    assert line0.field("finding")?.field("location")?.field("start_line")?.as_u64()? == 2u64
+    assert line0.field("finding")?.field("match")?.field("fingerprint")?.as_str()? == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    let line1 = std.json.Cursor.new(lines[1])
+    assert line1.field("schema_version")?.as_str()? == "1"
+    assert line1.field("scan")?.field("state")?.as_str()? == "complete"
+    assert line1.field("scan")?.field("num_findings")?.as_u64()? == 1u64
+
+    // Verify Pretty formatter (exact Go report.WritePretty plain & ANSI)
+    let plain_buf = std.bytes.Bytes.new()
+    format_pretty_finding_into(mut plain_buf, findings[0], true, 100u64)
+    let plain = plain_buf.to_str()?
+    assert plain.contains("┌─aws-access-token──○\n│\n")
+    assert plain.contains("│ 2 │ ")
+    assert plain.contains("AKIAIOSFODNN7EXAMPLE")
+    assert plain.contains("^^^^^^^^^^^^^^^^^^^^")
+    assert plain.contains("│   path ............ app.env\n")
+    assert plain.contains("│   confidence ...... HIGH\n")
+    assert plain.contains("│   encoding ........ base64\n")
+    assert !plain.contains("location ....")
+    assert !plain.contains("fingerprint ....")
+    assert !plain.contains("\x1b[")
+    assert plain.ends_with("└○\n\n\n")
+
+    let colored_buf = std.bytes.Bytes.new()
+    format_pretty_finding_into(mut colored_buf, findings[0], false, 100u64)
+    let colored = colored_buf.to_str()?
+    assert colored.contains("\x1b[1;38;2;239;68;68m")
+    assert colored.contains("┌─aws-access-token──○\n")
+}
+
+// ---------------------------------------------------------------------------
+// Parallel Filesystem Walker & End-to-End CLI Tests
+// ---------------------------------------------------------------------------
+
+test "parallel scan_filesystem walks dirs prunes prefilter respects max size and deduplicates symlink cycles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_walk_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let git_dir = tmp.join(".git")?
+        let sub_dir = tmp.join("src")?
+        let nm_dir = tmp.join("node_modules")?
+        std.sys.Fs.make_dir_all(git_dir)?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.make_dir_all(nm_dir)?
+
+        // Files:
+        // 1. .git/config (MUST be scanned — filesystem source does NOT skip .git)
+        // 2. src/a.txt (10 bytes)
+        // 3. src/empty.txt (0 bytes)
+        // 4. src/big.txt (500 bytes — skipped when max_file_size = 100)
+        // 5. node_modules/pkg.js (pruned by prefilter!)
+        std.sys.Fs.write(std.path.join(git_dir, "config"), std.bytes.of_str("gitcfg"))?
+        std.sys.Fs.write(std.path.join(sub_dir, "a.txt"), std.bytes.of_str("0123456789"))?
+        std.sys.Fs.write(std.path.join(sub_dir, "empty.txt"), Vec.new<u8>())?
+        let big_buf = std.bytes.Bytes.with_capacity(500u64)
+        for _ in 0u64..500u64 { big_buf.push_byte(65u8) }
+        std.sys.Fs.write(std.path.join(sub_dir, "big.txt"), std.bytes.Bytes.into_vec(move big_buf))?
+        std.sys.Fs.write(std.path.join(nm_dir, "pkg.js"), std.bytes.of_str("ignored"))?
+
+        // Symlink cycle: src/loop -> root, plus symlink to file
+        std.sys.Fs.symlink(root, std.path.join(sub_dir, "loop"))?
+        std.sys.Fs.symlink(std.path.join(sub_dir, "a.txt"), tmp.join("a_link.txt")?)?
+
+        let cfg = bl_types.Config {
+            title: "test",
+            description: "",
+            min_version: "",
+            prefilter_expr: "matchesAny(attributes[\"path\"], [`(?:^|/)node_modules(?:/.*)?$`])",
+            filter_expr: "",
+            rules: Vec.new(),
+            path: "",
+        }
+
+        // Run 1: follow_symlinks = false, max_file_size = 100
+        // Scanned: .git/config (6 bytes) + src/a.txt (10 bytes) = 2 files, 16 bytes
+        // Skipped: src/big.txt (1 skipped); empty.txt skipped silently when max_file_size > 0; node_modules pruned; symlinks skipped.
+        let s1 = bl_scan.Scanner.new(cfg, bl_types.ScanOptions.default())?
+        let pf1 = FsPrefilter.compile(cfg.prefilter_expr, Vec.new(), .None, "", "")?
+        let r1 = scan_filesystem(
+            [root.clone()],
+            move s1,
+            move pf1,
+            FsScanOptions { max_file_size: 100u64, max_archive_depth: 0u64, follow_symlinks: false, jobs: 4u64, log_level: LOG_ERROR },
+        )
+        assert r1.errors.is_empty()
+        assert r1.files_scanned == 2u64
+        assert r1.files_skipped == 1u64
+        assert r1.bytes_scanned == 16u64
+
+        // Run 2: follow_symlinks = true, max_file_size = 0
+        // Cycle src/loop -> root must terminate without infinite recursion!
+        // Scanned: .git/config (6) + src/a.txt (10) + src/empty.txt (0) + src/big.txt (500) + a_link.txt (10) = 5 files, 526 bytes!
+        let s2 = bl_scan.Scanner.new(cfg, bl_types.ScanOptions.default())?
+        let pf2 = FsPrefilter.compile(cfg.prefilter_expr, Vec.new(), .None, "", "")?
+        let r2 = scan_filesystem(
+            [root.clone()],
+            move s2,
+            move pf2,
+            FsScanOptions { max_file_size: 0u64, max_archive_depth: 0u64, follow_symlinks: true, jobs: 4u64, log_level: LOG_ERROR },
+        )
+        assert r2.errors.is_empty()
+        assert r2.files_scanned == 5u64
+        assert r2.files_skipped == 0u64
+        assert r2.bytes_scanned == 526u64
+    }
+}
+
+test "end-to-end CLI fs command produces valid JSONL report and respects exit codes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let scan_dir = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(scan_dir)?
+        std.sys.Fs.write(std.path.join(scan_dir, "hello.txt"), std.bytes.of_str("just ordinary text\n"))?
+
+        // Write report INSIDE scan_dir to verify auto-exclusion of output file!
+        let report_path = std.path.join(scan_dir, "out.jsonl")
+        let code = run_with_args([
+            "--regex-engine=re2",
+            "--log-level=error",
+            "--no-color",
+            "fs",
+            "--silent",
+            "--exit-code=0",
+            "--validate=false",
+            "--analyze=false",
+            "--redact",
+            "--jsonl",
+            "--output=$report_path",
+            scan_dir.clone(),
+        ])
+        assert code == EXIT_OK
+
+        let report_text = std.sys.Fs.read_text(report_path)?
+        let lines = report_text.trim_end().split("\n")
+        assert lines.len() == 1u64
+        let trailer = std.json.Cursor.new(lines[0])
+        assert trailer.field("schema_version")?.as_str()? == "1"
+        assert trailer.field("scan")?.field("state")?.as_str()? == "complete"
+        assert trailer.field("scan")?.field("bytes_scanned")?.as_u64()? == 19u64
+        assert trailer.field("scan")?.field("source")?.field("metadata")?.field("fs.files_scanned")?.as_u64()? == 1u64
+
+        // --validate=true succeeds on clean dir (no findings)
+        let val_code = run_with_args(["--log-level=error", "fs", "--silent", "--validate=true", scan_dir.clone()])
+        assert val_code == EXIT_OK
+
+        // --status without --validate/--analyze must return exit code 2
+        let st_code = run_with_args(["--log-level=error", "fs", "--silent", "--status=valid", scan_dir.clone()])
+        assert st_code == EXIT_ERROR
+
+        // Missing target must return exit code 2
+        let missing_code = run_with_args(["--log-level=error", "fs", "--silent", tmp.join("no_such_dir")?])
+        assert missing_code == EXIT_ERROR
+    }
+}
+
+test "end-to-end detection redaction ignore-file and config subcommands" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_detect_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_path = tmp.join("rules.toml")?
+        let cfg_toml = "title = \"test\"\n\n[[rules]]\nid = \"demo-tok\"\ndescription = \"Demo Token\"\nregex = \"DEMO_TOK_[A-Z0-9]{12}\"\nkeywords = [\"demo_tok_\"]\nconfidence = \"high\"\n"
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_toml))?
+
+        let repo_dir = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let tok1 = "DEMO_TOK_ABCDEF123456"
+        let tok2 = "DEMO_TOK_998877665544"
+        std.sys.Fs.write(
+            std.path.join(repo_dir, "secrets.txt"),
+            std.bytes.of_str("line1\nkey1=$tok1\nkey2=$tok2\n"),
+        )?
+
+        // 1. Scan with --redact and custom config: should detect both findings, exit 1, and redact values
+        let report1 = tmp.join("r1.jsonl")?
+        let code1 = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "--no-color",
+            "fs",
+            "--silent",
+            "--redact",
+            "--jsonl",
+            "--output=$report1",
+            repo_dir.clone(),
+        ])
+        assert code1 == EXIT_FINDINGS
+
+        let txt1 = std.sys.Fs.read_text(report1)?
+        let lines1 = txt1.trim_end().split("\n")
+        assert lines1.len() == 3u64
+        let f0 = std.json.Cursor.new(lines1[0]).field("finding")?
+        assert f0.field("rule_id")?.as_str()? == "demo-tok"
+        assert f0.field("match")?.field("value")?.as_str()? == "REDACTED"
+        let fp1 = bl_types.fingerprint_value(tok1, .None)
+        let fp2 = bl_types.fingerprint_value(tok2, .None)
+        let got_fp0 = f0.field("match")?.field("fingerprint")?.as_str()?
+        assert got_fp0 == fp1 || got_fp0 == fp2
+        let tr1 = std.json.Cursor.new(lines1[2]).field("scan")?
+        assert tr1.field("state")?.as_str()? == "complete"
+        assert tr1.field("num_findings")?.as_u64()? == 2u64
+        assert tr1.field("confidence_counts")?.field("high")?.as_u64()? == 2u64
+
+        // 2. Ignore tok1 via --ignore-file: only tok2 remains (1 finding)!
+        let ign_path = tmp.join(".betterleaksignore")?
+        std.sys.Fs.write(ign_path, std.bytes.of_str("# ignore first secret\n$fp1\n"))?
+        let report2 = tmp.join("r2.json")?
+        let code2 = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "fs",
+            "--silent",
+            "--ignore-file=$ign_path",
+            "--exit-code=0",
+            "-o", report2.clone(),
+            repo_dir.clone(),
+        ])
+        assert code2 == EXIT_OK
+        let txt2 = std.sys.Fs.read_text(report2)?
+        let cur2 = std.json.Cursor.new(txt2)
+        assert cur2.field("schema_version")?.as_str()? == "1"
+        assert cur2.field("scan")?.field("num_findings")?.as_u64()? == 1u64
+        assert txt2.contains(fp2)
+        assert !txt2.contains(fp1)
+
+        // 3. Config subcommands return EXIT_OK on valid custom config
+        assert run_with_args(["config", "check", cfg_path.clone()]) == EXIT_OK
+        assert run_with_args(["config", "hash", cfg_path.clone()]) == EXIT_OK
+        assert run_with_args(["config", "hash", "--rule", "demo-tok", cfg_path.clone()]) == EXIT_OK
+        assert run_with_args(["config", "hash", "--rule", "no-such-rule", cfg_path.clone()]) == EXIT_ERROR
+        assert run_with_args(["config", "show", "ids", cfg_path.clone()]) == EXIT_OK
+        assert run_with_args(["config", "show", cfg_path.clone()]) == EXIT_OK
+        assert run_with_args(["-c", cfg_path.clone(), "config", "path"]) == EXIT_OK
+        assert run_with_args(["version"]) == EXIT_OK
+    }
+}
+
+test "end-to-end gzip archive extraction and large mmap multi-chunk line tracking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_arch_mmap_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_path = tmp.join("rules.toml")?
+        let cfg_toml = "title = \"test\"\n\n[[rules]]\nid = \"demo-tok\"\ndescription = \"Demo Token\"\nregex = \"DEMO_TOK_[A-Z0-9]{12}\"\nkeywords = [\"demo_tok_\"]\nconfidence = \"high\"\n"
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_toml))?
+
+        // 1. Gzip archive containing a secret
+        let gz_dir = tmp.join("gz_repo")?
+        std.sys.Fs.make_dir_all(gz_dir)?
+        let gz_bytes = std.compress.gzip.compress("header\nsecret=DEMO_TOK_GZIP12345678\n")
+        std.sys.Fs.write(std.path.join(gz_dir, "payload.txt.gz"), gz_bytes)?
+
+        let gz_report = tmp.join("gz.jsonl")?
+        let gz_code = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "fs",
+            "--silent",
+            "--jsonl",
+            "--output=$gz_report",
+            gz_dir.clone(),
+        ])
+        assert gz_code == EXIT_FINDINGS
+        let gz_txt = std.sys.Fs.read_text(gz_report)?
+        let gz_lines = gz_txt.trim_end().split("\n")
+        assert gz_lines.len() == 2u64
+        let gz_f = std.json.Cursor.new(gz_lines[0]).field("finding")?
+        assert gz_f.field("rule_id")?.as_str()? == "demo-tok"
+        assert gz_f.field("location")?.field("start_line")?.as_u64()? == 2u64
+
+        // With --max-archive-depth=0, gzip is NOT decompressed, so 0 findings
+        let gz0_code = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "fs",
+            "--silent",
+            "--max-archive-depth=0",
+            gz_dir.clone(),
+        ])
+        assert gz0_code == EXIT_OK
+
+        // 2. Large file (> 100 KB, triggers mmap_ro_fd AND multi-chunk boundary split)
+        let big_dir = tmp.join("big_repo")?
+        std.sys.Fs.make_dir_all(big_dir)?
+        let big = std.bytes.Bytes.with_capacity(140000u64)
+        // 3000 lines of 40 bytes each ("012345678901234567890123456789012345678\n" = 40 bytes -> 120,000 bytes, 3000 newlines)
+        for _ in 0u64..3000u64 {
+            big.push_str("012345678901234567890123456789012345678\n")
+        }
+        // Line 3001: blank separator, Line 3002: secret at column 5 ("val=DEMO_TOK_MMAP98765432\n")
+        big.push_str("\nval=DEMO_TOK_MMAP98765432\n")
+        let total_big_len = big.len()
+        std.sys.Fs.write(std.path.join(big_dir, "big.txt"), std.bytes.Bytes.into_vec(move big))?
+
+        let big_report = tmp.join("big.jsonl")?
+        let big_code = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "fs",
+            "--silent",
+            "--jsonl",
+            "--output=$big_report",
+            big_dir.clone(),
+        ])
+        assert big_code == EXIT_FINDINGS
+        let big_txt = std.sys.Fs.read_text(big_report)?
+        let big_lines = big_txt.trim_end().split("\n")
+        assert big_lines.len() == 2u64
+        let big_f = std.json.Cursor.new(big_lines[0]).field("finding")?
+        assert big_f.field("rule_id")?.as_str()? == "demo-tok"
+        assert big_f.field("location")?.field("start_line")?.as_u64()? == 3002u64
+        assert big_f.field("location")?.field("start_column")?.as_u64()? == 5u64
+        let big_scan = std.json.Cursor.new(big_lines[1]).field("scan")?
+        assert big_scan.field("bytes_scanned")?.as_u64()? == total_big_len
+        assert big_scan.field("num_findings")?.as_u64()? == 1u64
+    }
+}
+
+test "streaming 256 KiB consume buffer matches compute_chunks across partial reads" {
+    // Build a ~380 KB payload covering LF/CRLF double-newlines, strict final-byte lookahead
+    // seeding, newline-free mid-line splits, and binary bytes.
+    let data_buf = std.bytes.Bytes.with_capacity(400000u64)
+    for _ in 0u64..2498u64 {
+        data_buf.push_str("012345678901234567890123456789012345678\n")
+    }
+    // End initial 100 KB near "\n \nx\n\n" to exercise strict final-byte seeding across refill.
+    data_buf.push_str("012345678901234567890123456789012345678901234567890123456789012345678901234567\n \nx\n\n")
+    // 140 KB newline-free run (exhausts 25 KB peek budget -> mid-line split).
+    for i in 0u64..140000u64 {
+        data_buf.push_byte(((i * 31u64 + 65u64) % 251u64).to_u8() | 0x40u8)
+    }
+    data_buf.push_str("\r\n \t \r\n")
+    for _ in 0u64..3500u64 {
+        data_buf.push_str("abcdefghijklmnopqrstuvwxyz0123456789abc\n")
+    }
+    let full = data_buf.view_of()
+    let want = compute_chunks(full, bl_types.CHUNK_BUFFER_SIZE, bl_types.CHUNK_MAX_PEEK_SIZE)
+    assert want.len() >= 3u64
+
+    let min_fill: u64 = bl_types.CHUNK_BUFFER_SIZE + bl_types.CHUNK_MAX_PEEK_SIZE
+    let steps: Vec<u64> = [137u64, 4096u64, 17777u64, 99999u64, 131072u64, 262144u64]
+    for step in steps {
+        let stream_buf = std.bytes.Bytes.with_capacity(262144u64)
+        let src_off: u64 = 0u64
+        let eof = false
+        let emitted_off: u64 = 0u64
+        let next_line: u64 = 1u64
+        let next_col_off: u64 = 0u64
+        let first_frag = true
+        let got: Vec<ChunkRange> = Vec.new()
+
+        loop {
+            while !eof && stream_buf.len() < min_fill {
+                if src_off >= full.len {
+                    eof = true
+                } else {
+                    let spare = stream_buf.cap() - stream_buf.len()
+                    let avail = full.len - src_off
+                    let take0 = if avail < step { avail } else { step }
+                    let take = if take0 < spare { take0 } else { spare }
+                    stream_buf.push_bytes(full[src_off..src_off + take])
+                    src_off += take
+                }
+            }
+            // Buffer must never reallocate beyond its 256 KiB cap during streaming.
+            assert stream_buf.cap() == 262144u64
+            let buf_len = stream_buf.len()
+            if buf_len == 0u64 {
+                break
+            }
+            let chunk_len = next_chunk_end(
+                stream_buf.view_of(),
+                0u64,
+                bl_types.CHUNK_BUFFER_SIZE,
+                bl_types.CHUNK_MAX_PEEK_SIZE,
+            )
+            got.push(ChunkRange {
+                start: emitted_off,
+                end: emitted_off + chunk_len,
+                start_line: next_line,
+                start_column_offset: next_col_off,
+                first_fragment: first_frag,
+            })
+            let has_more = chunk_len < buf_len || !eof
+            if has_more {
+                advance_chunk_cursor(stream_buf.view_of()[0u64..chunk_len], mut next_line, mut next_col_off)
+            }
+            first_frag = false
+            emitted_off += chunk_len
+            stream_buf.consume(chunk_len)
+        }
+
+        assert emitted_off == full.len
+        assert got.len() == want.len()
+        for i in 0u64..want.len() {
+            assert got[i] == want[i]
+        }
+    }
+}
+
+priv struct ParsedFindingCoord {
+    rule_id: str,
+    start_line: u64,
+    end_line: u64,
+    start_col: u64,
+    end_col: u64,
+    fingerprint: str,
+}
+
+priv fn parse_jsonl_coords(jsonl_text: str) -> (Vec<ParsedFindingCoord>, u64, u64, u64) fails { std.json.Bad } {
+    let lines = jsonl_text.trim_end().split("\n")
+    let coords: Vec<ParsedFindingCoord> = Vec.new()
+    let n = lines.len()
+    for i in 0u64..n - 1u64 {
+        let f = std.json.Cursor.new(lines[i]).field("finding")?
+        let loc = f.field("location")?
+        coords.push(ParsedFindingCoord {
+            rule_id: f.field("rule_id")?.as_str()?,
+            start_line: loc.field("start_line")?.as_u64()?,
+            end_line: loc.field("end_line")?.as_u64()?,
+            start_col: loc.field("start_column")?.as_u64()?,
+            end_col: loc.field("end_column")?.as_u64()?,
+            fingerprint: f.field("match")?.field("fingerprint")?.as_str()?,
+        })
+    }
+    coords.sort_by(|a: ParsedFindingCoord, b: ParsedFindingCoord| -> std.Ordering {
+        if a.start_line < b.start_line {
+            std.Ordering.Less
+        } else if a.start_line > b.start_line {
+            std.Ordering.Greater
+        } else if a.start_col < b.start_col {
+            std.Ordering.Less
+        } else if a.start_col > b.start_col {
+            std.Ordering.Greater
+        } else {
+            a.fingerprint.cmp(b.fingerprint)
+        }
+    })
+    let scan = std.json.Cursor.new(lines[n - 1u64]).field("scan")?
+    let bytes_scanned = scan.field("bytes_scanned")?.as_u64()?
+    let files_scanned = scan.field("source")?.field("metadata")?.field("fs.files_scanned")?.as_u64()?
+    let num_findings = scan.field("num_findings")?.as_u64()?
+    (move coords, bytes_scanned, files_scanned, num_findings)
+}
+
+test "large multi-chunk file >300 KB matches exact line column byte parity under jobs=1 and jobs=4" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_fanout_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_path = tmp.join("rules.toml")?
+        let cfg_toml = "title = \"test\"\n\n[[rules]]\nid = \"demo-tok\"\ndescription = \"Demo Token\"\nregex = \"DEMO_TOK_[A-Z0-9]{12}\"\nkeywords = [\"demo_tok_\"]\nconfidence = \"high\"\n"
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_toml))?
+
+        let repo_dir = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let tok_head = "DEMO_TOK_HEAD00000001"
+        let tok_peek = "DEMO_TOK_PEEK12345678"
+        let tok_long1 = "DEMO_TOK_LONG11111111"
+        let tok_long2 = "DEMO_TOK_LONG22222222"
+        let tok_tail = "DEMO_TOK_TAIL99999999"
+
+        let buf = std.bytes.Bytes.with_capacity(360000u64)
+        // Line 1 & Line 2 (col 5): inside Chunk 1
+        buf.push_str("hdr\n")
+        buf.push_str("val=$tok_head\n")
+        // Lines 3..2502: 2500 lines x 40 bytes = 100,000 bytes (pushes past 100 KB)
+        for _ in 0u64..2500u64 {
+            buf.push_str("012345678901234567890123456789012345678\n")
+        }
+        // Line 2503 (col 7): inside 25 KB lookahead peek window, followed by blank Line 2504 (\n\n)
+        buf.push_str("peek1=$tok_peek\n\n")
+        // Line 2505: >128 KB single line forcing a mid-line chunk split at 125,000 bytes!
+        // tok_long1 at col 11 (Chunk 2); tok_long2 at col 10 + 21 + 128000 + 1 = 128032 (Chunk 3)!
+        buf.push_str("0123456789$tok_long1")
+        for _ in 0u64..128000u64 {
+            buf.push_byte(97u8)
+        }
+        buf.push_str("$tok_long2\n\n")
+        // Line 2506 is blank; Lines 2507..5506: 3000 lines x 40 bytes = 120,000 bytes
+        for _ in 0u64..3000u64 {
+            buf.push_str("012345678901234567890123456789012345678\n")
+        }
+        // Line 5507 is blank (\n\n closes Chunk 3); Line 5508 (col 6) is in Chunk 4!
+        buf.push_str("\ntail=$tok_tail\n")
+
+        let total_len = buf.len()
+        assert total_len > 300000u64
+        let chunks = compute_chunks(buf.view_of(), bl_types.CHUNK_BUFFER_SIZE, bl_types.CHUNK_MAX_PEEK_SIZE)
+        assert chunks.len() == 4u64
+        std.sys.Fs.write(std.path.join(repo_dir, "huge.txt"), std.bytes.Bytes.into_vec(move buf))?
+
+        let rep1 = tmp.join("j1.jsonl")?
+        let code1 = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "-j", "1",
+            "fs",
+            "--silent",
+            "--jsonl",
+            "--output=$rep1",
+            repo_dir.clone(),
+        ])
+        assert code1 == EXIT_FINDINGS
+
+        let rep4 = tmp.join("j4.jsonl")?
+        let code4 = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "-j", "4",
+            "fs",
+            "--silent",
+            "--jsonl",
+            "--output=$rep4",
+            repo_dir.clone(),
+        ])
+        assert code4 == EXIT_FINDINGS
+
+        let (c1, bytes1, files1, nf1) = parse_jsonl_coords(std.sys.Fs.read_text(rep1)?)?
+        let (c4, bytes4, files4, nf4) = parse_jsonl_coords(std.sys.Fs.read_text(rep4)?)?
+
+        assert bytes1 == total_len && bytes4 == total_len
+        assert files1 == 1u64 && files4 == 1u64
+        assert nf1 == 5u64 && nf4 == 5u64
+        assert c1.len() == 5u64 && c4.len() == 5u64
+
+        let want_lines: Vec<u64> = [2u64, 2503u64, 2505u64, 2505u64, 5508u64]
+        let want_cols: Vec<u64> = [5u64, 7u64, 11u64, 128032u64, 6u64]
+        let want_fps: Vec<str> = [
+            bl_types.fingerprint_value(tok_head, .None),
+            bl_types.fingerprint_value(tok_peek, .None),
+            bl_types.fingerprint_value(tok_long1, .None),
+            bl_types.fingerprint_value(tok_long2, .None),
+            bl_types.fingerprint_value(tok_tail, .None),
+        ]
+
+        for i in 0u64..5u64 {
+            assert c1[i].rule_id == "demo-tok" && c4[i].rule_id == "demo-tok"
+            assert c1[i].start_line == want_lines[i] && c4[i].start_line == want_lines[i]
+            assert c1[i].end_line == want_lines[i] && c4[i].end_line == want_lines[i]
+            assert c1[i].start_col == want_cols[i] && c4[i].start_col == want_cols[i]
+            assert c1[i].end_col == c4[i].end_col
+            assert c1[i].fingerprint == want_fps[i] && c4[i].fingerprint == want_fps[i]
+        }
+    }
+}
+
+test "large plain file with zlib-like magic and large decompressed archive fan-out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_zlib_fp_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_path = tmp.join("rules.toml")?
+        let cfg_toml = "title = \"test\"\n\n[[rules]]\nid = \"demo-tok\"\ndescription = \"Demo Token\"\nregex = \"DEMO_TOK_[A-Z0-9]{12}\"\nkeywords = [\"demo_tok_\"]\nconfidence = \"high\"\n"
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_toml))?
+
+        // 1. Plain >220 KB file starting with "HK" (valid 2-byte zlib RFC 1950 header!)
+        let plain_dir = tmp.join("plain_hk")?
+        std.sys.Fs.make_dir_all(plain_dir)?
+        let hk_buf = std.bytes.Bytes.with_capacity(230000u64)
+        hk_buf.push_str("HK_plain_header_not_zlib\n")
+        for _ in 0u64..5500u64 {
+            hk_buf.push_str("012345678901234567890123456789012345678\n")
+        }
+        hk_buf.push_str("\nkey=DEMO_TOK_HKPLAIN12345\n")
+        let hk_len = hk_buf.len()
+        std.sys.Fs.write(std.path.join(plain_dir, "hk.txt"), std.bytes.Bytes.into_vec(move hk_buf))?
+
+        let hk_rep = tmp.join("hk.jsonl")?
+        let hk_code = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "-j", "4",
+            "fs",
+            "--silent",
+            "--jsonl",
+            "--output=$hk_rep",
+            plain_dir.clone(),
+        ])
+        assert hk_code == EXIT_FINDINGS
+        let (hk_c, hk_bytes, hk_files, hk_nf) = parse_jsonl_coords(std.sys.Fs.read_text(hk_rep)?)?
+        assert hk_bytes == hk_len
+        assert hk_files == 1u64
+        assert hk_nf == 1u64
+        assert hk_c[0].start_line == 5503u64
+        assert hk_c[0].start_col == 5u64
+
+        // 2. Small gzip file that decompresses to >250 KB (triggers fan-out of extracted inner bytes)
+        let gz_dir = tmp.join("gz_big")?
+        std.sys.Fs.make_dir_all(gz_dir)?
+        let inner = std.bytes.Bytes.with_capacity(260000u64)
+        inner.push_str("a=DEMO_TOK_INNER0000001\n")
+        for _ in 0u64..6250u64 {
+            inner.push_str("012345678901234567890123456789012345678\n")
+        }
+        inner.push_str("\nb=DEMO_TOK_INNER0000002\n")
+        let inner_len = inner.len()
+        let gz_data = std.compress.gzip.compress(inner.view_of())
+        std.sys.Fs.write(std.path.join(gz_dir, "big_inner.txt.gz"), gz_data)?
+
+        let gz_rep = tmp.join("gz_big.jsonl")?
+        let gz_code = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "-j", "4",
+            "fs",
+            "--silent",
+            "--jsonl",
+            "--output=$gz_rep",
+            gz_dir.clone(),
+        ])
+        assert gz_code == EXIT_FINDINGS
+        let (gz_c, gz_bytes, gz_files, gz_nf) = parse_jsonl_coords(std.sys.Fs.read_text(gz_rep)?)?
+        assert gz_bytes == inner_len
+        assert gz_files == 1u64
+        assert gz_nf == 2u64
+        assert gz_c[0].start_line == 1u64 && gz_c[0].start_col == 3u64
+        assert gz_c[1].start_line == 6253u64 && gz_c[1].start_col == 3u64
+
+        // 3. Large (>270 KiB on disk) incompressible gzip archive (exercises process_large_file
+        //    archive detection + read_fd_all beyond 256 KiB + buffer cap shrink + extraction).
+        let big_gz_dir = tmp.join("big_gz_disk")?
+        std.sys.Fs.make_dir_all(big_gz_dir)?
+        let raw_incomp = std.bytes.Bytes.with_capacity(280000u64)
+        let seed: u64 = 0x123456789abcdef1u64
+        for _ in 0u64..275000u64 {
+            seed = seed ^ (seed << 13u64)
+            seed = seed ^ (seed >> 7u64)
+            seed = seed ^ (seed << 17u64)
+            let b: u8 = (seed & 0xffu64).to_u8()
+            // Avoid accidental '\n' (10) so line number at the end is deterministic (line 2).
+            raw_incomp.push_byte(if b == 10u8 { 11u8 } else { b })
+        }
+        raw_incomp.push_str("\nsec=DEMO_TOK_BIGGZARCHIVE\n")
+        let raw_incomp_len = raw_incomp.len()
+        let big_gz_bytes = std.compress.gzip.compress(raw_incomp.view_of())
+        assert big_gz_bytes.len() > 262144u64
+        std.sys.Fs.write(std.path.join(big_gz_dir, "archive.bin.gz"), big_gz_bytes)?
+
+        let big_gz_rep = tmp.join("big_gz.jsonl")?
+        let big_gz_code = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "-j", "2",
+            "fs",
+            "--silent",
+            "--jsonl",
+            "--output=$big_gz_rep",
+            big_gz_dir.clone(),
+        ])
+        assert big_gz_code == EXIT_FINDINGS
+        let (bg_c, bg_bytes, bg_files, bg_nf) = parse_jsonl_coords(std.sys.Fs.read_text(big_gz_rep)?)?
+        assert bg_bytes == raw_incomp_len
+        assert bg_files == 1u64
+        assert bg_nf == 1u64
+        assert bg_c[0].start_line == 2u64
+        assert bg_c[0].start_col == 5u64
+        assert bg_c[0].fingerprint == bl_types.fingerprint_value("DEMO_TOK_BIGGZARCHIVE", .None)
+    }
+}
+
+test "self-throttling chunk fan-out handles >1.2 MB file under small inflight cap (jobs=2)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_throttle_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_path = tmp.join("rules.toml")?
+        let cfg_toml = "title = \"test\"\n\n[[rules]]\nid = \"demo-tok\"\ndescription = \"Demo Token\"\nregex = \"DEMO_TOK_[A-Z0-9]{12}\"\nkeywords = [\"demo_tok_\"]\nconfidence = \"high\"\n"
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_toml))?
+
+        let repo_dir = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        // 12 blocks x ~105 KB = ~1.26 MB (>10 chunks -> exceeds max_inflight=4 at jobs=2!)
+        let buf = std.bytes.Bytes.with_capacity(1300000u64)
+        for blk in 0u64..12u64 {
+            let tag = if blk < 10u64 { "0${blk}" } else { "${blk}" }
+            buf.push_str("k=DEMO_TOK_BLK${tag}ABCDEFG\n")
+            for _ in 0u64..2600u64 {
+                buf.push_str("012345678901234567890123456789012345678\n")
+            }
+            buf.push_str("\n")
+        }
+        let total_len = buf.len()
+        assert total_len > 1200000u64
+        std.sys.Fs.write(std.path.join(repo_dir, "mega.txt"), std.bytes.Bytes.into_vec(move buf))?
+
+        let rep1 = tmp.join("m1.jsonl")?
+        let rep2 = tmp.join("m2.jsonl")?
+        assert run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "-j", "1",
+            "fs",
+            "--silent",
+            "--jsonl",
+            "--output=$rep1",
+            repo_dir.clone(),
+        ]) == EXIT_FINDINGS
+        assert run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "-j", "2",
+            "fs",
+            "--silent",
+            "--jsonl",
+            "--output=$rep2",
+            repo_dir.clone(),
+        ]) == EXIT_FINDINGS
+
+        let (c1, b1, f1, n1) = parse_jsonl_coords(std.sys.Fs.read_text(rep1)?)?
+        let (c2, b2, f2, n2) = parse_jsonl_coords(std.sys.Fs.read_text(rep2)?)?
+        assert b1 == total_len && b2 == total_len
+        assert f1 == 1u64 && f2 == 1u64
+        assert n1 == 12u64 && n2 == 12u64
+        for i in 0u64..12u64 {
+            assert c1[i].start_line == c2[i].start_line
+            assert c1[i].start_col == c2[i].start_col
+            assert c1[i].fingerprint == c2[i].fingerprint
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Git CLI Parsing, Time Flag, Commit List & Git Metadata Tests
+// ---------------------------------------------------------------------------
+
+test "parse_cli_args handles git subcommand with benchreal and git-specific flags" {
+    let bench_args: Vec<str> = [
+        "--regex-engine=re2",
+        "--log-level=error",
+        "--no-color",
+        "git",
+        "--silent",
+        "--exit-code=0",
+        "--validate=false",
+        "--analyze=false",
+        "--redact",
+        "--jsonl",
+        "--output=/tmp/out.jsonl",
+        "--jobs=4",
+        "/repo",
+    ]
+    let p_bench = parse_cli_args(bench_args)?
+    assert p_bench.command == CommandKind.Git
+    assert p_bench.regex_engine == "re2"
+    assert p_bench.log_level == "error"
+    assert p_bench.no_color == true
+    assert p_bench.silent == true
+    assert p_bench.exit_code == 0u8
+    assert p_bench.validate == .Some(false)
+    assert p_bench.analyze == .Some(false)
+    assert p_bench.redact == 100u64
+    assert p_bench.jsonl == true
+    assert p_bench.output == "/tmp/out.jsonl"
+    assert p_bench.jobs == 4u64
+    assert p_bench.git_max_blob_mib == 64u64
+    assert p_bench.max_archive_depth == bl_types.DEFAULT_ARCHIVE_DEPTH
+    assert p_bench.positionals.len() == 1u64
+    assert p_bench.positionals[0] == "/repo"
+
+    let git_args: Vec<str> = [
+        "git",
+        "--revision=main..HEAD",
+        "--max-commits", "250",
+        "--since=2021-10-01",
+        "--until", "2021-10-12T15:00:50+02:00",
+        "--author=Alice.*",
+        "--committer", "Bob <bob@example.test>",
+        "--platform=GitLab",
+        "--include=commit-messages,merges",
+        "--include", "notes",
+        "--exclude=tag-messages",
+        "--git-max-blob-mib=128",
+        "--allow-external-objects",
+        "--max-archive-depth=4",
+        "/path/to/gitrepo",
+    ]
+    let p_git = parse_cli_args(git_args)?
+    assert p_git.command == CommandKind.Git
+    assert p_git.git_revision == "main..HEAD"
+    assert p_git.git_max_commits == 250u64
+    assert p_git.git_since == "2021-10-01"
+    assert p_git.git_until == "2021-10-12T15:00:50+02:00"
+    assert p_git.git_author == "Alice.*"
+    assert p_git.git_committer == "Bob <bob@example.test>"
+    assert p_git.git_platform == "gitlab"
+    assert p_git.git_include.len() == 3u64
+    assert p_git.git_include[0] == "commit-messages"
+    assert p_git.git_include[1] == "merges"
+    assert p_git.git_include[2] == "notes"
+    assert p_git.git_exclude.len() == 1u64
+    assert p_git.git_exclude[0] == "tag-messages"
+    assert p_git.git_max_blob_mib == 128u64
+    assert p_git.git_allow_external_objects == true
+    assert p_git.max_archive_depth == 4u64
+    assert p_git.positionals.len() == 1u64
+    assert p_git.positionals[0] == "/path/to/gitrepo"
+
+    let p_ext_false = parse_cli_args(["git", "--allow-external-objects=false", "--commit-list-file=-", "."])?
+    assert p_ext_false.command == CommandKind.Git
+    assert p_ext_false.git_allow_external_objects == false
+    assert p_ext_false.git_commit_list_file == "-"
+}
+
+test "parse_cli_args rejects invalid git flags and combinations" {
+    let bad_blob0: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--git-max-blob-mib=0", "."])
+    assert bad_blob0.is_err()
+
+    let bad_blob_hi: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--git-max-blob-mib=4097", "."])
+    assert bad_blob_hi.is_err()
+
+    let bad_plat: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--platform=svn", "."])
+    assert bad_plat.is_err()
+
+    let bad_cl_rev: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--commit-list-file=commits.txt", "--revision=HEAD", "."])
+    assert bad_cl_rev.is_err()
+
+    let bad_sym: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--revision=main...side", "."])
+    assert bad_sym.is_err()
+
+    let bad_order: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--since=2024-02-02", "--until=2024-02-01", "."])
+    assert bad_order.is_err()
+
+    let bad_date: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--since=yesterday", "."])
+    assert bad_date.is_err()
+
+    let bad_author: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--author=[unclosed", "."])
+    assert bad_author.is_err()
+
+    let bad_empty_res: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--exclude=history", "."])
+    assert bad_empty_res.is_err()
+
+    let bad_conflict: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--include=notes", "--exclude=notes", "."])
+    assert bad_conflict.is_err()
+
+    let bad_cl_reflogs: Result<CliArgs, CliParseError> = try parse_cli_args(["git", "--commit-list-file=-", "--include=reflogs", "."])
+    assert bad_cl_reflogs.is_err()
+}
+
+test "parse_git_time_flag handles RFC3339 offsets fractional seconds and YYYY-MM-DD" {
+    // 2021-10-12T13:00:50Z == 1634043650
+    assert parse_git_time_flag("2021-10-12T13:00:50Z", false)? == 1634043650i64
+    assert parse_git_time_flag("2021-10-12T13:00:50Z", true)? == 1634043650i64
+    assert parse_git_time_flag("2021-10-12T15:00:50+02:00", false)? == 1634043650i64
+    assert parse_git_time_flag("2021-10-12T08:00:50-05:00", true)? == 1634043650i64
+    assert parse_git_time_flag("2021-10-12T13:00:50.987654321Z", false)? == 1634043650i64
+
+    // Date-only YYYY-MM-DD: UTC midnight for since, +86399s (23:59:59 UTC) for until
+    assert parse_git_time_flag("2021-10-12", false)? == 1633996800i64
+    assert parse_git_time_flag("2021-10-12", true)? == 1634083199i64
+    assert parse_git_time_flag("1970-01-01", false)? == 0i64
+    assert parse_git_time_flag("1970-01-01", true)? == 86399i64
+    assert parse_git_time_flag("1969-12-31T23:59:59Z", false)? == -1i64
+
+    // Leap year boundary checks
+    assert parse_git_time_flag("2000-02-29", false)? == 951782400i64
+    assert parse_git_time_flag("2024-02-29", false)? == 1709164800i64
+    let bad_leap1: Result<i64, CliParseError> = try parse_git_time_flag("2023-02-29", false)
+    assert bad_leap1.is_err()
+    let bad_leap2: Result<i64, CliParseError> = try parse_git_time_flag("1900-02-29", false)
+    assert bad_leap2.is_err()
+    let bad_frac: Result<i64, CliParseError> = try parse_git_time_flag("2021-10-12T13:00:50.Z", false)
+    assert bad_frac.is_err()
+    let bad_notz: Result<i64, CliParseError> = try parse_git_time_flag("2021-10-12T13:00:50", false)
+    assert bad_notz.is_err()
+    let bad_txt: Result<i64, CliParseError> = try parse_git_time_flag("yesterday", false)
+    assert bad_txt.is_err()
+}
+
+test "parse_commit_list_bytes and read_commit_list_file trim deduplicate and validate" {
+    let sha1 = "0123456789abcdef0123456789abcdef01234567"
+    let sha1_upper = "0123456789ABCDEF0123456789ABCDEF01234567"
+    let sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    let raw = "\r\n  $sha1  \r\n\n$sha1_upper\n  \t \n$sha256\n"
+    let commits = parse_commit_list_bytes(raw, 1024u64)?
+    assert commits.len() == 2u64
+    assert commits[0] == sha1
+    assert commits[1] == sha256
+
+    // Empty / blank input selects 0 commits without error
+    let empty = parse_commit_list_bytes("  \r\n\t\n", 1024u64)?
+    assert empty.is_empty()
+
+    // Invalid short hash rejected
+    let bad_id: Result<Vec<str>, CliParseError> = try parse_commit_list_bytes("abc1234\n", 1024u64)
+    assert bad_id.is_err()
+
+    // Over byte limit rejected
+    let over_lim: Result<Vec<str>, CliParseError> = try parse_commit_list_bytes(raw, 10u64)
+    assert over_lim.is_err()
+
+    // Reading from disk via read_commit_list_file
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_cl_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cl_path = tmp.join("commits.txt")?
+        std.sys.Fs.write(cl_path, std.bytes.of_str(raw))?
+        let from_file = read_commit_list_file(cl_path)?
+        assert from_file.len() == 2u64
+        assert from_file[0] == sha1
+        assert from_file[1] == sha256
+
+        let missing: Result<Vec<str>, CliParseError> = try read_commit_list_file(tmp.join("missing.txt")?)
+        assert missing.is_err()
+    }
+}
+
+priv fn git_scan_meta(
+    commits_scanned: u64,
+    partial_clone: bool,
+    shallow: bool,
+    skipped_content: u64,
+) -> bl_types.ScanMetadata {
+    bl_types.ScanMetadata {
+        state: "complete",
+        error_msg: "",
+        source: bl_types.SourceMetadata {
+            source_type: "git",
+            targets: ["/repo"],
+            files_scanned: 0u64,
+            files_skipped: 0u64,
+            commits_scanned,
+            skipped_content,
+            partial_clone,
+            shallow,
+        },
+        started: "2026-12-23T04:00:00Z",
+        finished: "2026-12-23T04:00:01Z",
+        betterleaks_version: bl_types.VERSION,
+        config_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        bytes_scanned: 1024u64,
+        num_findings: 0u64,
+        confidence_counts: bl_types.ConfidenceCounts { high: 0u64, medium: 0u64, low: 0u64, none: 0u64, other: 0u64 },
+        severity_counts: bl_types.SeverityCounts { high: 0u64, medium: 0u64, unknown: 0u64, none: 0u64 },
+        status_counts: bl_types.StatusCounts { valid: 0u64, invalid: 0u64, revoked: 0u64, needs_validation: 0u64, unknown: 0u64, error: 0u64, none: 0u64 },
+    }
+}
+
+test "format_scan_metadata_json_into emits git metadata alphabetically and omits when empty" {
+    // 1. Only commits_scanned
+    let b1 = std.bytes.Bytes.new()
+    format_scan_metadata_json_into(mut b1, git_scan_meta(42u64, false, false, 0u64))
+    let s1 = b1.to_str()?
+    assert s1.contains("\"source\":{\"type\":\"git\",\"targets\":[\"/repo\"],\"metadata\":{\"git.commits_scanned\":42}}")
+    let c1 = std.json.Cursor.new(b1.view_of())
+    assert c1.field("source")?.field("type")?.as_str()? == "git"
+    assert c1.field("source")?.field("metadata")?.field("git.commits_scanned")?.as_u64()? == 42u64
+
+    // 2. All 4 fields present — strictly alphabetical key order
+    let b2 = std.bytes.Bytes.new()
+    format_scan_metadata_json_into(mut b2, git_scan_meta(10u64, true, true, 3u64))
+    let s2 = b2.to_str()?
+    assert s2.contains("\"metadata\":{\"git.commits_scanned\":10,\"git.partial_clone\":true,\"git.shallow\":true,\"git.skipped_content\":3}")
+    let c2 = std.json.Cursor.new(b2.view_of())
+    let m2 = c2.field("source")?.field("metadata")?
+    assert m2.field("git.commits_scanned")?.as_u64()? == 10u64
+    assert m2.field("git.partial_clone")?.as_bool()? == true
+    assert m2.field("git.shallow")?.as_bool()? == true
+    assert m2.field("git.skipped_content")?.as_u64()? == 3u64
+
+    // 3. Partial subset (shallow + skipped_content only)
+    let b3 = std.bytes.Bytes.new()
+    format_scan_metadata_json_into(mut b3, git_scan_meta(0u64, false, true, 2u64))
+    let s3 = b3.to_str()?
+    assert s3.contains("\"metadata\":{\"git.shallow\":true,\"git.skipped_content\":2}")
+
+    // 4. All zero/false — "metadata" omitted completely
+    let b4 = std.bytes.Bytes.new()
+    format_scan_metadata_json_into(mut b4, git_scan_meta(0u64, false, false, 0u64))
+    let s4 = b4.to_str()?
+    assert !s4.contains("\"metadata\"")
+    assert s4.contains("\"source\":{\"type\":\"git\",\"targets\":[\"/repo\"]},\"started\":")
+    let c4 = std.json.Cursor.new(b4.view_of())
+    assert c4.field("source")?.field("type")?.as_str()? == "git"
+    assert c4.field("bytes_scanned")?.as_u64()? == 1024u64
+}
+
+test "format_pretty_finding_into displays git attributes and local-only url cleanly" {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert(bl_types.ATTR_RESOURCE.clone(), bl_types.RESOURCE_GIT_PATCH_CONTENT.clone())
+    attrs.insert(bl_types.ATTR_GIT_SHA.clone(), "0123456789abcdef0123456789abcdef01234567")
+    attrs.insert(bl_types.ATTR_GIT_AUTHOR_NAME.clone(), "Jane Doe")
+    attrs.insert(bl_types.ATTR_GIT_DATE.clone(), "2026-01-02T03:04:05Z")
+    attrs.insert(bl_types.ATTR_GIT_MESSAGE.clone(), "Add config\n\nBody details here")
+
+    let m = bl_types.Match.empty()
+    m.full = "TOKEN=DEMO_TOK_123456789012"
+    m.value = "DEMO_TOK_123456789012"
+    m.line = "TOKEN=DEMO_TOK_123456789012"
+
+    let f = bl_types.Finding {
+        rule_id: "demo-tok",
+        rule_hash: "",
+        description: "Demo",
+        confidence: "high",
+        encodings: Vec.new(),
+        decode_depth: 0u64,
+        match_info: move m,
+        attributes: move attrs,
+        location: bl_types.Location { path: "cfg.env", start_line: 1u64, end_line: 1u64, start_column: 7u64, end_column: 27u64 },
+        component_sets: Vec.new(),
+        component_sets_truncated: false,
+        tags: Vec.new(),
+    }
+
+    // JSON finding must NOT inject synthetic "local only" url
+    let json_buf = std.bytes.Bytes.new()
+    format_finding_json_into(mut json_buf, f)
+    let json_txt = json_buf.to_str()?
+    assert !json_txt.contains("local only")
+    assert json_txt.contains("\"git.message\":\"Add config...\"")
+
+    let out = std.bytes.Bytes.new()
+    format_pretty_finding_into(mut out, f, true, 100u64)
+    let txt = out.to_str()?
+    assert txt.contains("git.sha")
+    assert txt.contains("0123456789abcdef0123456789abcdef01234567")
+    assert txt.contains("git.author_name")
+    assert txt.contains("Jane Doe")
+    assert txt.contains("git.date")
+    assert txt.contains("2026-01-02T03:04:05Z")
+    assert txt.contains("git.message")
+    assert txt.contains("Add config...")
+    assert txt.contains("local only")
+
+    // When explicit URL is provided, show the URL instead of "local only"
+    f.attributes.insert(bl_types.ATTR_URL.clone(), "https://github.com/org/repo/blob/0123/cfg.env#L1")
+    let out2 = std.bytes.Bytes.new()
+    format_pretty_finding_into(mut out2, f, true, 100u64)
+    let txt2 = out2.to_str()?
+    assert txt2.contains("https://github.com/org/repo/blob/0123/cfg.env#L1")
+    assert !txt2.contains("local only")
+}
+
+test "git subcommand rejects remote URLs missing repos and status without validate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_git_err_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        assert run_with_args(["--log-level=error", "git", "--silent", "https://github.com/org/repo.git"]) == EXIT_ERROR
+        assert run_with_args(["--log-level=error", "git", "--silent", tmp.join("does_not_exist")?]) == EXIT_ERROR
+        assert run_with_args(["--log-level=error", "git", "--silent", "--status=valid", tmp.path()]) == EXIT_ERROR
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Container CLI Parsing, Byte Size & Container Metadata/Report Tests
+// ---------------------------------------------------------------------------
+
+test "parse_byte_size handles SI IEC decimals whitespace and rejects invalid values" {
+    assert parse_byte_size("0")? == 0u64
+    assert parse_byte_size("0B")? == 0u64
+    assert parse_byte_size("0GiB")? == 0u64
+    assert parse_byte_size("100B")? == 100u64
+    assert parse_byte_size("100b")? == 100u64
+    assert parse_byte_size("1024")? == 1024u64
+    assert parse_byte_size("64KiB")? == 65_536u64
+    assert parse_byte_size("64kib")? == 65_536u64
+    assert parse_byte_size("64Ki")? == 65_536u64
+    assert parse_byte_size("64KB")? == 64_000u64
+    assert parse_byte_size("64kb")? == 64_000u64
+    assert parse_byte_size("64k")? == 64_000u64
+    assert parse_byte_size("64K")? == 64_000u64
+    assert parse_byte_size("250MiB")? == 262_144_000u64
+    assert parse_byte_size("250Mi")? == 262_144_000u64
+    assert parse_byte_size("250MB")? == 250_000_000u64
+    assert parse_byte_size("10M")? == 10_000_000u64
+    assert parse_byte_size("1GiB")? == 1_073_741_824u64
+    assert parse_byte_size("1Gi")? == 1_073_741_824u64
+    assert parse_byte_size("1.5GB")? == 1_500_000_000u64
+    assert parse_byte_size("1.5GiB")? == 1_610_612_736u64
+    assert parse_byte_size("2G")? == 2_000_000_000u64
+    assert parse_byte_size("1T")? == 1_000_000_000_000u64
+    assert parse_byte_size("1TB")? == 1_000_000_000_000u64
+    assert parse_byte_size("1TiB")? == 1_099_511_627_776u64
+    assert parse_byte_size("1Ti")? == 1_099_511_627_776u64
+    assert parse_byte_size("1PB")? == 1_000_000_000_000_000u64
+    assert parse_byte_size("1PiB")? == 1_125_899_906_842_624u64
+    assert parse_byte_size("1EB")? == 1_000_000_000_000_000_000u64
+    assert parse_byte_size("1EiB")? == 1_152_921_504_606_846_976u64
+    assert parse_byte_size("  250 MiB  ")? == 262_144_000u64
+    assert parse_byte_size("9223372036854775807")? == 9_223_372_036_854_775_807u64
+    assert parse_byte_size("9.223372036854775807EB")? == 9_223_372_036_854_775_807u64
+
+    let bad_inputs: Vec<str> = [
+        "",
+        "   ",
+        "-1",
+        "-10MiB",
+        ".",
+        "MiB",
+        "notasize",
+        "12 zettabytes",
+        "1.2.3GB",
+        "10EB",
+        "8EiB",
+        "9223372036854775808",
+        "9.223372036854775808EB",
+    ]
+    for bad in bad_inputs {
+        let res: Result<u64, CliParseError> = try parse_byte_size(bad)
+        assert res.is_err()
+    }
+}
+
+test "parse_cli_args handles container and docker subcommands with all flags" {
+    let cmds: Vec<str> = ["container", "docker"]
+    for cmd_name in cmds {
+        let parsed = parse_cli_args([
+            "--redact",
+            cmd_name.clone(),
+            "example.com/app:latest",
+            "--archive", "image,one.tar",
+            "--archive=two.tar.gz",
+            "--oci-layout", "layout,one",
+            "--oci-layout=layout2",
+            "--platform", "linux/arm64",
+            "--platform=linux/amd64",
+            "--platform", "linux/arm/v7",
+            "--max-file-size", "250MiB",
+            "--max-archive-size=1.5GB",
+            "--max-archive-depth", "4",
+            "--anonymous",
+            "--plain-http",
+            "--credential-helpers",
+        ])?
+        assert parsed.command == CommandKind.Container
+        assert parsed.redact == 100u64
+        assert parsed.positionals.len() == 1u64
+        assert parsed.positionals[0] == "example.com/app:latest"
+        assert parsed.container_archives.len() == 2u64
+        assert parsed.container_archives[0] == "image,one.tar"
+        assert parsed.container_archives[1] == "two.tar.gz"
+        assert parsed.container_layouts.len() == 2u64
+        assert parsed.container_layouts[0] == "layout,one"
+        assert parsed.container_layouts[1] == "layout2"
+        assert parsed.container_platforms.len() == 3u64
+        assert parsed.container_platforms[0] == "linux/arm64"
+        assert parsed.container_platforms[1] == "linux/amd64"
+        assert parsed.container_platforms[2] == "linux/arm/v7"
+        assert parsed.git_platform.is_empty()
+        assert parsed.container_max_file_size == 262_144_000u64
+        assert parsed.container_max_archive_size == 1_500_000_000u64
+        assert parsed.max_archive_depth == 4u64
+        assert parsed.container_anonymous == true
+        assert parsed.container_plain_http == true
+        assert parsed.container_credential_helpers == true
+        assert parsed.container_daemon.is_empty()
+        assert parsed.container_daemon_host.is_empty()
+    }
+
+    // Daemon + daemon-host + explicit boolean =false forms + flag before subcommand
+    let p_daemon = parse_cli_args([
+        "--platform", "linux/amd64",
+        "container",
+        "example:local",
+        "--daemon=docker",
+        "--daemon-host=https://engine.example.test:2376",
+        "--anonymous=false",
+        "--plain-http=false",
+        "--credential-helpers=false",
+    ])?
+    assert p_daemon.command == CommandKind.Container
+    assert p_daemon.container_daemon == "docker"
+    assert p_daemon.container_daemon_set == true
+    assert p_daemon.container_daemon_host == "https://engine.example.test:2376"
+    assert p_daemon.container_daemon_host_set == true
+    assert p_daemon.container_platforms.len() == 1u64
+    assert p_daemon.container_platforms[0] == "linux/amd64"
+    assert p_daemon.container_anonymous == false
+    assert p_daemon.container_plain_http == false
+    assert p_daemon.container_credential_helpers == false
+    assert p_daemon.max_archive_depth == bl_types.DEFAULT_ARCHIVE_DEPTH
+
+    let p_podman = parse_cli_args([
+        "docker",
+        "example:local",
+        "--daemon", "podman",
+        "--daemon-host", "unix:///run/podman/podman.sock",
+    ])?
+    assert p_podman.command == CommandKind.Container
+    assert p_podman.container_daemon == "podman"
+    assert p_podman.container_daemon_host == "unix:///run/podman/podman.sock"
+
+    // Ensure `git --platform github` still populates git_platform cleanly
+    let p_git_plat = parse_cli_args(["git", "--platform", "github", "/repo"])?
+    assert p_git_plat.command == CommandKind.Git
+    assert p_git_plat.git_platform == "github"
+    assert p_git_plat.container_platforms.is_empty()
+
+    let p_git_pre = parse_cli_args(["--platform=GitHub", "git", "/repo"])?
+    assert p_git_pre.command == CommandKind.Git
+    assert p_git_pre.git_platform == "github"
+    assert p_git_pre.container_platforms.is_empty()
+}
+
+test "parse_cli_args rejects invalid container flags and combinations" {
+    let cases: Vec<Vec<str>> = [
+        ["container"],
+        ["docker"],
+        ["container", "example:local", "--daemon="],
+        ["container", "example:local", "--daemon"],
+        ["container", "example:local", "--daemon", "unknown"],
+        ["container", "--daemon", "docker", "--archive", "image.tar"],
+        ["container", "--daemon", "podman", "--oci-layout", "layout"],
+        ["container", "--daemon", "--archive", "x"],
+        ["container", "example:local", "--daemon-host", "http://engine.test"],
+        ["container", "example:local", "--daemon", "docker", "--daemon-host="],
+        ["container", "example:local", "--daemon", "docker", "--daemon-host", "ssh://engine.test"],
+        ["container", "example:local", "--daemon", "docker", "--daemon-host", "http://user:secret@engine.test"],
+        ["container", "example:local", "--platform", "amd64"],
+        ["container", "example:local", "--platform="],
+        ["container", "example:local", "--max-file-size", "-1"],
+        ["container", "example:local", "--max-archive-size", "10EB"],
+        ["container", "example:local", "--max-archive-depth", "-1"],
+    ]
+    for argv in cases {
+        let res: Result<CliArgs, CliParseError> = try parse_cli_args(argv)
+        assert res.is_err()
+    }
+}
+
+test "format_scan_metadata_json_into omits metadata for container source and matches Go targets" {
+    let c_opts = bl_container.ContainerScanOptions.default()
+    c_opts.archives.push("image.tar")
+    c_opts.layouts.push("oci-dir")
+    let targets = bl_container.container_targets(c_opts)
+    assert targets.len() == 2u64
+    assert targets[0] == "archive:image.tar"
+    assert targets[1] == "oci:oci-dir"
+
+    let meta = bl_types.ScanMetadata {
+        state: "complete",
+        error_msg: "",
+        source: bl_types.SourceMetadata {
+            source_type: "container",
+            targets: move targets,
+            files_scanned: 0u64,
+            files_skipped: 0u64,
+            commits_scanned: 0u64,
+            skipped_content: 0u64,
+            partial_clone: false,
+            shallow: false,
+        },
+        started: "2026-12-23T04:00:00Z",
+        finished: "2026-12-23T04:00:01Z",
+        betterleaks_version: bl_types.VERSION,
+        config_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        bytes_scanned: 2048u64,
+        num_findings: 0u64,
+        confidence_counts: bl_types.ConfidenceCounts { high: 0u64, medium: 0u64, low: 0u64, none: 0u64, other: 0u64 },
+        severity_counts: bl_types.SeverityCounts { high: 0u64, medium: 0u64, unknown: 0u64, none: 0u64 },
+        status_counts: bl_types.StatusCounts { valid: 0u64, invalid: 0u64, revoked: 0u64, needs_validation: 0u64, unknown: 0u64, error: 0u64, none: 0u64 },
+    }
+
+    let out = std.bytes.Bytes.new()
+    format_scan_metadata_json_into(mut out, meta)
+    let txt = out.to_str()?
+    assert !txt.contains("\"metadata\"")
+    assert txt.contains("\"source\":{\"type\":\"container\",\"targets\":[\"archive:image.tar\",\"oci:oci-dir\"]},\"started\":")
+
+    let cur = std.json.Cursor.new(out.view_of())
+    assert cur.field("source")?.field("type")?.as_str()? == "container"
+    assert cur.field("bytes_scanned")?.as_u64()? == 2048u64
+}
+
+test "format_pretty_finding_into displays container attributes sorted without local-only url" {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert(bl_types.ATTR_RESOURCE.clone(), bl_types.RESOURCE_CONTAINER_FILE.clone())
+    attrs.insert(bl_types.ATTR_CONTAINER_PLATFORM.clone(), "linux/arm64")
+    attrs.insert(bl_types.ATTR_CONTAINER_IMAGE.clone(), "example/app:latest")
+    attrs.insert(bl_types.ATTR_CONTAINER_AUTHORS.clone(), "Example Team")
+    attrs.insert(bl_types.ATTR_CONTAINER_LAYER_INDEX.clone(), "0")
+
+    let m = bl_types.Match.empty()
+    m.full = "TOKEN=CONTAINER_TEST_SECRET"
+    m.value = "CONTAINER_TEST_SECRET"
+    m.line = "TOKEN=CONTAINER_TEST_SECRET"
+
+    let f = bl_types.Finding {
+        rule_id: "container-test",
+        rule_hash: "",
+        description: "Container Test",
+        confidence: "high",
+        encodings: Vec.new(),
+        decode_depth: 0u64,
+        match_info: move m,
+        attributes: move attrs,
+        location: bl_types.Location { path: "app.env", start_line: 1u64, end_line: 1u64, start_column: 7u64, end_column: 27u64 },
+        component_sets: Vec.new(),
+        component_sets_truncated: false,
+        tags: Vec.new(),
+    }
+
+    let out = std.bytes.Bytes.new()
+    format_pretty_finding_into(mut out, f, true, 100u64)
+    let txt = out.to_str()?
+    assert !txt.contains("local only")
+    let pos_authors = txt.find("container.authors")?
+    let pos_image = txt.find("container.image")?
+    let pos_layer = txt.find("container.layer_index")?
+    let pos_platform = txt.find("container.platform")?
+    let pos_res = txt.find("resource")?
+    assert pos_authors < pos_image
+    assert pos_image < pos_layer
+    assert pos_layer < pos_platform
+    assert pos_platform < pos_res
+}
+
+test "container subcommand rejects status without validate and invalid output extension" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert run_with_args(["--log-level=error", "container", "--silent", "--status=valid", "--archive", "a.tar"]) == EXIT_ERROR
+        assert run_with_args(["--log-level=error", "container", "--silent", "--output", "out.txt", "--archive", "a.tar"]) == EXIT_ERROR
+        assert run_with_args(["container", "--help"]) == EXIT_OK
+        assert run_with_args(["docker", "-h"]) == EXIT_OK
+    }
+}
+
+test "parse validate and analyze subcommands, durations, status filter, and provider flags" {
+    assert parse_duration_ms("10s")? == 10_000u64
+    assert parse_duration_ms("500ms")? == 500u64
+    assert parse_duration_ms("1m30s")? == 90_000u64
+    assert parse_duration_ms("0")? == 0u64
+    assert (try parse_duration_ms("-5s")) is .Err
+
+    let p_val = parse_cli_args([
+        "validate",
+        "--rule", "demo-tok",
+        "--component", "helper=abc",
+        "--capture", "domain=example.com",
+        "--provider-timeout", "5s",
+        "--provider-max-requests", "25",
+        "--provider-rps", "10.5",
+        "--provider-rps-rule", "demo-tok=2.5",
+        "--provider-env-vars", "MOCK_BASE_URL",
+        "--provider-debug",
+        "--jsonl",
+        "secret_val",
+    ])?
+    assert p_val.command == CommandKind.Validate
+    assert p_val.hash_rule == "demo-tok"
+    assert p_val.cred_components.len() == 1u64
+    assert p_val.cred_captures.len() == 1u64
+    assert p_val.provider_timeout_ms == 5_000u64
+    assert p_val.provider_max_requests == 25u64
+    assert p_val.provider_debug
+    assert p_val.jsonl
+    assert p_val.positionals.len() == 1u64
+    assert p_val.positionals[0] == "secret_val"
+
+    let p_an = parse_cli_args(["analyze", "--rule=demo-tok", "--simple", "tok_1"])?
+    assert p_an.command == CommandKind.Analyze
+    assert p_an.cred_simple
+
+    let st = parse_status_filter("valid,revoked,none")?
+    assert st.contains("valid")
+    assert st.contains("revoked")
+    assert st.contains("")
+    assert !st.contains("invalid")
+    assert (try parse_status_filter("bogus")) is .Err
+}
+
+test "container subcommand emits incomplete container JSONL report without source metadata on scan error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_container_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_path = tmp.join("rules.toml")?
+        let cfg_toml = "title = \"test\"\n\n[[rules]]\nid = \"demo-tok\"\ndescription = \"Demo Token\"\nregex = \"DEMO_TOK_[A-Z0-9]{12}\"\nkeywords = [\"demo_tok_\"]\nconfidence = \"high\"\n"
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_toml))?
+
+        let missing_tar = tmp.join("missing.tar")?
+        let report_path = tmp.join("container.jsonl")?
+        let code = run_with_args([
+            "-c", cfg_path.clone(),
+            "--log-level=error",
+            "--no-color",
+            "docker",
+            "--silent",
+            "--jsonl",
+            "--output=$report_path",
+            "--archive", missing_tar.clone(),
+        ])
+        assert code == EXIT_ERROR
+
+        let txt = std.sys.Fs.read_text(report_path)?
+        assert !txt.contains("\"metadata\"")
+        let lines = txt.trim_end().split("\n")
+        assert lines.len() == 1u64
+        let trailer = std.json.Cursor.new(lines[0])
+        assert trailer.field("schema_version")?.as_str()? == "1"
+        let scan_cur = trailer.field("scan")?
+        assert scan_cur.field("state")?.as_str()? == "incomplete"
+        assert !scan_cur.field("error")?.as_str()?.is_empty()
+        assert scan_cur.field("source")?.field("type")?.as_str()? == "container"
+        assert txt.contains("\"targets\":[\"archive:")
+    }
+}
+
+test "parse redact subcommand flags and reject invalid combinations" {
+    let p1 = parse_cli_args(["redact", "--whole", "--replacement=***", "--confidence=high", "-dr", "r1", "-ir", "r2", "--set-attr", "path=a.log", "-j", "4", "--max-decode-depth=0", "input.txt"])?
+    assert p1.command == CommandKind.Redact
+    assert p1.redact_whole
+    assert !p1.redact_line_buffered
+    assert p1.redact_replacement == "***"
+    assert p1.confidence == "high"
+    assert p1.disable_rules.len() == 1u64
+    assert p1.isolate_rules.len() == 1u64
+    assert p1.redact_set_attrs.len() == 1u64
+    assert p1.jobs == 4u64
+    assert p1.max_decode_depth == 0u64
+    assert p1.positionals.len() == 1u64
+    assert p1.positionals[0] == "input.txt"
+
+    let p2 = parse_cli_args(["redact", "--line-buffered", "--replacement=[REDACTED_{n}]", "-"])?
+    assert p2.command == CommandKind.Redact
+    assert p2.redact_line_buffered
+    assert p2.redact_replacement == "[REDACTED_{n}]"
+    assert p2.positionals[0] == "-"
+
+    assert (try parse_cli_args(["redact", "--whole", "--line-buffered"])) is .Err
+    assert (try parse_cli_args(["redact", "--set-attr", "missing-equals"])) is .Err
+    assert (try parse_cli_args(["redact", "--set-attr", "=empty-key"])) is .Err
+    assert (try parse_cli_args(["redact", "a.txt", "b.txt"])) is .Err
+}
+
+test "redact subcommand rejects missing file and succeeds on valid file modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_redact_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg_path = tmp.join("rules.toml")?
+        let cfg_toml = "prefilter = 'attributes[\"path\"] endsWith \".skip\"'\n[[rules]]\nid = \"tok\"\nconfidence = \"high\"\nregex = 'TOK_[A-Z0-9]{8}'\n"
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_toml))?
+
+        let missing = tmp.join("nope.log")?
+        assert run_with_args(["-c", cfg_path.clone(), "redact", missing]) == EXIT_ERROR
+        assert run_with_args(["redact", "--whole", "--line-buffered"]) == EXIT_ERROR
+        assert run_with_args(["redact", "--help"]) == EXIT_OK
+    }
+}
+
+test "next_redact_stream_chunk matches Go bufio 4KiB chunk cadence" {
+    // 200 KB with no blank lines: chunk 1 = 125_000 (bufio_rem = 3672), chunk 2 = 28_672 (bufio_rem = 3672)
+    let data = std.bytes.Bytes.with_capacity(200_000u64)
+    for _ in 0u64..200_000u64 {
+        data.push_byte(97u8)
+    }
+    let slice = data.view_of()
+    let bufio_rem: u64 = 0u64
+    let c1 = next_redact_stream_chunk(slice, true, mut bufio_rem)
+    assert c1 == 125_000u64
+    assert bufio_rem == 3_672u64
+    let c2 = next_redact_stream_chunk(slice[c1..slice.len], true, mut bufio_rem)
+    assert c2 == 28_672u64
+    assert bufio_rem == 3_672u64
+    let c3 = next_redact_stream_chunk(slice[(c1 + c2)..slice.len], true, mut bufio_rem)
+    assert c3 == 28_672u64
+    assert bufio_rem == 3_672u64
+    // Final tail < 28_672 clamps bufio_rem to 0 at EOF.
+    let c4 = next_redact_stream_chunk(slice[(c1 + c2 + c3)..slice.len], true, mut bufio_rem)
+    assert c4 == 17_656u64
+    assert bufio_rem == 0u64
+}
+
+test "pretty formatter matches Go WritePretty for multiline, binary, windowing, analysis, and components" {
+    // 1. Multi-line folding + exact ValueOffset caret alignment
+    let snippet = "line1\nline2\nline3\nhidden1\nhidden2\nsecret=\"TOK_SECOND_VALUE\"\nline_last"
+    let m = bl_types.Match.empty()
+    m.full = snippet.clone()
+    m.value = "TOK_SECOND_VALUE"
+    m.line = snippet.clone()
+    let val_pos = snippet.find("TOK_SECOND_VALUE")?
+    m.value_offset = val_pos + 1u64
+    let f = bl_types.Finding {
+        rule_id: "multi-rule",
+        rule_hash: "",
+        description: "",
+        confidence: "high",
+        encodings: Vec.new(),
+        decode_depth: 0u64,
+        match_info: move m,
+        attributes: Map.new(),
+        location: bl_types.Location { path: "app.py", start_line: 10u64, end_line: 16u64, start_column: 1u64, end_column: 9u64 },
+        component_sets: Vec.new(),
+        component_sets_truncated: false,
+        tags: Vec.new(),
+    }
+    let out = std.bytes.Bytes.new()
+    format_pretty_finding_into(mut out, f, true, 100u64)
+    let txt = out.to_str()?
+    assert txt.contains("│ 10 │ line1\n│ 11 │ line2\n│ 12 │ line3\n│    │ … (2 more lines)\n│ 15 │ secret=\"TOK_SECOND_VALUE\"\n│    │         ^^^^^^^^^^^^^^^^\n│ 16 │ line_last\n")
+    assert txt.contains("│\n│   path ............ app.py\n│   confidence ...... HIGH\n└○\n\n\n")
+
+    // 2. Binary snippet with ⟨binary⟩ context + escaped control chars + narrow windowing
+    let bin_m = bl_types.Match.empty()
+    bin_m.full = "tok\x00en"
+    bin_m.value = "tok\x00en"
+    bin_m.line = "before\x00\x1b[2Jtok\x00en\x00after"
+    let bin_f = bl_types.Finding {
+        rule_id: "bin-rule",
+        rule_hash: "",
+        description: "",
+        confidence: "",
+        encodings: Vec.new(),
+        decode_depth: 0u64,
+        match_info: move bin_m,
+        attributes: Map.new(),
+        location: bl_types.Location { path: "data.bin", start_line: 3u64, end_line: 3u64, start_column: 1u64, end_column: 1u64 },
+        component_sets: Vec.new(),
+        component_sets_truncated: false,
+        tags: Vec.new(),
+    }
+    let bin_out = std.bytes.Bytes.new()
+    format_pretty_finding_into(mut bin_out, bin_f, true, 100u64)
+    let bin_txt = bin_out.to_str()?
+    assert bin_txt.contains("before ⟨binary⟩ [2Jtok\\x00en ⟨binary⟩ after")
+    assert !bin_txt.contains("\x00")
+    assert !bin_txt.contains("\x1b")
+
+    // 3. Colored analysis + components (valid-first, hides invalid sets with gray summary)
+    let comp_f = bl_types.Finding {
+        rule_id: "cloud-key",
+        rule_hash: "",
+        description: "",
+        confidence: "high",
+        encodings: Vec.new(),
+        decode_depth: 0u64,
+        match_info: bl_types.Match {
+            full: "KEY=SECRET123456",
+            value: "SECRET123456",
+            entropy_str: "",
+            fingerprint: "",
+            captures: Map.new(),
+            context: "",
+            line: "KEY=SECRET123456",
+            line_column_offset: 0u64,
+            value_offset: 5u64,
+        },
+        attributes: Map.new(),
+        location: bl_types.Location { path: "cfg.env", start_line: 1u64, end_line: 1u64, start_column: 5u64, end_column: 16u64 },
+        analysis: bl_types.Analysis {
+            status: "valid",
+            status_reason: "",
+            status_metadata: Vec.new(),
+            severity: "high",
+            identity: .Some(bl_types.AnalysisIdentity {
+                id: "u1",
+                username: "alice",
+                name: "",
+                email: "",
+                account: .None,
+            }),
+            capabilities: ["read", "write"],
+            metadata: Vec.new(),
+            debug: Vec.new(),
+        },
+        component_sets: [
+            bl_types.ComponentSet {
+                components: [bl_types.ComponentFinding {
+                    rule_id: "acct-id",
+                    rule_hash: "",
+                    optional: false,
+                    match_info: bl_types.Match {
+                        full: "bad-acct",
+                        value: "bad-acct",
+                        entropy_str: "",
+                        fingerprint: "",
+                        captures: Map.new(),
+                        context: "",
+                        line: "",
+                        line_column_offset: 0u64,
+                        value_offset: 0u64,
+                    },
+                    location: bl_types.Location { path: "cfg.env", start_line: 2u64, end_line: 2u64, start_column: 1u64, end_column: 8u64 },
+                    encodings: Vec.new(),
+                    decode_depth: 0u64,
+                }],
+                analysis: bl_types.Analysis { status: "invalid", status_reason: "", status_metadata: Vec.new(), severity: "", identity: .None, capabilities: Vec.new(), metadata: Vec.new(), debug: Vec.new() },
+            },
+            bl_types.ComponentSet {
+                components: [bl_types.ComponentFinding {
+                    rule_id: "acct-id",
+                    rule_hash: "",
+                    optional: false,
+                    match_info: bl_types.Match {
+                        full: "good-acct",
+                        value: "good-acct",
+                        entropy_str: "",
+                        fingerprint: "",
+                        captures: Map.new(),
+                        context: "",
+                        line: "",
+                        line_column_offset: 0u64,
+                        value_offset: 0u64,
+                    },
+                    location: bl_types.Location { path: "cfg.env", start_line: 3u64, end_line: 3u64, start_column: 1u64, end_column: 9u64 },
+                    encodings: Vec.new(),
+                    decode_depth: 0u64,
+                }],
+                analysis: bl_types.Analysis { status: "valid", status_reason: "", status_metadata: Vec.new(), severity: "", identity: .None, capabilities: Vec.new(), metadata: Vec.new(), debug: Vec.new() },
+            },
+        ],
+        component_sets_truncated: false,
+        tags: Vec.new(),
+    }
+    let col_out = std.bytes.Bytes.new()
+    format_pretty_finding_into(mut col_out, comp_f, false, 100u64)
+    let col_txt = col_out.to_str()?
+    assert col_txt.contains("\x1b[1;38;2;239;68;68m    ^^^^^^^^^^^^\x1b[0m\n")
+    assert col_txt.contains("│   status ................. \x1b[1;38;2;0;210;106mVALID\x1b[0m\n")
+    assert col_txt.contains("│   severity ............... \x1b[1;38;2;239;68;68mHIGH\x1b[0m\n")
+    assert col_txt.contains("│   identity.username ...... alice\n")
+    assert col_txt.contains("│   \x1b[38;2;0;210;106m✓\x1b[0m  acct-id:3 ...... good-acct\n")
+    assert col_txt.contains("│   \x1b[38;2;136;136;136m+ 1 invalid set\x1b[0m\n")
+    assert !col_txt.contains("bad-acct")
+}
+
+test "console log formatter matches Go internal/logging/console.go colors, quoting, and ordering" {
+    let plain = format_console_log_line(
+        "12:22PM",
+        LOG_ERROR,
+        "request failed",
+        [("z", "last"), ("error", "connection refused"), ("path", "/tmp/example")],
+        false,
+    )
+    assert plain == "12:22PM ERR request failed error=\"connection refused\" path=/tmp/example z=last"
+
+    let colored = format_console_log_line(
+        "9:27AM",
+        LOG_INFO,
+        "starting scan",
+        [("config_hash", "abc123")],
+        true,
+    )
+    assert colored == "\x1b[90m9:27AM\x1b[0m \x1b[32mINF\x1b[0m \x1b[1mstarting scan\x1b[0m \x1b[36mconfig_hash=\x1b[0mabc123"
+
+    let warn_col = format_console_log_line("9:27AM", LOG_WARN, "leaks found: 1", Vec.new(), true)
+    assert warn_col == "\x1b[90m9:27AM\x1b[0m \x1b[33mWRN\x1b[0m \x1b[1mleaks found: 1\x1b[0m"
+
+    let err_col = format_console_log_line("9:27AM", LOG_ERROR, "boom", [("error", "bad input")], true)
+    assert err_col == "\x1b[90m9:27AM\x1b[0m \x1b[31mERR\x1b[0m \x1b[1mboom\x1b[0m \x1b[36merror=\x1b[0m\x1b[1;31m\"bad input\"\x1b[0m"
+
+    assert format_bytes_human(0u64) == "0"
+    assert format_bytes_human(54u64) == "54 bytes"
+    assert format_bytes_human(1_000u64) == "1 KB"
+    assert format_bytes_human(1_050u64) == "1.05 KB"
+    assert format_bytes_human(1_234_567u64) == "1.23 MB"
+    assert format_duration_go(54_820_000u64) == "54.8ms"
+    assert format_duration_go(1_234_000_000u64) == "1.23s"
+}
+
+test "scan_filesystem_stream delivers findings through FindingSink without buffering in FsScanResult" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodleaks_stream_sink_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let f1 = tmp.join("a.env")?
+        let f2 = tmp.join("b.env")?
+        std.sys.Fs.write(f1, std.bytes.of_str("TOK=DEMO_STREAM_111111111111\n"))?
+        std.sys.Fs.write(f2, std.bytes.of_str("TOK=DEMO_STREAM_222222222222\n"))?
+
+        let cfg = bl_types.Config {
+            title: "stream-test",
+            description: "",
+            min_version: "",
+            prefilter_expr: "",
+            filter_expr: "",
+            rules: [bl_types.Rule {
+                id: "demo-stream",
+                description: "Demo",
+                regex: "DEMO_STREAM_[0-9]{12}",
+                path: "",
+                value_group: 0u64,
+                keywords: ["demo_stream_"],
+                tags: Vec.new(),
+                specificity: 0i64,
+                confidence: "high",
+                filter_expr: "",
+                skip_report: false,
+                components: Vec.new(),
+                validate_expr: "",
+                analyze_expr: "",
+                revoke_expr: "",
+            }],
+            path: "",
+        }
+        let scanner = bl_scan.Scanner.new(cfg, bl_types.ScanOptions.default())?
+        let pf = FsPrefilter.compile("", Vec.new(), .None, "", "")?
+        let ch: std.sync.Channel<bl_types.Finding> = std.sync.Channel.new<bl_types.Finding>(16u64)
+        defer std.sync.Channel.release(move ch)
+
+        let sink = bl_types.FindingSink.from_channel(ch)
+        let res = scan_filesystem_stream([tmp.path().clone()], move scanner, move pf, FsScanOptions { jobs: 2u64, log_level: LOG_ERROR }, sink)
+        bl_types.FindingSink.release(move sink)
+        std.sync.Channel.close(ch)
+
+        assert res.errors.is_empty()
+        assert res.findings.is_empty()
+        let streamed: Vec<bl_types.Finding> = Vec.new()
+        let count = ch.drain(mut streamed)
+        assert count == 2u64
+        assert streamed.len() == 2u64
+    }
+}

@@ -1,0 +1,940 @@
+namespace bl_config
+
+priv const MAX_EXTEND_DEPTH: u64 = 2u64
+
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub msg: str,
+}
+
+priv struct ExtendConfig {
+    path: str = "",
+    use_default: bool = false,
+    disabled_rules: Vec<str>,
+}
+
+priv struct RawConfig {
+    cfg: bl_types.Config,
+    extend: ExtendConfig,
+}
+
+priv fn err_with_path(path: str, msg: str) -> ConfigError {
+    if path.is_empty() {
+        ConfigError { msg: msg.clone() }
+    } else {
+        ConfigError { msg: "config \"$path\": $msg" }
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_semver_ident_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-'
+}
+
+priv fn parse_semver_num(b: [u8], mut pos: u64) -> bool {
+    if pos >= b.len || !is_ascii_digit(b[pos]) {
+        return false
+    }
+    let start = pos
+    while pos < b.len && is_ascii_digit(b[pos]) {
+        pos = pos + 1u64
+    }
+    // Reject leading zero on multi-digit numeric identifiers.
+    if pos - start > 1u64 && b[start] == '0' {
+        return false
+    }
+    true
+}
+
+priv fn parse_semver_dot_idents(b: [u8], mut pos: u64, stop_at_plus: bool) -> bool {
+    loop {
+        if pos >= b.len || !is_semver_ident_char(b[pos]) {
+            return false
+        }
+        while pos < b.len && is_semver_ident_char(b[pos]) {
+            pos = pos + 1u64
+        }
+        if pos >= b.len {
+            return true
+        }
+        if b[pos] == '.' {
+            pos = pos + 1u64
+            continue
+        }
+        if stop_at_plus && b[pos] == '+' {
+            return true
+        }
+        return false
+    }
+}
+
+priv fn validate_min_version(min_ver: str, cfg_path: str) fails { ConfigError } {
+    if min_ver.is_empty() {
+        return
+    }
+    let b: [u8] = min_ver
+    let pos: u64 = 0u64
+    if pos < b.len && (b[pos] == 'v' || b[pos] == 'V') {
+        pos = pos + 1u64
+    }
+    if !parse_semver_num(b, mut pos) {
+        fail err_with_path(cfg_path, "invalid minVersion \"$min_ver\"")
+    }
+    if pos >= b.len || b[pos] != '.' {
+        fail err_with_path(cfg_path, "invalid minVersion \"$min_ver\"")
+    }
+    pos = pos + 1u64
+    if !parse_semver_num(b, mut pos) {
+        fail err_with_path(cfg_path, "invalid minVersion \"$min_ver\"")
+    }
+    if pos >= b.len || b[pos] != '.' {
+        fail err_with_path(cfg_path, "invalid minVersion \"$min_ver\"")
+    }
+    pos = pos + 1u64
+    if !parse_semver_num(b, mut pos) {
+        fail err_with_path(cfg_path, "invalid minVersion \"$min_ver\"")
+    }
+    if pos < b.len && b[pos] == '-' {
+        pos = pos + 1u64
+        if !parse_semver_dot_idents(b, mut pos, true) {
+            fail err_with_path(cfg_path, "invalid minVersion \"$min_ver\"")
+        }
+    }
+    if pos < b.len && b[pos] == '+' {
+        pos = pos + 1u64
+        if !parse_semver_dot_idents(b, mut pos, false) {
+            fail err_with_path(cfg_path, "invalid minVersion \"$min_ver\"")
+        }
+    }
+    if pos != b.len {
+        fail err_with_path(cfg_path, "invalid minVersion \"$min_ver\"")
+    }
+}
+
+priv fn expect_str(move v: toml.Value, field: str, path: str) -> str fails { ConfigError } {
+    match move v {
+        toml.Value.Str { v: s } => s,
+        _ => fail err_with_path(path, "field \"$field\" must be a string"),
+    }
+}
+
+priv fn expect_bool(move v: toml.Value, field: str, path: str) -> bool fails { ConfigError } {
+    match move v {
+        toml.Value.Bool { v: b } => b,
+        _ => fail err_with_path(path, "field \"$field\" must be a boolean"),
+    }
+}
+
+priv fn expect_int(move v: toml.Value, field: str, path: str) -> i64 fails { ConfigError } {
+    match move v {
+        toml.Value.Int { v: n } => n,
+        _ => fail err_with_path(path, "field \"$field\" must be an integer"),
+    }
+}
+
+priv fn expect_str_array(move v: toml.Value, field: str, path: str, lowercase: bool) -> Vec<str> fails { ConfigError } {
+    let items: Vec<toml.Value> = match move v {
+        toml.Value.Array { items } => items,
+        _ => fail err_with_path(path, "field \"$field\" must be an array of strings"),
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in move items {
+        let s = match move item {
+            toml.Value.Str { v: s } => s,
+            _ => fail err_with_path(path, "elements of \"$field\" must be strings"),
+        }
+        if lowercase {
+            out.push(std.text.lower(s))
+        } else {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+priv fn decode_extend(move v: toml.Value, path: str) -> ExtendConfig fails { ConfigError } {
+    let entries: Vec<toml.Entry> = match move v {
+        toml.Value.Table { entries } => entries,
+        _ => fail err_with_path(path, "field \"extend\" must be a table"),
+    }
+    let ext_path: str = ""
+    let use_default: bool = false
+    let disabled_rules: Vec<str> = Vec.new()
+    for entry in move entries {
+        let key = entry.key
+        if key == "path" {
+            ext_path = expect_str(move entry.value, "extend.path", path)?
+        } else if key == "useDefault" {
+            use_default = expect_bool(move entry.value, "extend.useDefault", path)?
+        } else if key == "disabledRules" {
+            disabled_rules = expect_str_array(move entry.value, "extend.disabledRules", path, false)?
+        } else {
+            fail err_with_path(path, "unknown configuration field \"extend.$key\"")
+        }
+    }
+    ExtendConfig {
+        path: move ext_path,
+        use_default,
+        disabled_rules: move disabled_rules,
+    }
+}
+
+priv fn decode_component(move v: toml.Value, path: str) -> bl_types.Component fails { ConfigError } {
+    let entries: Vec<toml.Entry> = match move v {
+        toml.Value.Table { entries } => entries,
+        _ => fail err_with_path(path, "elements of \"rules.components\" must be tables"),
+    }
+    let rule_id: str = ""
+    let optional: bool = false
+    let within: str = ""
+    for entry in move entries {
+        let key = entry.key
+        if key == "id" {
+            rule_id = expect_str(move entry.value, "rules.components.id", path)?
+        } else if key == "optional" {
+            optional = expect_bool(move entry.value, "rules.components.optional", path)?
+        } else if key == "within" {
+            within = expect_str(move entry.value, "rules.components.within", path)?
+        } else {
+            fail err_with_path(path, "unknown configuration field \"rules.components.$key\"")
+        }
+    }
+    bl_types.Component {
+        rule_id: move rule_id,
+        optional,
+        within: move within,
+    }
+}
+
+priv fn decode_components(move v: toml.Value, path: str) -> Vec<bl_types.Component> fails { ConfigError } {
+    let items: Vec<toml.Value> = match move v {
+        toml.Value.Array { items } => items,
+        _ => fail err_with_path(path, "field \"rules.components\" must be an array"),
+    }
+    let out: Vec<bl_types.Component> = Vec.with_capacity(items.len())
+    for item in move items {
+        out.push(decode_component(move item, path)?)
+    }
+    out
+}
+
+priv fn decode_rule(move v: toml.Value, path: str) -> bl_types.Rule fails { ConfigError } {
+    let entries: Vec<toml.Entry> = match move v {
+        toml.Value.Table { entries } => entries,
+        _ => fail err_with_path(path, "elements of \"rules\" must be tables"),
+    }
+    let id: str = ""
+    let description: str = ""
+    let regex: str = ""
+    let rule_path: str = ""
+    let value_group: u64 = 0u64
+    let keywords: Vec<str> = Vec.new()
+    let tags: Vec<str> = Vec.new()
+    let specificity: i64 = 0i64
+    let confidence: str = ""
+    let filter_expr: str = ""
+    let skip_report: bool = false
+    let components: Vec<bl_types.Component> = Vec.new()
+    let validate_expr: str = ""
+    let analyze_expr: str = ""
+    let revoke_expr: str = ""
+
+    for entry in move entries {
+        let key = entry.key
+        if key == "id" {
+            id = expect_str(move entry.value, "rules.id", path)?
+        } else if key == "description" {
+            description = expect_str(move entry.value, "rules.description", path)?
+        } else if key == "valueGroup" {
+            let vg = expect_int(move entry.value, "rules.valueGroup", path)?
+            if vg < 0i64 {
+                fail err_with_path(path, "invalid regex value group $vg, must be non-negative")
+            }
+            value_group = vg.to_u64()
+        } else if key == "regex" {
+            regex = expect_str(move entry.value, "rules.regex", path)?
+        } else if key == "path" {
+            rule_path = expect_str(move entry.value, "rules.path", path)?
+        } else if key == "tags" {
+            tags = expect_str_array(move entry.value, "rules.tags", path, false)?
+        } else if key == "specificity" {
+            specificity = expect_int(move entry.value, "rules.specificity", path)?
+        } else if key == "confidence" {
+            confidence = expect_str(move entry.value, "rules.confidence", path)?
+        } else if key == "keywords" {
+            keywords = expect_str_array(move entry.value, "rules.keywords", path, true)?
+        } else if key == "components" {
+            components = decode_components(move entry.value, path)?
+        } else if key == "skipReport" {
+            skip_report = expect_bool(move entry.value, "rules.skipReport", path)?
+        } else if key == "validate" {
+            validate_expr = expect_str(move entry.value, "rules.validate", path)?
+        } else if key == "analyze" {
+            analyze_expr = expect_str(move entry.value, "rules.analyze", path)?
+        } else if key == "revoke" {
+            revoke_expr = expect_str(move entry.value, "rules.revoke", path)?
+        } else if key == "filter" {
+            filter_expr = expect_str(move entry.value, "rules.filter", path)?
+        } else if key == "tests" {
+            // Accept rule test fixtures during scan config load and ignore contents.
+            match move entry.value {
+                toml.Value.Array { items: _ } => {},
+                _ => fail err_with_path(path, "field \"rules.tests\" must be an array"),
+            }
+        } else {
+            fail err_with_path(path, "unknown configuration field \"rules.$key\"")
+        }
+    }
+
+    bl_types.Rule {
+        id: move id,
+        description: move description,
+        regex: move regex,
+        path: move rule_path,
+        value_group,
+        keywords: move keywords,
+        tags: move tags,
+        specificity,
+        confidence: move confidence,
+        filter_expr: move filter_expr,
+        skip_report,
+        components: move components,
+        validate_expr: move validate_expr,
+        analyze_expr: move analyze_expr,
+        revoke_expr: move revoke_expr,
+    }
+}
+
+priv fn decode_rules(move v: toml.Value, path: str) -> Vec<bl_types.Rule> fails { ConfigError } {
+    let items: Vec<toml.Value> = match move v {
+        toml.Value.Array { items } => items,
+        _ => fail err_with_path(path, "field \"rules\" must be an array"),
+    }
+    let out: Vec<bl_types.Rule> = Vec.with_capacity(items.len())
+    for item in move items {
+        out.push(decode_rule(move item, path)?)
+    }
+    out
+}
+
+priv fn decode_raw_config(text: str, path: str) -> RawConfig fails { ConfigError } {
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, offset: _, msg } => {
+            fail err_with_path(path, "TOML parse error (line $line, column $col): $msg")
+        },
+    }
+    let entries: Vec<toml.Entry> = match move doc {
+        toml.Value.Table { entries } => entries,
+        _ => fail err_with_path(path, "root TOML document must be a table"),
+    }
+
+    let title: str = ""
+    let description: str = ""
+    let min_version: str = ""
+    let prefilter_expr: str = ""
+    let filter_expr: str = ""
+    let rules: Vec<bl_types.Rule> = Vec.new()
+    let extend = ExtendConfig {
+        path: "",
+        use_default: false,
+        disabled_rules: Vec.new(),
+    }
+
+    for entry in move entries {
+        let key = entry.key
+        if key == "title" {
+            title = expect_str(move entry.value, "title", path)?
+        } else if key == "description" {
+            description = expect_str(move entry.value, "description", path)?
+        } else if key == "minVersion" {
+            min_version = expect_str(move entry.value, "minVersion", path)?
+        } else if key == "prefilter" {
+            prefilter_expr = expect_str(move entry.value, "prefilter", path)?
+        } else if key == "filter" {
+            filter_expr = expect_str(move entry.value, "filter", path)?
+        } else if key == "extend" {
+            extend = decode_extend(move entry.value, path)?
+        } else if key == "rules" {
+            rules = decode_rules(move entry.value, path)?
+        } else {
+            fail err_with_path(path, "unknown configuration field \"$key\"")
+        }
+    }
+
+    RawConfig {
+        cfg: bl_types.Config {
+            title: move title,
+            description: move description,
+            min_version: move min_version,
+            prefilter_expr: move prefilter_expr,
+            filter_expr: move filter_expr,
+            rules: move rules,
+            path: path.clone(),
+        },
+        extend: move extend,
+    }
+}
+
+priv fn check_raw_invariants(rc: RawConfig) fails { ConfigError } {
+    validate_min_version(rc.cfg.min_version, rc.cfg.path)?
+    // Duplicate rule IDs within a single config are errors even if overridden later.
+    let ids: Set<str> = Set.new()
+    for rule in rc.cfg.rules {
+        if ids.contains(rule.id) {
+            fail ConfigError { msg: "duplicate rule ID \"${rule.id}\"" }
+        }
+        ids.insert(rule.id.clone())
+    }
+    if !rc.extend.path.is_empty() && rc.extend.use_default {
+        fail ConfigError { msg: "unable to load config due to extend.path and extend.useDefault being set" }
+    }
+}
+
+priv fn extend_global_expr(base: str, current: str) -> str {
+    if base.is_empty() {
+        return current.clone()
+    }
+    if current.is_empty() {
+        return base.clone()
+    }
+    let b = base.trim()
+    let c = current.trim()
+    "(\n$b\n) || (\n$c\n)"
+}
+
+priv fn merge_configs(move child: RawConfig, move base: bl_types.Config) -> bl_types.Config {
+    let disabled: Set<str> = Set.new()
+    for id in child.extend.disabled_rules {
+        disabled.insert(id.clone())
+    }
+
+    let child_ids: Set<str> = Set.new()
+    for rule in child.cfg.rules {
+        child_ids.insert(rule.id.clone())
+    }
+
+    for base_rule in move base.rules {
+        if disabled.contains(base_rule.id) {
+            continue
+        }
+        if child_ids.contains(base_rule.id) {
+            continue
+        }
+        child.cfg.rules.push(move base_rule)
+    }
+
+    child.cfg.prefilter_expr = extend_global_expr(base.prefilter_expr, child.cfg.prefilter_expr)
+    child.cfg.filter_expr = extend_global_expr(base.filter_expr, child.cfg.filter_expr)
+
+    // Sort after merging so the resolved order is deterministic regardless of extension order.
+    child.cfg.rules.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    child.cfg
+}
+
+priv fn load_default_toml_text() -> str fails { ConfigError } {
+    try {
+        bl_assets.default_config_toml()?
+    } catch {
+        std.Malformed { at } => fail ConfigError { msg: "embedded default config is malformed at byte $at" },
+        _ => fail ConfigError { msg: "failed to decompress embedded default config" },
+    }
+}
+
+/// Load the embedded default Betterleaks configuration.
+pub fn default_config() -> bl_types.Config fails { ConfigError } {
+    let text = load_default_toml_text()?
+    let raw = decode_raw_config(text, "")?
+    check_raw_invariants(raw)?
+    raw.cfg
+}
+
+/// Parse a TOML configuration string. Supports `[extend] useDefault = true`;
+/// fails if `[extend] path = "..."` is used (use `parse_toml_with_loader` for file-based extends).
+pub fn parse_toml(text: str, path: str) -> bl_types.Config fails { ConfigError } {
+    parse_toml_with_loader(text, path, 0u64, { (p: str) -> str =>
+        fail ConfigError { msg: "loading extended config \"$p\" requires a file loader" }
+    })?
+}
+
+/// Parse a TOML configuration string with a caller-supplied file loader for `[extend] path`.
+pub fn parse_toml_with_loader(
+    text: str,
+    path: str,
+    depth: u64,
+    load_file: |str| -> str from { load_file } fails E,
+) -> bl_types.Config fails { ConfigError, E } {
+    let first = decode_raw_config(text, path)?
+    check_raw_invariants(first)?
+
+    let stack: Vec<RawConfig> = Vec.new()
+    stack.push(move first)
+
+    let cur_depth = depth
+    loop {
+        let top_idx = stack.len() - 1u64
+        let has_path = !stack[top_idx].extend.path.is_empty()
+        let use_default = stack[top_idx].extend.use_default
+        if !has_path && !use_default {
+            break
+        }
+        if cur_depth >= MAX_EXTEND_DEPTH {
+            fail ConfigError { msg: "config extension exceeds maximum depth of $MAX_EXTEND_DEPTH" }
+        }
+        let next_path = if use_default { "" } else { stack[top_idx].extend.path.clone() }
+        let next_name = if use_default { "default" } else { next_path.clone() }
+        let next_text = if use_default {
+            load_default_toml_text()?
+        } else {
+            load_file(next_path)?
+        }
+        let next_raw = try {
+            let r = decode_raw_config(next_text, next_path)?
+            check_raw_invariants(r)?
+            r
+        } catch {
+            ConfigError { msg } => fail ConfigError { msg: "load extended config \"$next_name\": $msg" },
+        }
+        stack.push(move next_raw)
+        cur_depth = cur_depth + 1u64
+    }
+
+    let resolved: bl_types.Config = try {
+        let base_raw = stack.pop()?
+        base_raw.cfg
+    } catch {
+        std.NotFound { .. } => fail ConfigError { msg: "internal error: empty config resolution stack" },
+    }
+    while !stack.is_empty() {
+        let child_raw = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        resolved = merge_configs(move child_raw, move resolved)
+    }
+
+    validate_config(resolved)?
+    resolved
+}
+
+/// Validate the declarative configuration without compiling rule regexes.
+pub fn validate_config(cfg: bl_types.Config) fails { ConfigError } {
+    let rule_indices: Map<str, u64> = Map.new()
+
+    for i in 0..cfg.rules.len() {
+        let rule = cfg.rules[i]
+        if rule.id.trim().is_empty() {
+            let msg = "rule |id| is missing or empty"
+            if !rule.description.is_empty() {
+                msg = "$msg, description: ${rule.description}"
+            }
+            if !rule.regex.is_empty() {
+                msg = "$msg, regex: ${rule.regex}"
+            }
+            if !rule.path.is_empty() {
+                msg = "$msg, path: ${rule.path}"
+            }
+            fail ConfigError { msg }
+        }
+
+        if rule.regex.is_empty() && rule.path.is_empty() {
+            fail ConfigError { msg: "${rule.id}: both |regex| and |path| are empty, this rule will have no effect" }
+        }
+
+        if !rule.confidence.is_empty() && !bl_types.confidence_valid(rule.confidence) {
+            fail ConfigError { msg: "${rule.id}: invalid confidence \"${rule.confidence}\" (expected low, medium, or high)" }
+        }
+
+        if rule.regex.is_empty() && rule.value_group > 0u64 {
+            fail ConfigError { msg: "${rule.id}: regex value group ${rule.value_group} requires a regex" }
+        }
+
+        if !rule.analyze_expr.trim().is_empty() && rule.validate_expr.trim().is_empty() {
+            fail ConfigError { msg: "${rule.id}: analyze expression requires a validate expression" }
+        }
+
+        if rule.regex.is_empty() && (
+            !rule.components.is_empty()
+            || !rule.validate_expr.trim().is_empty()
+            || !rule.analyze_expr.trim().is_empty()
+            || !rule.revoke_expr.trim().is_empty()
+        ) {
+            fail ConfigError { msg: "${rule.id}: path-only rules cannot declare components, validation, analysis, or revocation" }
+        }
+
+        let seen_comps: Set<str> = Set.new()
+        for comp in rule.components {
+            if comp.rule_id.trim().is_empty() {
+                fail ConfigError { msg: "${rule.id}: component rule ID is empty" }
+            }
+            if comp.rule_id == rule.id {
+                fail ConfigError { msg: "${rule.id}: rule cannot reference itself as a component" }
+            }
+            if seen_comps.contains(comp.rule_id) {
+                fail ConfigError { msg: "${rule.id}: duplicate component rule ID \"${comp.rule_id}\"" }
+            }
+            seen_comps.insert(comp.rule_id.clone())
+            try {
+                let _ = parse_window(comp.within)?
+            } catch {
+                ConfigError { msg } => {
+                    fail ConfigError { msg: "${rule.id}: component \"${comp.rule_id}\" has invalid within value \"${comp.within}\": $msg" }
+                },
+            }
+        }
+
+        if rule_indices.contains(rule.id) {
+            fail ConfigError { msg: "duplicate rule ID \"${rule.id}\"" }
+        }
+        rule_indices.insert(rule.id.clone(), i)
+    }
+
+    for rule in cfg.rules {
+        for comp in rule.components {
+            let target_idx = match rule_indices.lookup(comp.rule_id) {
+                .Some(idx) => idx,
+                .None => fail ConfigError { msg: "${rule.id}: component rule ID \"${comp.rule_id}\" does not exist" },
+            }
+            let target = cfg.rules[target_idx]
+            if !target.components.is_empty() {
+                fail ConfigError { msg: "${rule.id}: component rule \"${comp.rule_id}\" must not itself have components" }
+            }
+            if target.regex.is_empty() {
+                fail ConfigError { msg: "${rule.id}: path-only rule \"${comp.rule_id}\" cannot be a credential component" }
+            }
+        }
+    }
+}
+
+/// Count capturing parentheses in a Perl/RE2 regex pattern without compiling a DFA.
+priv fn count_capture_groups(pattern: str) -> u64 {
+    let b: [u8] = pattern
+    let n = b.len
+    let i: u64 = 0u64
+    let in_class = false
+    let class_start = false
+    let caps: u64 = 0u64
+
+    while i < n {
+        let ch = b[i]
+        if ch == '\\' {
+            if !in_class && i + 1u64 < n && b[i + 1u64] == 'Q' {
+                // Skip literal quote \Q...\E
+                i = i + 2u64
+                while i + 1u64 < n && !(b[i] == '\\' && b[i + 1u64] == 'E') {
+                    i = i + 1u64
+                }
+                if i + 1u64 < n {
+                    i = i + 2u64
+                } else {
+                    i = n
+                }
+                continue
+            }
+            i = i + 2u64
+            class_start = false
+            continue
+        }
+        if in_class {
+            if ch == '[' && i + 1u64 < n && b[i + 1u64] == ':' {
+                // Skip POSIX bracket expression [:...:] inside [...]
+                let j = i + 2u64
+                while j + 1u64 < n && !(b[j] == ':' && b[j + 1u64] == ']') {
+                    j = j + 1u64
+                }
+                if j + 1u64 < n {
+                    i = j + 2u64
+                    class_start = false
+                    continue
+                }
+            }
+            if ch == ']' && !class_start {
+                in_class = false
+            }
+            class_start = false
+            i = i + 1u64
+            continue
+        }
+        if ch == '[' {
+            in_class = true
+            class_start = true
+            i = i + 1u64
+            if i < n && b[i] == '^' {
+                i = i + 1u64
+            }
+            continue
+        }
+        if ch == '(' {
+            if i + 1u64 < n && b[i + 1u64] == '?' {
+                // Named captures: (?P<name>...) or (?<name>...) where next char is not '=' or '!'
+                if i + 3u64 < n && b[i + 2u64] == 'P' && b[i + 3u64] == '<' {
+                    caps = caps + 1u64
+                } else if i + 3u64 < n && b[i + 2u64] == '<' && b[i + 3u64] != '=' && b[i + 3u64] != '!' {
+                    caps = caps + 1u64
+                }
+            } else {
+                caps = caps + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    caps
+}
+
+/// Syntax-check every rule's `regex` and `path` pattern and verify `value_group` bounds.
+/// Kept separate from `validate_config` so CLI startup stays fast.
+pub fn validate_regexes(cfg: bl_types.Config) fails { ConfigError } {
+    for rule in cfg.rules {
+        if !rule.path.is_empty() {
+            try {
+                let _ = regex.parse_runtime(rule.path)?
+            } catch {
+                regex.Refused { from: _, to: _, why } => {
+                    fail ConfigError { msg: "${rule.id}: invalid path regex \"${rule.path}\": $why" }
+                },
+            }
+        }
+        if !rule.regex.is_empty() {
+            try {
+                let _ = regex.parse_runtime(rule.regex)?
+            } catch {
+                regex.Refused { from: _, to: _, why } => {
+                    fail ConfigError { msg: "${rule.id}: invalid regex \"${rule.regex}\": $why" }
+                },
+            }
+            if rule.value_group > 0u64 {
+                let max_cap = count_capture_groups(rule.regex)
+                if rule.value_group > max_cap {
+                    fail ConfigError { msg: "${rule.id}: invalid regex value group ${rule.value_group}, max regex value group $max_cap" }
+                }
+            }
+        }
+    }
+}
+
+/// Apply `-dr` (`disable`) and `-ir` (`isolate`) rule selection flags.
+/// Pulls in components referenced by isolated rules with `skip_report = true`
+/// unless explicitly isolated. Fails on unknown rule IDs or if a remaining rule
+/// depends on a disabled component.
+pub fn select_rules(
+    cfg: bl_types.Config,
+    disable: Vec<str>,
+    isolate: Vec<str>,
+) -> bl_types.Config fails { ConfigError } {
+    if disable.is_empty() && isolate.is_empty() {
+        return cfg.clone()
+    }
+
+    let available: Map<str, u64> = Map.new()
+    for i in 0..cfg.rules.len() {
+        available.insert(cfg.rules[i].id.clone(), i)
+    }
+
+    let disabled_ids: Set<str> = Set.new()
+    for id in disable {
+        if !available.contains(id) {
+            fail ConfigError { msg: "requested rule \"$id\" not found in rules" }
+        }
+        disabled_ids.insert(id.clone())
+    }
+
+    for id in isolate {
+        if !available.contains(id) {
+            fail ConfigError { msg: "requested rule \"$id\" not found in rules" }
+        }
+    }
+
+    // Maps selected rule ID -> whether skip_report should be forced to true.
+    let selected: Map<str, bool> = Map.new()
+    if !isolate.is_empty() {
+        let queue: Vec<str> = Vec.new()
+        for id in isolate {
+            if disabled_ids.contains(id) {
+                continue
+            }
+            if !selected.contains(id) {
+                selected.insert(id.clone(), false)
+                queue.push(id.clone())
+            }
+        }
+
+        let head: u64 = 0u64
+        while head < queue.len() {
+            let rid = queue[head].clone()
+            head = head + 1u64
+            let r_idx = match available.lookup(rid) {
+                .Some(idx) => idx,
+                .None => continue,
+            }
+            let rule = cfg.rules[r_idx]
+            for comp in rule.components {
+                if disabled_ids.contains(comp.rule_id) {
+                    fail ConfigError { msg: "${rule.id}: component rule ID \"${comp.rule_id}\" was disabled" }
+                }
+                if selected.contains(comp.rule_id) {
+                    continue
+                }
+                if !available.contains(comp.rule_id) {
+                    fail ConfigError { msg: "component rule \"${comp.rule_id}\" referenced by \"${rule.id}\" not found in rules" }
+                }
+                selected.insert(comp.rule_id.clone(), true)
+                queue.push(comp.rule_id.clone())
+            }
+        }
+    } else {
+        for rule in cfg.rules {
+            if !disabled_ids.contains(rule.id) {
+                selected.insert(rule.id.clone(), false)
+            }
+        }
+    }
+
+    let out_rules: Vec<bl_types.Rule> = Vec.with_capacity(selected.len())
+    for rule in cfg.rules {
+        if selected.lookup(rule.id) is .Some(force_skip) {
+            let cloned = rule.clone()
+            if force_skip {
+                cloned.skip_report = true
+            }
+            out_rules.push(move cloned)
+        }
+    }
+
+    // Verify no remaining rule depends on a disabled/missing component.
+    for rule in out_rules {
+        for comp in rule.components {
+            if !selected.contains(comp.rule_id) {
+                fail ConfigError { msg: "${rule.id}: component rule ID \"${comp.rule_id}\" does not exist" }
+            }
+        }
+    }
+
+    bl_types.Config {
+        title: cfg.title.clone(),
+        description: cfg.description.clone(),
+        min_version: cfg.min_version.clone(),
+        prefilter_expr: cfg.prefilter_expr.clone(),
+        filter_expr: cfg.filter_expr.clone(),
+        rules: move out_rules,
+        path: cfg.path.clone(),
+    }
+}
+
+priv fn append_uvarint(mut out: std.bytes.Bytes, x: u64) {
+    let v = x
+    while v >= 128u64 {
+        out.push_byte(((v & 127u64) | 128u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn append_varint(mut out: std.bytes.Bytes, x: i64) {
+    // Matches Go encoding/binary.AppendVarint (ZigZag + unsigned LEB128).
+    let ux: u64 = if x >= 0i64 {
+        x.to_u64() << 1u64
+    } else {
+        let mag: u64 = (0i64 - (x + 1i64)).to_u64()
+        (mag << 1u64) | 1u64
+    }
+    append_uvarint(mut out, ux)
+}
+
+priv fn append_hash_str(mut out: std.bytes.Bytes, value: str) {
+    let b: [u8] = value
+    append_uvarint(mut out, b.len)
+    out.push_bytes(b)
+}
+
+priv fn append_hash_strs(mut out: std.bytes.Bytes, values: Vec<str>) {
+    append_uvarint(mut out, values.len())
+    for v in values {
+        append_hash_str(mut out, v)
+    }
+}
+
+priv fn append_hash_rule(mut out: std.bytes.Bytes, rule: bl_types.Rule) {
+    append_hash_str(mut out, rule.id)
+    append_hash_str(mut out, rule.description)
+    append_hash_str(mut out, rule.regex)
+    append_hash_str(mut out, rule.path)
+    append_varint(mut out, rule.value_group.to_i64())
+    append_hash_strs(mut out, rule.keywords)
+    append_hash_strs(mut out, rule.tags)
+    append_varint(mut out, rule.specificity)
+    append_hash_str(mut out, rule.confidence)
+    append_hash_str(mut out, rule.filter_expr)
+    out.push_byte(if rule.skip_report { 1u8 } else { 0u8 })
+    append_uvarint(mut out, rule.components.len())
+    for comp in rule.components {
+        append_hash_str(mut out, comp.rule_id)
+        append_hash_str(mut out, comp.within)
+        out.push_byte(if comp.optional { 1u8 } else { 0u8 })
+    }
+    append_hash_str(mut out, rule.validate_expr)
+    append_hash_str(mut out, rule.analyze_expr)
+    append_hash_str(mut out, rule.revoke_expr)
+}
+
+/// Deterministic lowercase SHA-256 hex digest of the resolved configuration,
+/// byte-for-byte identical to Go `(*config.Config).Hash()`.
+pub fn config_hash(cfg: bl_types.Config) -> str {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    append_hash_str(mut buf, cfg.prefilter_expr)
+    append_hash_str(mut buf, cfg.filter_expr)
+    append_uvarint(mut buf, cfg.rules.len())
+    for rule in cfg.rules {
+        append_hash_rule(mut buf, rule)
+    }
+    let digest = std.crypto.sha256(buf.view_of())
+    std.enc.hex_32(digest)
+}
+
+priv fn empty_rule() -> bl_types.Rule {
+    bl_types.Rule {
+        id: "",
+        description: "",
+        regex: "",
+        path: "",
+        value_group: 0u64,
+        keywords: Vec.new(),
+        tags: Vec.new(),
+        specificity: 0i64,
+        confidence: "",
+        filter_expr: "",
+        skip_report: false,
+        components: Vec.new(),
+        validate_expr: "",
+        analyze_expr: "",
+        revoke_expr: "",
+    }
+}
+
+/// Deterministic lowercase SHA-256 hex digest of a single rule and its referenced
+/// component definitions, byte-for-byte identical to Go `(*config.Config).RuleHash()`.
+pub fn rule_hash(cfg: bl_types.Config, rule_idx: u64) -> str {
+    if rule_idx >= cfg.rules.len() {
+        return ""
+    }
+    let rule = cfg.rules[rule_idx]
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    append_hash_rule(mut buf, rule)
+    for comp in rule.components {
+        let found = for candidate in cfg.rules {
+            if candidate.id == comp.rule_id {
+                append_hash_rule(mut buf, candidate)
+                break true
+            }
+        } else { false }
+        if !found {
+            append_hash_rule(mut buf, empty_rule())
+        }
+    }
+    let digest = std.crypto.sha256(buf.view_of())
+    std.enc.hex_32(digest)
+}

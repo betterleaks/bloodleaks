@@ -1,0 +1,1668 @@
+namespace bl_container_core
+
+priv const TAR_BLOCK_SIZE: u64 = 512u64
+priv const MAX_SPECIAL_FILE_SIZE: u64 = 1_048_576u64 // 1 MiB matching Go `archive/tar`
+priv const MAX_SPARSE_EXT_BLOCKS: u64 = 2048u64 // 1 MiB / 512
+priv const ZERO_HOLE_CHUNK: u64 = 4096u64
+
+// --- POSIX Path & Whiteout Helpers ---
+
+/// POSIX `path.Clean` matching Go's `path.Clean` byte-for-byte.
+priv fn posix_clean(p: str) -> str {
+    let b: [u8] = p
+    if b.len == 0u64 {
+        return "."
+    }
+    let rooted: bool = b[0] == '/'
+    let segs: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let leading_dotdots: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        while i < b.len && b[i] == '/' {
+            i += 1u64
+        }
+        let s: u64 = i
+        while i < b.len && b[i] != '/' {
+            i += 1u64
+        }
+        let slen: u64 = i - s
+        if slen == 0u64 {
+            continue
+        }
+        if slen == 1u64 && b[s] == '.' {
+            continue
+        }
+        if slen == 2u64 && b[s] == '.' && b[s + 1u64] == '.' {
+            if !segs.is_empty() {
+                segs.truncate(segs.len() - 1u64)
+            } else if !rooted {
+                leading_dotdots += 1u64
+            }
+            continue
+        }
+        segs.push((s, i))
+    }
+    if rooted && segs.is_empty() {
+        return "/"
+    }
+    if !rooted && segs.is_empty() && leading_dotdots == 0u64 {
+        return "."
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len + 1u64)
+    if rooted {
+        out.push_byte('/')
+    }
+    let emitted: u64 = 0u64
+    for _ in 0u64..leading_dotdots {
+        if emitted > 0u64 {
+            out.push_byte('/')
+        }
+        out.push_str("..")
+        emitted += 1u64
+    }
+    for k in 0u64..segs.len() {
+        if emitted > 0u64 {
+            out.push_byte('/')
+        }
+        let (s, e) = segs[k]
+        out.push_bytes(b[s..e])
+        emitted += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? "."
+}
+
+/// POSIX `path.Dir` matching Go's `path.Dir` on cleaned paths.
+priv fn posix_dir(p: str) -> str {
+    let b: [u8] = p
+    if b.len == 0u64 {
+        return "."
+    }
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            let prefix: view str = p[0u64..i + 1u64]
+            return posix_clean(prefix.to_owned())
+        }
+    }
+    "."
+}
+
+/// POSIX `path.Join(dir, name)` matching Go's `path.Join`.
+priv fn posix_join(dir: str, name: str) -> str {
+    if dir.is_empty() {
+        return posix_clean(name)
+    }
+    if name.is_empty() {
+        return posix_clean(dir)
+    }
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_byte('/')
+    out.push_str(name)
+    let joined = std.bytes.Bytes.into_str(move out) ?? ""
+    posix_clean(joined)
+}
+
+priv fn has_dotdot_segment(raw: str) -> bool {
+    let b: [u8] = raw
+    let i: u64 = 0u64
+    loop {
+        let slash = std.bytes.find_byte(b, i, b.len, '/')
+        if slash - i == 2u64 && b[i] == '.' && b[i + 1u64] == '.' {
+            return true
+        }
+        if slash >= b.len {
+            return false
+        }
+        i = slash + 1u64
+    }
+}
+
+/// Normalizes a container layer entry path using POSIX semantics, matching Go `content.go:223-233`.
+/// Rejects `..` path segments and NUL bytes; returns `clean("/" + raw)` with leading `/`.
+pub fn normalize_layer_path(raw: str) -> str fails { CoreError } {
+    if has_dotdot_segment(raw) {
+        fail CoreError { msg: "unsafe layer path \"$raw\"" }
+    }
+    let b: [u8] = raw
+    if std.bytes.find_byte(b, 0u64, b.len, 0u8) < b.len {
+        fail CoreError { msg: "NUL in layer path" }
+    }
+    let prefixed = std.bytes.Bytes.with_capacity(b.len + 1u64)
+    prefixed.push_byte('/')
+    prefixed.push_bytes(b)
+    let s = std.bytes.Bytes.into_str(move prefixed) ?? "/"
+    posix_clean(s)
+}
+
+/// Normalizes an outer container archive path matching Go `archive.go:167-177`.
+/// Rejects leading `/`, `\`, `:`, NUL, or `..` segments; returns cleaned relative path.
+pub fn normalize_outer_archive_path(raw: str) -> str fails { CoreError } {
+    let b: [u8] = raw
+    if (b.len > 0u64 && b[0] == '/')
+        || std.bytes.find_byte(b, 0u64, b.len, '\\') < b.len
+        || std.bytes.find_byte(b, 0u64, b.len, ':') < b.len
+        || std.bytes.find_byte(b, 0u64, b.len, 0u8) < b.len
+        || has_dotdot_segment(raw)
+    {
+        fail CoreError { msg: "unsafe image archive path \"$raw\"" }
+    }
+    posix_clean(raw)
+}
+
+@derive(std.Eq, std.Show)
+pub enum WhiteoutKind {
+    None,
+    Opaque,
+    Delete { target_name: str },
+}
+
+/// Classifies an OCI whiteout basename matching Go `sources/container/content.go:135-145`.
+/// Rejects `.wh.`, `.wh..`, `.wh...`, non-regular typeflags, or nonzero size.
+pub fn parse_whiteout(base: str, typeflag: u8, size: u64) -> WhiteoutKind fails { CoreError } {
+    if !base.starts_with(".wh.") {
+        return WhiteoutKind.None
+    }
+    let is_reg: bool = typeflag == '0' || typeflag == 0u8
+    if base == ".wh." || base == ".wh.." || base == ".wh..." || size != 0u64 || !is_reg {
+        fail CoreError { msg: "invalid OCI whiteout \"$base\"" }
+    }
+    if base == ".wh..wh..opq" {
+        return WhiteoutKind.Opaque
+    }
+    let target_v: view str = base[4u64..base.len()]
+    WhiteoutKind.Delete { target_name: target_v.to_owned() }
+}
+
+/// Follows Podman `layer.tar` alias chains up to depth 32, rejecting cycles,
+/// matching Go `sources/container/archive.go:147-160`.
+pub fn resolve_layer_alias(aliases: Map<str, str>, start: str) -> str fails { CoreError } {
+    let cur: str = start.clone()
+    let depth: u64 = 0u64
+    loop {
+        let next_opt = aliases.get_view(cur)
+        let .Some(next_v) = next_opt else {
+            return cur
+        }
+        if depth >= MAX_ALIAS_DEPTH {
+            fail CoreError { msg: "outer archive link \"$start\" is cyclic or exceeds 32 links" }
+        }
+        let next_owned = next_v.to_owned()
+        cur = move next_owned
+        depth += 1u64
+    }
+}
+
+// --- OCI Overlay State Engine ---
+
+priv struct OverlayChange {
+    state: str,
+    layer: str,
+    order: u64,
+}
+
+pub struct OverlayState {
+    pub unknown: bool,
+    pub entries_seen: u64,
+    pub path_bytes_seen: u64,
+    priv exact: Map<str, OverlayChange>,
+    priv trees: Map<str, OverlayChange>,
+    priv opaque: Map<str, OverlayChange>,
+}
+
+pub fn OverlayState.new(unknown: bool) -> OverlayState {
+    OverlayState {
+        unknown,
+        entries_seen: 0u64,
+        path_bytes_seen: 0u64,
+        exact: Map.new<str, OverlayChange>(),
+        trees: Map.new<str, OverlayChange>(),
+        opaque: Map.new<str, OverlayChange>(),
+    }
+}
+
+pub fn OverlayState.mark_unknown(mut st: OverlayState) {
+    st.unknown = true
+}
+
+/// Enforces the cross-layer 1,000,000 entries and 64 MiB path byte budget (`content.go:254-264`).
+pub fn OverlayState.charge_entry(mut st: OverlayState, norm_path: str) fails { CoreError } {
+    if st.entries_seen >= MAX_ARCHIVE_ENTRIES {
+        fail CoreError { msg: "image layers exceed one million entries" }
+    }
+    let plen: u64 = norm_path.len()
+    if plen > MAX_LAYER_PATH_BYTES - st.path_bytes_seen {
+        fail CoreError { msg: "image layer paths exceed 64 MiB" }
+    }
+    st.entries_seen += 1u64
+    st.path_bytes_seen += plen
+}
+
+priv fn should_replace_best(
+    has_best: bool,
+    best_order: u64,
+    cand_order: u64,
+    cand_state: str,
+) -> bool {
+    !has_best || cand_order < best_order || (cand_order == best_order && cand_state == "deleted")
+}
+
+/// Returns `(path_state, hidden_by_layer)` matching Go `sources/container/content.go:270-292`.
+/// Picks minimum hiding layer `order`, breaking equal-order ties in favor of `"deleted"`.
+pub fn OverlayState.lookup(st: OverlayState, norm_path: str) -> (str, str) {
+    if st.unknown {
+        return ("unknown", "")
+    }
+    let has_best: bool = false
+    let best_state: str = "visible"
+    let best_layer: str = ""
+    let best_order: u64 = 0u64
+
+    if st.exact.get_view(norm_path) is .Some(c) {
+        if should_replace_best(has_best, best_order, c.order, c.state) {
+            has_best = true
+            best_state = c.state.clone()
+            best_layer = c.layer.clone()
+            best_order = c.order
+        }
+    }
+
+    let current: str = norm_path.clone()
+    loop {
+        if st.trees.get_view(current) is .Some(c) {
+            if should_replace_best(has_best, best_order, c.order, c.state) {
+                has_best = true
+                best_state = c.state.clone()
+                best_layer = c.layer.clone()
+                best_order = c.order
+            }
+        }
+        if current != norm_path {
+            if st.opaque.get_view(current) is .Some(c) {
+                if should_replace_best(has_best, best_order, c.order, c.state) {
+                    has_best = true
+                    best_state = c.state.clone()
+                    best_layer = c.layer.clone()
+                    best_order = c.order
+                }
+            }
+        }
+        if current == "/" {
+            break
+        }
+        let parent = posix_dir(current)
+        if parent == current {
+            break
+        }
+        current = move parent
+    }
+
+    (move best_state, move best_layer)
+}
+
+pub struct LayerPending {
+    pub layer_id: str,
+    pub layer_index: u64,
+    priv exact: Map<str, OverlayChange>,
+    priv trees: Map<str, OverlayChange>,
+    priv opaque: Map<str, OverlayChange>,
+}
+
+pub fn LayerPending.new(layer_id: str, layer_index: u64) -> LayerPending {
+    LayerPending {
+        layer_id: layer_id.clone(),
+        layer_index,
+        exact: Map.new<str, OverlayChange>(),
+        trees: Map.new<str, OverlayChange>(),
+        opaque: Map.new<str, OverlayChange>(),
+    }
+}
+
+/// Records one layer entry into `pending`, matching Go `sources/container/content.go:129-148`.
+pub fn LayerPending.record(mut p: LayerPending, norm_path: str, typeflag: u8, wh: WhiteoutKind) {
+    if typeflag == 'g' {
+        return
+    }
+    match wh {
+        .Opaque => {
+            let dir = posix_dir(norm_path)
+            p.opaque.insert(
+                move dir,
+                OverlayChange {
+                    state: "deleted",
+                    layer: p.layer_id.clone(),
+                    order: p.layer_index,
+                },
+            )
+        },
+        .Delete { target_name } => {
+            let dir = posix_dir(norm_path)
+            let target = posix_join(dir, target_name)
+            p.trees.insert(
+                move target,
+                OverlayChange {
+                    state: "deleted",
+                    layer: p.layer_id.clone(),
+                    order: p.layer_index,
+                },
+            )
+        },
+        .None => {
+            if typeflag == '5' {
+                if norm_path != "/" {
+                    p.exact.insert(
+                        norm_path.clone(),
+                        OverlayChange {
+                            state: "overwritten",
+                            layer: p.layer_id.clone(),
+                            order: p.layer_index,
+                        },
+                    )
+                }
+            } else {
+                let already_deleted: bool = if p.trees.get_view(norm_path) is .Some(existing) {
+                    existing.state == "deleted"
+                } else {
+                    false
+                }
+                if !already_deleted {
+                    p.trees.insert(
+                        norm_path.clone(),
+                        OverlayChange {
+                            state: "overwritten",
+                            layer: p.layer_id.clone(),
+                            order: p.layer_index,
+                        },
+                    )
+                }
+            }
+        },
+    }
+}
+
+priv fn merge_change_map(mut dst: Map<str, OverlayChange>, src: Map<str, OverlayChange>) {
+    let ks: [str] = src.keys_view()
+    for i in 0u64..ks.len {
+        let k = ks[i]
+        if src.get_view(k) is .Some(cand) {
+            let replace: bool = if dst.get_view(k) is .Some(cur) {
+                cand.order < cur.order || (cand.order == cur.order && cand.state == "deleted")
+            } else {
+                true
+            }
+            if replace {
+                dst.insert(
+                    k.clone(),
+                    OverlayChange {
+                        state: cand.state.clone(),
+                        layer: cand.layer.clone(),
+                        order: cand.order,
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Merges `pending` changes into `st`, retaining the earliest (minimum `order`) hiding event.
+pub fn OverlayState.merge(mut st: OverlayState, pending: LayerPending) {
+    merge_change_map(mut st.exact, pending.exact)
+    merge_change_map(mut st.trees, pending.trees)
+    merge_change_map(mut st.opaque, pending.opaque)
+}
+
+// --- Streaming Go-Exact Tar Parser (`StreamTar`) ---
+
+/// Reports whether `tf` is an allowed layer entry typeflag (`content.go:109-114`).
+pub fn is_allowed_layer_typeflag(tf: u8) -> bool {
+    tf == '0'
+        || tf == 0u8
+        || tf == 'S'
+        || tf == '5'
+        || tf == '1'
+        || tf == '2'
+        || tf == '3'
+        || tf == '4'
+        || tf == '6'
+        || tf == 'g'
+}
+
+pub struct TarEntryHeader {
+    pub name: str,
+    pub linkname: str,
+    pub uname: str,
+    pub gname: str,
+    pub typeflag: u8,
+    pub size: u64,
+    pub pax: Map<str, str>,
+}
+
+pub enum TarStep {
+    Entry(TarEntryHeader),
+    Data { start: u64, len: u64 },
+    EntryEnd,
+    NeedMore,
+    End,
+}
+
+@derive(Copy, std.Eq)
+priv enum TarFormat {
+    V7,
+    Ustar,
+    Star,
+    Gnu,
+}
+
+@derive(Copy, std.Eq)
+priv enum TarState {
+    ReadHeader,
+    ReadSecondZero,
+    ReadSpecialData,
+    SkipSpecialPad,
+    ReadGnuSparseExt,
+    ReadPaxSparse1x0,
+    StreamRegData,
+    StreamSparseData,
+    SkipEntryPad,
+    DrainTail,
+    Done,
+    Failed,
+}
+
+@derive(Copy, std.Eq)
+priv struct SparseDataSeg {
+    offset: u64,
+    length: u64,
+}
+
+pub struct StreamTar {
+    priv buf: std.bytes.Bytes,
+    priv pos: u64,
+    priv eof: bool,
+    priv consumed: u64,
+    priv max_tail_bytes: u64,
+    priv tail_bytes_seen: u64,
+    priv state: TarState,
+    priv sticky_err: str,
+
+    // Persistent & per-entry meta headers
+    priv global_pax: Map<str, str>,
+    priv pending_pax: Map<str, str>,
+    priv has_pending_pax: bool,
+    priv pending_gnu_long_name: str,
+    priv has_gnu_long_name: bool,
+    priv pending_gnu_long_link: str,
+    priv has_gnu_long_link: bool,
+
+    // Special meta-file reader state ('x', 'g', 'L', 'K')
+    priv special_kind: u8,
+    priv special_buf: std.bytes.Bytes,
+    priv special_rem: u64,
+    priv special_pad: u64,
+    priv special_global_name: str,
+
+    // Current entry streaming & sparse state
+    priv cur_hdr_name: str,
+    priv cur_hdr_linkname: str,
+    priv cur_hdr_uname: str,
+    priv cur_hdr_gname: str,
+    priv cur_hdr_typeflag: u8,
+    priv cur_hdr_logical_size: u64,
+    priv cur_hdr_pax: Map<str, str>,
+    priv cur_phys_rem: u64,
+    priv cur_pad: u64,
+
+    // Sparse map & expansion state
+    priv sparse_entries: Vec<SparseDataSeg>,
+    priv sparse_seg_idx: u64,
+    priv sparse_logical_pos: u64,
+    priv sparse_ext_blocks: u64,
+
+    // PAX 1.0 sparse map streaming state
+    priv pax10_buf: std.bytes.Bytes,
+    priv pax10_newlines: u64,
+    priv pax10_num_entries: i64,
+    priv pax10_total_bytes: u64,
+
+    // Zero buffer for sparse holes (lazily initialized to 4096 zero bytes)
+    priv zero_buf: Vec<u8>,
+    priv emit_from_zero: bool,
+}
+
+pub fn StreamTar.new() -> StreamTar {
+    StreamTar {
+        buf: std.bytes.Bytes.new(),
+        pos: 0u64,
+        eof: false,
+        consumed: 0u64,
+        max_tail_bytes: 0u64,
+        tail_bytes_seen: 0u64,
+        state: TarState.ReadHeader,
+        sticky_err: "",
+        global_pax: Map.new<str, str>(),
+        pending_pax: Map.new<str, str>(),
+        has_pending_pax: false,
+        pending_gnu_long_name: "",
+        has_gnu_long_name: false,
+        pending_gnu_long_link: "",
+        has_gnu_long_link: false,
+        special_kind: 0u8,
+        special_buf: std.bytes.Bytes.new(),
+        special_rem: 0u64,
+        special_pad: 0u64,
+        special_global_name: "",
+        cur_hdr_name: "",
+        cur_hdr_linkname: "",
+        cur_hdr_uname: "",
+        cur_hdr_gname: "",
+        cur_hdr_typeflag: 0u8,
+        cur_hdr_logical_size: 0u64,
+        cur_hdr_pax: Map.new<str, str>(),
+        cur_phys_rem: 0u64,
+        cur_pad: 0u64,
+        sparse_entries: Vec.new<SparseDataSeg>(),
+        sparse_seg_idx: 0u64,
+        sparse_logical_pos: 0u64,
+        sparse_ext_blocks: 0u64,
+        pax10_buf: std.bytes.Bytes.new(),
+        pax10_newlines: 0u64,
+        pax10_num_entries: -1i64,
+        pax10_total_bytes: 0u64,
+        zero_buf: Vec.new<u8>(),
+        emit_from_zero: false,
+    }
+}
+
+pub fn StreamTar.set_max_tail_bytes(mut r: StreamTar, max_tail: u64) {
+    r.max_tail_bytes = max_tail
+}
+
+pub fn StreamTar.push(mut r: StreamTar, chunk: [u8]) {
+    if chunk.len > 0u64 {
+        r.buf.push_bytes(chunk)
+    }
+}
+
+pub fn StreamTar.finish(mut r: StreamTar) {
+    r.eof = true
+}
+
+pub fn StreamTar.bytes_consumed(r: StreamTar) -> u64 {
+    r.consumed
+}
+
+pub fn StreamTar.buffer(r: StreamTar) -> [u8] from { r } {
+    if r.emit_from_zero {
+        return r.zero_buf.view_of()
+    }
+    r.buf.view_of()
+}
+
+priv fn tar_block_padding(size: u64) -> u64 {
+    let rem = size & 511u64
+    if rem == 0u64 {
+        return 0u64
+    }
+    512u64 - rem
+}
+
+priv fn tar_is_zero_block(blk: [u8]) -> bool {
+    for i in 0u64..blk.len {
+        if blk[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tar_is_header_only_type(tf: u8) -> bool {
+    tf == '1' || tf == '2' || tf == '3' || tf == '4' || tf == '5' || tf == '6'
+}
+
+priv fn tar_parse_cstring(b: [u8]) -> str {
+    let end = std.bytes.find_byte(b, 0u64, b.len, 0u8)
+    let slice: [u8] = b[0u64..end]
+    std.text.from_utf8_lossy(slice)
+}
+
+priv fn tar_is_ascii(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len {
+        if b[i] == 0u8 || b[i] >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a tar octal field matching Go's `archive/tar` `parseOctal`.
+priv fn tar_parse_octal(b: [u8]) -> i64 fails { CoreError } {
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && (b[start] == ' ' || b[start] == 0u8) {
+        start += 1u64
+    }
+    while end > start && (b[end - 1u64] == ' ' || b[end - 1u64] == 0u8) {
+        end -= 1u64
+    }
+    if start >= end {
+        return 0i64
+    }
+    // Truncate at first NUL byte inside trimmed slice (matching Go `p.parseString(b)`).
+    let nul = std.bytes.find_byte(b, start, end, 0u8)
+    let limit = if nul < end { nul } else { end }
+    let acc: u64 = 0u64
+    for i in start..limit {
+        let c = b[i]
+        if c < '0' || c > '7' {
+            fail CoreError { msg: "invalid tar octal field" }
+        }
+        if (acc >> 61u64) > 0u64 {
+            fail CoreError { msg: "tar octal field overflow" }
+        }
+        acc = (acc << 3u64) | (c - '0').to_u64()
+    }
+    if (acc >> 63u64) > 0u64 {
+        fail CoreError { msg: "tar octal field exceeds i64" }
+    }
+    acc.to_i64()
+}
+
+/// Parses a tar numeric field (octal OR GNU base-256) matching Go `archive/tar` `parseNumeric`.
+priv fn tar_parse_numeric(b: [u8]) -> i64 fails { CoreError } {
+    if b.len > 0u64 && (b[0] & 0x80u8) != 0u8 {
+        let inv: u8 = if (b[0] & 0x40u8) != 0u8 { 0xffu8 } else { 0x00u8 }
+        let x: u64 = 0u64
+        for i in 0u64..b.len {
+            let c: u8 = b[i] ^ inv
+            if i == 0u64 {
+                c = c & 0x7fu8
+            }
+            if (x >> 56u64) > 0u64 {
+                fail CoreError { msg: "tar base-256 numeric overflow" }
+            }
+            x = (x << 8u64) | c.to_u64()
+        }
+        if (x >> 63u64) > 0u64 {
+            fail CoreError { msg: "tar base-256 numeric overflow" }
+        }
+        if inv == 0xffu8 {
+            return -x.to_i64() - 1i64
+        }
+        return x.to_i64()
+    }
+    tar_parse_octal(b)?
+}
+
+priv fn tar_parse_nonneg_numeric(b: [u8]) -> u64 fails { CoreError } {
+    let v = tar_parse_numeric(b)?
+    if v < 0i64 {
+        fail CoreError { msg: "negative tar numeric field" }
+    }
+    v.to_u64()
+}
+
+priv fn tar_parse_decimal_u64(s: str) -> u64 fails { CoreError } {
+    let b: [u8] = s
+    if b.len == 0u64 {
+        fail CoreError { msg: "empty tar decimal integer" }
+    }
+    let v_opt: Option<u64> = try std.num.parse_u64(s)
+    let .Some(v) = v_opt else {
+        fail CoreError { msg: "invalid tar decimal integer \"$s\"" }
+    }
+    if v > 9_223_372_036_854_775_807u64 {
+        fail CoreError { msg: "tar decimal integer exceeds i64" }
+    }
+    v
+}
+
+priv fn tar_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tar_verify_and_detect_format(blk: [u8]) -> TarFormat fails { CoreError } {
+    let want = tar_parse_octal(blk[148u64..156u64])?
+    let unsigned_sum: i64 = 0i64
+    let signed_sum: i64 = 0i64
+    for i in 0u64..512u64 {
+        let c: u8 = if i >= 148u64 && i < 156u64 { 0x20u8 } else { blk[i] }
+        unsigned_sum += c.to_i64()
+        let sb: i64 = if c >= 128u8 { c.to_i64() - 256i64 } else { c.to_i64() }
+        signed_sum += sb
+    }
+    if want != unsigned_sum && want != signed_sum {
+        fail CoreError { msg: "invalid tar header checksum" }
+    }
+    let magic: [u8] = blk[257u64..263u64]
+    let version: [u8] = blk[263u64..265u64]
+    let trailer: [u8] = blk[508u64..512u64]
+    if tar_bytes_eq(magic, b"ustar\x00") && tar_bytes_eq(trailer, b"tar\x00") {
+        return TarFormat.Star
+    }
+    if tar_bytes_eq(magic, b"ustar\x00") {
+        return TarFormat.Ustar
+    }
+    if tar_bytes_eq(magic, b"ustar ") && tar_bytes_eq(version, b" \x00") {
+        return TarFormat.Gnu
+    }
+    TarFormat.V7
+}
+
+priv fn tar_valid_pax_record(k: str, v: str) -> bool {
+    if k.is_empty() || k.contains("=") {
+        return false
+    }
+    let kb: [u8] = k
+    if std.bytes.find_byte(kb, 0u64, kb.len, 0u8) < kb.len {
+        return false
+    }
+    if k == "path" || k == "linkpath" || k == "uname" || k == "gname" {
+        let vb: [u8] = v
+        if std.bytes.find_byte(vb, 0u64, vb.len, 0u8) < vb.len {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a PAX extended header payload into key-value records, converting GNU sparse 0.0
+/// (`GNU.sparse.offset`/`GNU.sparse.numbytes` pairs) into `GNU.sparse.map` just like Go.
+priv fn tar_parse_pax_records(raw: [u8]) -> Map<str, str> fails { CoreError } {
+    let out: Map<str, str> = Map.new<str, str>()
+    let sparse_map_parts: Vec<str> = Vec.new<str>()
+    let pos: u64 = 0u64
+
+    while pos < raw.len {
+        let sp = std.bytes.find_byte(raw, pos, raw.len, ' ')
+        if sp >= raw.len || sp == pos {
+            fail CoreError { msg: "invalid PAX record length" }
+        }
+        let len_slice: [u8] = raw[pos..sp]
+        let .Ok(len_str) = (try std.text.from_utf8_slice(len_slice)) else {
+            fail CoreError { msg: "invalid PAX record length" }
+        }
+        let rl_opt: Option<u64> = try std.num.parse_u64(len_str)
+        let .Some(rec_len) = rl_opt else {
+            fail CoreError { msg: "invalid PAX record length" }
+        }
+        let rem_total = raw.len - pos
+        if rec_len < 5u64 || rec_len > rem_total {
+            fail CoreError { msg: "invalid PAX record length" }
+        }
+        let hdr_len = (sp - pos) + 1u64
+        if rec_len <= hdr_len {
+            fail CoreError { msg: "invalid PAX record length" }
+        }
+        let rec_end = pos + rec_len
+        if raw[rec_end - 1u64] != '\n' {
+            fail CoreError { msg: "PAX record missing trailing newline" }
+        }
+        let body_start = sp + 1u64
+        let body_end = rec_end - 1u64
+        let eq = std.bytes.find_byte(raw, body_start, body_end, '=')
+        if eq >= body_end {
+            fail CoreError { msg: "PAX record missing '='" }
+        }
+        let k = std.text.from_utf8_lossy(raw[body_start..eq])
+        let v = std.text.from_utf8_lossy(raw[eq + 1u64..body_end])
+        if !tar_valid_pax_record(k, v) {
+            fail CoreError { msg: "invalid PAX record key/value" }
+        }
+        if k == "GNU.sparse.offset" || k == "GNU.sparse.numbytes" {
+            let even: bool = (sparse_map_parts.len() & 1u64) == 0u64
+            if (even && k != "GNU.sparse.offset")
+                || (!even && k != "GNU.sparse.numbytes")
+                || v.contains(",")
+            {
+                fail CoreError { msg: "invalid PAX 0.0 sparse records" }
+            }
+            sparse_map_parts.push(move v)
+        } else {
+            out.insert(move k, move v)
+        }
+        pos = rec_end
+    }
+
+    if !sparse_map_parts.is_empty() {
+        let joined = std.text.join(sparse_map_parts, ",")
+        out.insert("GNU.sparse.map", move joined)
+    }
+    out
+}
+
+priv fn tar_validate_sparse_entries(
+    spd: Vec<SparseDataSeg>,
+    logical_size: u64,
+    phys_size: u64,
+) fails { CoreError } {
+    let prev_end: u64 = 0u64
+    let sum_data: u64 = 0u64
+    for i in 0u64..spd.len() {
+        let seg = spd[i]
+        if seg.length > logical_size || seg.offset > logical_size - seg.length {
+            fail CoreError { msg: "sparse entry exceeds logical file size" }
+        }
+        if prev_end > seg.offset {
+            fail CoreError { msg: "sparse entries overlap or are out of order" }
+        }
+        prev_end = seg.offset + seg.length
+        sum_data += seg.length
+    }
+    if sum_data > phys_size {
+        fail CoreError { msg: "sparse file references non-existent data" }
+    }
+    if sum_data < phys_size {
+        fail CoreError { msg: "sparse file contains unreferenced data" }
+    }
+}
+
+priv fn tar_parse_pax_0x1_map(pax: Map<str, str>) -> Vec<SparseDataSeg> fails { CoreError } {
+    let num_str: str = if pax.get_view("GNU.sparse.numblocks") is .Some(v) {
+        v.to_owned()
+    } else {
+        fail CoreError { msg: "missing GNU.sparse.numblocks" }
+    }
+    let num_blocks = tar_parse_decimal_u64(num_str)?
+    if num_blocks > 500_000u64 {
+        fail CoreError { msg: "GNU.sparse.numblocks too large" }
+    }
+    let map_str: str = if pax.get_view("GNU.sparse.map") is .Some(v) {
+        v.to_owned()
+    } else {
+        ""
+    }
+    let out: Vec<SparseDataSeg> = Vec.with_capacity(num_blocks)
+    if num_blocks == 0u64 {
+        if !map_str.is_empty() {
+            fail CoreError { msg: "unexpected GNU.sparse.map entries for zero numblocks" }
+        }
+        return out
+    }
+    if map_str.is_empty() {
+        fail CoreError { msg: "empty GNU.sparse.map" }
+    }
+    let parts = map_str.split(",")
+    if parts.len() != num_blocks * 2u64 {
+        fail CoreError { msg: "GNU.sparse.map entry count mismatch" }
+    }
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let off = tar_parse_decimal_u64(parts[i])?
+        let len = tar_parse_decimal_u64(parts[i + 1u64])?
+        out.push(SparseDataSeg { offset: off, length: len })
+        i += 2u64
+    }
+    out
+}
+
+priv fn tar_parse_pax_1x0_entries(buf: [u8], num_entries: u64) -> Vec<SparseDataSeg> fails { CoreError } {
+    let out: Vec<SparseDataSeg> = Vec.with_capacity(num_entries)
+    // Skip the first line (num_entries) already parsed.
+    let first_nl = std.bytes.find_byte(buf, 0u64, buf.len, '\n')
+    if first_nl >= buf.len {
+        fail CoreError { msg: "malformed PAX 1.0 sparse map" }
+    }
+    let pos: u64 = first_nl + 1u64
+    for _ in 0u64..num_entries {
+        let nl1 = std.bytes.find_byte(buf, pos, buf.len, '\n')
+        if nl1 >= buf.len {
+            fail CoreError { msg: "truncated PAX 1.0 sparse map" }
+        }
+        let .Ok(off_s) = (try std.text.from_utf8_slice(buf[pos..nl1])) else {
+            fail CoreError { msg: "invalid PAX 1.0 sparse offset" }
+        }
+        let off = tar_parse_decimal_u64(off_s)?
+        pos = nl1 + 1u64
+
+        let nl2 = std.bytes.find_byte(buf, pos, buf.len, '\n')
+        if nl2 >= buf.len {
+            fail CoreError { msg: "truncated PAX 1.0 sparse map" }
+        }
+        let .Ok(len_s) = (try std.text.from_utf8_slice(buf[pos..nl2])) else {
+            fail CoreError { msg: "invalid PAX 1.0 sparse length" }
+        }
+        let len = tar_parse_decimal_u64(len_s)?
+        pos = nl2 + 1u64
+        out.push(SparseDataSeg { offset: off, length: len })
+    }
+    out
+}
+
+priv fn tar_fail(mut r: StreamTar, msg: str) -> CoreError {
+    r.state = TarState.Failed
+    r.sticky_err = msg.clone()
+    CoreError { msg: msg.clone() }
+}
+
+priv fn tar_compact(mut r: StreamTar) {
+    if r.pos > 0u64 && (r.pos == r.buf.len() || r.pos >= 4096u64) {
+        r.buf.consume(r.pos)
+        r.pos = 0u64
+    }
+}
+
+priv fn tar_avail(r: StreamTar) -> u64 {
+    r.buf.len() - r.pos
+}
+
+priv fn tar_advance(mut r: StreamTar, n: u64) {
+    r.pos += n
+    r.consumed += n
+}
+
+priv fn tar_clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let ks: [str] = m.keys_view()
+    for i in 0u64..ks.len {
+        let k = ks[i]
+        if m.get_view(k) is .Some(v) {
+            out.insert(k.clone(), v.to_owned())
+        }
+    }
+    out
+}
+
+priv fn tar_take_cur_header(mut r: StreamTar) -> TarEntryHeader {
+    let hdr = TarEntryHeader {
+        name: r.cur_hdr_name.clone(),
+        linkname: r.cur_hdr_linkname.clone(),
+        uname: r.cur_hdr_uname.clone(),
+        gname: r.cur_hdr_gname.clone(),
+        typeflag: r.cur_hdr_typeflag,
+        size: r.cur_hdr_logical_size,
+        pax: tar_clone_str_map(r.cur_hdr_pax),
+    }
+    r.cur_hdr_name = ""
+    r.cur_hdr_linkname = ""
+    r.cur_hdr_uname = ""
+    r.cur_hdr_gname = ""
+    r.cur_hdr_pax = Map.new<str, str>()
+    hdr
+}
+
+priv fn tar_map_str_or_empty(m: Map<str, str>, key: str) -> str {
+    if m.get_view(key) is .Some(v) {
+        return v.to_owned()
+    }
+    ""
+}
+
+priv fn tar_ensure_zero_buf(mut r: StreamTar) {
+    if r.zero_buf.len() < ZERO_HOLE_CHUNK {
+        let zb = std.bytes.Bytes.zeroed(ZERO_HOLE_CHUNK)
+        r.zero_buf = std.bytes.Bytes.into_vec(move zb)
+    }
+}
+
+/// Pulls the next tar step from buffered chunks.
+/// Slices returned by `TarStep.Data { start, len }` index into `r.buffer()` and remain valid
+/// until the next call to `r.next()` or `r.push(...)`.
+pub fn StreamTar.next(mut r: StreamTar) -> TarStep fails { CoreError } {
+    r.emit_from_zero = false
+    tar_compact(mut r)
+
+    loop {
+        match r.state {
+            .Failed => {
+                fail CoreError { msg: r.sticky_err.clone() }
+            },
+            .Done => {
+                return TarStep.End
+            },
+            .ReadHeader => {
+                let avail = tar_avail(r)
+                if avail < TAR_BLOCK_SIZE {
+                    if !r.eof {
+                        return TarStep.NeedMore
+                    }
+                    if avail == 0u64 {
+                        r.state = TarState.Done
+                        return TarStep.End
+                    }
+                    fail tar_fail(mut r, "unexpected EOF in tar header")
+                }
+
+                let start = r.pos
+                let view_all: [u8] = r.buf.view_of()
+                let blk: [u8] = view_all[start..start + TAR_BLOCK_SIZE]
+                if tar_is_zero_block(blk) {
+                    tar_advance(mut r, TAR_BLOCK_SIZE)
+                    r.state = TarState.ReadSecondZero
+                    continue
+                }
+
+                let .Ok(fmt) = (try tar_verify_and_detect_format(blk)) else {
+                    fail tar_fail(mut r, "invalid tar header checksum")
+                }
+                let typeflag: u8 = blk[156u64]
+                let name: str = tar_parse_cstring(blk[0u64..100u64])
+                let linkname: str = tar_parse_cstring(blk[157u64..257u64])
+                let .Ok(size) = (try tar_parse_nonneg_numeric(blk[124u64..136u64])) else {
+                    fail tar_fail(mut r, "invalid tar header size")
+                }
+                let .Ok(_) = (try tar_parse_numeric(blk[100u64..108u64])) else {
+                    fail tar_fail(mut r, "invalid tar header mode")
+                }
+                let .Ok(_) = (try tar_parse_numeric(blk[108u64..116u64])) else {
+                    fail tar_fail(mut r, "invalid tar header uid")
+                }
+                let .Ok(_) = (try tar_parse_numeric(blk[116u64..124u64])) else {
+                    fail tar_fail(mut r, "invalid tar header gid")
+                }
+                let .Ok(_) = (try tar_parse_numeric(blk[136u64..148u64])) else {
+                    fail tar_fail(mut r, "invalid tar header mtime")
+                }
+
+                let uname: str = ""
+                let gname: str = ""
+                let prefix: str = ""
+                if !(fmt is .V7) {
+                    uname = tar_parse_cstring(blk[265u64..297u64])
+                    gname = tar_parse_cstring(blk[297u64..329u64])
+                    match fmt {
+                        .Ustar => {
+                            prefix = tar_parse_cstring(blk[345u64..500u64])
+                        },
+                        .Star => {
+                            prefix = tar_parse_cstring(blk[345u64..476u64])
+                        },
+                        .Gnu => {
+                            // Pre-Go1.8 fallback when atime/ctime fail numeric parse and prefix is ASCII.
+                            let atime_bad: bool = blk[345u64] != 0u8 && (try tar_parse_numeric(blk[345u64..357u64])).is_err()
+                            let ctime_bad: bool = blk[357u64] != 0u8 && (try tar_parse_numeric(blk[357u64..369u64])).is_err()
+                            if atime_bad || ctime_bad {
+                                let cand = tar_parse_cstring(blk[345u64..500u64])
+                                if tar_is_ascii(cand) {
+                                    prefix = move cand
+                                }
+                            }
+                        },
+                        .V7 => {},
+                    }
+                    if !prefix.is_empty() {
+                        name = "$prefix/$name"
+                    }
+                }
+
+                // Extract GNU sparse header fields while `blk` is still valid.
+                let is_old_gnu_sparse: bool = typeflag == 'S'
+                let gnu_real_size: u64 = 0u64
+                let gnu_sparse_is_ext: bool = false
+                let gnu_spd: Vec<SparseDataSeg> = Vec.new<SparseDataSeg>()
+                if is_old_gnu_sparse {
+                    if !(fmt is .Gnu) {
+                        fail tar_fail(mut r, "invalid GNU sparse header format")
+                    }
+                    let .Ok(rs) = (try tar_parse_nonneg_numeric(blk[483u64..495u64])) else {
+                        fail tar_fail(mut r, "invalid GNU sparse realsize")
+                    }
+                    gnu_real_size = rs
+                    for si in 0u64..4u64 {
+                        let base_off = 386u64 + si * 24u64
+                        if blk[base_off] == 0u8 {
+                            break
+                        }
+                        let .Ok(so) = (try tar_parse_nonneg_numeric(blk[base_off..base_off + 12u64])) else {
+                            fail tar_fail(mut r, "invalid GNU sparse offset")
+                        }
+                        let .Ok(sl) = (try tar_parse_nonneg_numeric(blk[base_off + 12u64..base_off + 24u64])) else {
+                            fail tar_fail(mut r, "invalid GNU sparse length")
+                        }
+                        gnu_spd.push(SparseDataSeg { offset: so, length: sl })
+                    }
+                    gnu_sparse_is_ext = blk[482u64] > 0u8
+                }
+
+                // Advance past the 512-byte header block.
+                tar_advance(mut r, TAR_BLOCK_SIZE)
+
+                // Handle meta-headers ('x', 'g', 'L', 'K').
+                if typeflag == 'x' || typeflag == 'g' || typeflag == 'L' || typeflag == 'K' {
+                    if size > MAX_SPECIAL_FILE_SIZE {
+                        fail tar_fail(mut r, "tar special header exceeds 1 MiB")
+                    }
+                    r.special_kind = typeflag
+                    r.special_buf.clear()
+                    r.special_rem = size
+                    r.special_pad = tar_block_padding(size)
+                    r.special_global_name = move name
+                    r.state = TarState.ReadSpecialData
+                    continue
+                }
+
+                // Merge global PAX + pending local PAX (local overrides global).
+                let merged_pax: Map<str, str> = tar_clone_str_map(r.global_pax)
+                if r.has_pending_pax {
+                    let pks: [str] = r.pending_pax.keys_view()
+                    for i in 0u64..pks.len {
+                        let k = pks[i]
+                        if r.pending_pax.get_view(k) is .Some(v) {
+                            merged_pax.insert(k.clone(), v.to_owned())
+                        }
+                    }
+                    r.pending_pax = Map.new<str, str>()
+                    r.has_pending_pax = false
+                }
+
+                // Apply PAX overrides to header fields (non-empty values override USTAR).
+                if merged_pax.len() > 0u64 {
+                    let pv_path = tar_map_str_or_empty(merged_pax, "path")
+                    if !pv_path.is_empty() {
+                        name = move pv_path
+                    }
+                    let pv_link = tar_map_str_or_empty(merged_pax, "linkpath")
+                    if !pv_link.is_empty() {
+                        linkname = move pv_link
+                    }
+                    let pv_uname = tar_map_str_or_empty(merged_pax, "uname")
+                    if !pv_uname.is_empty() {
+                        uname = move pv_uname
+                    }
+                    let pv_gname = tar_map_str_or_empty(merged_pax, "gname")
+                    if !pv_gname.is_empty() {
+                        gname = move pv_gname
+                    }
+                    let pv_size = tar_map_str_or_empty(merged_pax, "size")
+                    if !pv_size.is_empty() {
+                        let .Ok(ps) = (try tar_parse_decimal_u64(pv_size)) else {
+                            fail tar_fail(mut r, "invalid PAX size record")
+                        }
+                        size = ps
+                    }
+                }
+
+                // Apply GNU long name / link overrides.
+                if r.has_gnu_long_name {
+                    name = r.pending_gnu_long_name.clone()
+                    r.pending_gnu_long_name = ""
+                    r.has_gnu_long_name = false
+                }
+                if r.has_gnu_long_link {
+                    linkname = r.pending_gnu_long_link.clone()
+                    r.pending_gnu_long_link = ""
+                    r.has_gnu_long_link = false
+                }
+
+                // Normalize TypeRegA ('\0') -> TypeDir (if trailing '/') or TypeReg ('0').
+                if typeflag == 0u8 {
+                    if name.ends_with("/") {
+                        typeflag = '5'
+                    } else {
+                        typeflag = '0'
+                    }
+                }
+
+                let is_hdr_only = tar_is_header_only_type(typeflag)
+                let phys_size: u64 = if is_hdr_only { 0u64 } else { size }
+                let pad: u64 = tar_block_padding(phys_size)
+
+                // Old GNU sparse ('S')
+                if is_old_gnu_sparse {
+                    if is_hdr_only {
+                        fail tar_fail(mut r, "header-only entry cannot be sparse")
+                    }
+                    r.cur_hdr_name = move name
+                    r.cur_hdr_linkname = move linkname
+                    r.cur_hdr_uname = move uname
+                    r.cur_hdr_gname = move gname
+                    r.cur_hdr_typeflag = typeflag
+                    r.cur_hdr_logical_size = gnu_real_size
+                    r.cur_hdr_pax = move merged_pax
+                    r.cur_phys_rem = phys_size
+                    r.cur_pad = pad
+                    r.sparse_entries = move gnu_spd
+                    r.sparse_ext_blocks = 0u64
+                    if gnu_sparse_is_ext {
+                        r.state = TarState.ReadGnuSparseExt
+                        continue
+                    }
+                    let .Ok(_) = (try tar_validate_sparse_entries(r.sparse_entries, r.cur_hdr_logical_size, r.cur_phys_rem)) else {
+                        fail tar_fail(mut r, "invalid GNU sparse map")
+                    }
+                    r.sparse_seg_idx = 0u64
+                    r.sparse_logical_pos = 0u64
+                    r.state = TarState.StreamSparseData
+                    return TarStep.Entry(tar_take_cur_header(mut r))
+                }
+
+                // PAX sparse (0.0 / 0.1 / 1.0)
+                let sp_major = tar_map_str_or_empty(merged_pax, "GNU.sparse.major")
+                let sp_minor = tar_map_str_or_empty(merged_pax, "GNU.sparse.minor")
+                let sp_map = tar_map_str_or_empty(merged_pax, "GNU.sparse.map")
+                let is_pax_sparse_0x: bool = (sp_major == "0" && (sp_minor == "0" || sp_minor == "1"))
+                    || (sp_major.is_empty() && sp_minor.is_empty() && !sp_map.is_empty())
+                let is_pax_sparse_1x0: bool = sp_major == "1" && sp_minor == "0"
+
+                if is_pax_sparse_0x || is_pax_sparse_1x0 {
+                    if is_hdr_only {
+                        fail tar_fail(mut r, "header-only entry cannot be PAX sparse")
+                    }
+                    let sp_name = tar_map_str_or_empty(merged_pax, "GNU.sparse.name")
+                    if !sp_name.is_empty() {
+                        name = move sp_name
+                    }
+                    let logical_size: u64 = size
+                    let sp_sz = tar_map_str_or_empty(merged_pax, "GNU.sparse.size")
+                    let sp_rsz = if !sp_sz.is_empty() {
+                        move sp_sz
+                    } else {
+                        tar_map_str_or_empty(merged_pax, "GNU.sparse.realsize")
+                    }
+                    if !sp_rsz.is_empty() {
+                        let .Ok(lsz) = (try tar_parse_decimal_u64(sp_rsz)) else {
+                            fail tar_fail(mut r, "invalid PAX sparse size")
+                        }
+                        logical_size = lsz
+                    }
+
+                    if is_pax_sparse_0x {
+                        let .Ok(spd) = (try tar_parse_pax_0x1_map(merged_pax)) else {
+                            fail tar_fail(mut r, "invalid PAX 0.x sparse map")
+                        }
+                        let .Ok(_) = (try tar_validate_sparse_entries(spd, logical_size, phys_size)) else {
+                            fail tar_fail(mut r, "invalid PAX 0.x sparse map")
+                        }
+                        r.cur_hdr_logical_size = logical_size
+                        r.cur_phys_rem = phys_size
+                        r.cur_pad = pad
+                        r.sparse_entries = move spd
+                        r.sparse_seg_idx = 0u64
+                        r.sparse_logical_pos = 0u64
+                        r.state = TarState.StreamSparseData
+                        return TarStep.Entry(TarEntryHeader {
+                            name: move name,
+                            linkname: move linkname,
+                            uname: move uname,
+                            gname: move gname,
+                            typeflag,
+                            size: logical_size,
+                            pax: move merged_pax,
+                        })
+                    }
+
+                    // PAX 1.0: sparse map is stored in the leading 512B blocks of physical data.
+                    r.cur_hdr_name = move name
+                    r.cur_hdr_linkname = move linkname
+                    r.cur_hdr_uname = move uname
+                    r.cur_hdr_gname = move gname
+                    r.cur_hdr_typeflag = typeflag
+                    r.cur_hdr_logical_size = logical_size
+                    r.cur_hdr_pax = move merged_pax
+                    r.cur_phys_rem = phys_size
+                    r.cur_pad = pad
+                    r.pax10_buf.clear()
+                    r.pax10_newlines = 0u64
+                    r.pax10_num_entries = -1i64
+                    r.pax10_total_bytes = 0u64
+                    r.state = TarState.ReadPaxSparse1x0
+                    continue
+                }
+
+                // Normal (non-sparse) entry.
+                r.cur_phys_rem = phys_size
+                r.cur_pad = pad
+                r.state = TarState.StreamRegData
+                return TarStep.Entry(TarEntryHeader {
+                    name: move name,
+                    linkname: move linkname,
+                    uname: move uname,
+                    gname: move gname,
+                    typeflag,
+                    size,
+                    pax: move merged_pax,
+                })
+            },
+            .ReadSecondZero => {
+                let avail = tar_avail(r)
+                if avail < TAR_BLOCK_SIZE {
+                    if !r.eof {
+                        return TarStep.NeedMore
+                    }
+                    if avail == 0u64 {
+                        r.state = TarState.Done
+                        return TarStep.End
+                    }
+                    fail tar_fail(mut r, "unexpected EOF after tar zero block")
+                }
+                let start = r.pos
+                let view_all: [u8] = r.buf.view_of()
+                let blk: [u8] = view_all[start..start + TAR_BLOCK_SIZE]
+                if !tar_is_zero_block(blk) {
+                    fail tar_fail(mut r, "invalid tar header after zero block")
+                }
+                tar_advance(mut r, TAR_BLOCK_SIZE)
+                r.tail_bytes_seen = 0u64
+                r.state = TarState.DrainTail
+            },
+            .ReadSpecialData => {
+                if r.special_rem > 0u64 {
+                    let avail = tar_avail(r)
+                    if avail == 0u64 {
+                        if !r.eof {
+                            return TarStep.NeedMore
+                        }
+                        fail tar_fail(mut r, "unexpected EOF in tar special header")
+                    }
+                    let take = if avail < r.special_rem { avail } else { r.special_rem }
+                    let start = r.pos
+                    let view_all: [u8] = r.buf.view_of()
+                    r.special_buf.push_bytes(view_all[start..start + take])
+                    tar_advance(mut r, take)
+                    r.special_rem -= take
+                }
+                if r.special_rem == 0u64 {
+                    r.state = TarState.SkipSpecialPad
+                }
+            },
+            .SkipSpecialPad => {
+                if r.special_pad > 0u64 {
+                    let avail = tar_avail(r)
+                    if avail == 0u64 {
+                        if !r.eof {
+                            return TarStep.NeedMore
+                        }
+                        fail tar_fail(mut r, "unexpected EOF in tar special header padding")
+                    }
+                    let take = if avail < r.special_pad { avail } else { r.special_pad }
+                    tar_advance(mut r, take)
+                    r.special_pad -= take
+                }
+                if r.special_pad == 0u64 {
+                    let kind = r.special_kind
+                    if kind == 'L' {
+                        r.pending_gnu_long_name = tar_parse_cstring(r.special_buf.view_of())
+                        r.has_gnu_long_name = true
+                        r.special_buf.clear()
+                        r.state = TarState.ReadHeader
+                    } else if kind == 'K' {
+                        r.pending_gnu_long_link = tar_parse_cstring(r.special_buf.view_of())
+                        r.has_gnu_long_link = true
+                        r.special_buf.clear()
+                        r.state = TarState.ReadHeader
+                    } else if kind == 'x' {
+                        let .Ok(recs) = (try tar_parse_pax_records(r.special_buf.view_of())) else {
+                            fail tar_fail(mut r, "invalid PAX extended header")
+                        }
+                        r.special_buf.clear()
+                        r.pending_pax = move recs
+                        r.has_pending_pax = true
+                        r.state = TarState.ReadHeader
+                    } else {
+                        // 'g' global PAX header: update persistent global PAX AND emit entry!
+                        let .Ok(recs) = (try tar_parse_pax_records(r.special_buf.view_of())) else {
+                            fail tar_fail(mut r, "invalid global PAX header")
+                        }
+                        r.special_buf.clear()
+                        let rks: [str] = recs.keys_view()
+                        for i in 0u64..rks.len {
+                            let k = rks[i]
+                            if recs.get_view(k) is .Some(v) {
+                                if v.is_empty() {
+                                    let _ = r.global_pax.remove(k)
+                                } else {
+                                    r.global_pax.insert(k.clone(), v.to_owned())
+                                }
+                            }
+                        }
+                        let gname_out: str = r.special_global_name.clone()
+                        r.special_global_name = ""
+                        let gpath = tar_map_str_or_empty(recs, "path")
+                        if !gpath.is_empty() {
+                            gname_out = move gpath
+                        }
+                        r.cur_phys_rem = 0u64
+                        r.cur_pad = 0u64
+                        r.state = TarState.StreamRegData
+                        return TarStep.Entry(TarEntryHeader {
+                            name: move gname_out,
+                            linkname: "",
+                            uname: "",
+                            gname: "",
+                            typeflag: 'g',
+                            size: 0u64,
+                            pax: move recs,
+                        })
+                    }
+                }
+            },
+            .ReadGnuSparseExt => {
+                let avail = tar_avail(r)
+                if avail < TAR_BLOCK_SIZE {
+                    if !r.eof {
+                        return TarStep.NeedMore
+                    }
+                    fail tar_fail(mut r, "unexpected EOF in GNU sparse extension header")
+                }
+                r.sparse_ext_blocks += 1u64
+                if r.sparse_ext_blocks > MAX_SPARSE_EXT_BLOCKS {
+                    fail tar_fail(mut r, "GNU sparse extension map too long")
+                }
+                let start = r.pos
+                let view_all: [u8] = r.buf.view_of()
+                let blk: [u8] = view_all[start..start + TAR_BLOCK_SIZE]
+                for si in 0u64..21u64 {
+                    let base_off = si * 24u64
+                    if blk[base_off] == 0u8 {
+                        break
+                    }
+                    let .Ok(so) = (try tar_parse_nonneg_numeric(blk[base_off..base_off + 12u64])) else {
+                        fail tar_fail(mut r, "invalid GNU sparse extension offset")
+                    }
+                    let .Ok(sl) = (try tar_parse_nonneg_numeric(blk[base_off + 12u64..base_off + 24u64])) else {
+                        fail tar_fail(mut r, "invalid GNU sparse extension length")
+                    }
+                    r.sparse_entries.push(SparseDataSeg { offset: so, length: sl })
+                }
+                let is_ext: bool = blk[504u64] > 0u8
+                tar_advance(mut r, TAR_BLOCK_SIZE)
+                if !is_ext {
+                    let .Ok(_) = (try tar_validate_sparse_entries(r.sparse_entries, r.cur_hdr_logical_size, r.cur_phys_rem)) else {
+                        fail tar_fail(mut r, "invalid GNU sparse map")
+                    }
+                    r.sparse_seg_idx = 0u64
+                    r.sparse_logical_pos = 0u64
+                    r.state = TarState.StreamSparseData
+                    return TarStep.Entry(tar_take_cur_header(mut r))
+                }
+            },
+            .ReadPaxSparse1x0 => {
+                let needed: u64 = if r.pax10_num_entries < 0i64 {
+                    1u64
+                } else {
+                    1u64 + (r.pax10_num_entries.to_u64() * 2u64)
+                }
+                if r.pax10_newlines < needed {
+                    if r.cur_phys_rem < TAR_BLOCK_SIZE {
+                        fail tar_fail(mut r, "truncated PAX 1.0 sparse map")
+                    }
+                    let avail = tar_avail(r)
+                    if avail < TAR_BLOCK_SIZE {
+                        if !r.eof {
+                            return TarStep.NeedMore
+                        }
+                        fail tar_fail(mut r, "unexpected EOF in PAX 1.0 sparse map")
+                    }
+                    r.pax10_total_bytes += TAR_BLOCK_SIZE
+                    if r.pax10_total_bytes > MAX_SPECIAL_FILE_SIZE {
+                        fail tar_fail(mut r, "PAX 1.0 sparse map too long")
+                    }
+                    let start = r.pos
+                    let view_all: [u8] = r.buf.view_of()
+                    let blk: [u8] = view_all[start..start + TAR_BLOCK_SIZE]
+                    r.pax10_buf.push_bytes(blk)
+                    for i in 0u64..TAR_BLOCK_SIZE {
+                        if blk[i] == '\n' {
+                            r.pax10_newlines += 1u64
+                        }
+                    }
+                    tar_advance(mut r, TAR_BLOCK_SIZE)
+                    r.cur_phys_rem -= TAR_BLOCK_SIZE
+                    if r.pax10_num_entries < 0i64 && r.pax10_newlines >= 1u64 {
+                        let pb: [u8] = r.pax10_buf.view_of()
+                        let nl = std.bytes.find_byte(pb, 0u64, pb.len, '\n')
+                        let .Ok(cnt_s) = (try std.text.from_utf8_slice(pb[0u64..nl])) else {
+                            fail tar_fail(mut r, "invalid PAX 1.0 sparse entry count")
+                        }
+                        let .Ok(cnt) = (try tar_parse_decimal_u64(cnt_s)) else {
+                            fail tar_fail(mut r, "invalid PAX 1.0 sparse entry count")
+                        }
+                        if cnt > 500_000u64 {
+                            fail tar_fail(mut r, "PAX 1.0 sparse entry count too large")
+                        }
+                        r.pax10_num_entries = cnt.to_i64()
+                    }
+                    continue
+                }
+                let .Ok(spd) = (try tar_parse_pax_1x0_entries(r.pax10_buf.view_of(), r.pax10_num_entries.to_u64())) else {
+                    fail tar_fail(mut r, "invalid PAX 1.0 sparse map")
+                }
+                r.pax10_buf.clear()
+                let .Ok(_) = (try tar_validate_sparse_entries(spd, r.cur_hdr_logical_size, r.cur_phys_rem)) else {
+                    fail tar_fail(mut r, "invalid PAX 1.0 sparse map")
+                }
+                r.sparse_entries = move spd
+                r.sparse_seg_idx = 0u64
+                r.sparse_logical_pos = 0u64
+                r.state = TarState.StreamSparseData
+                return TarStep.Entry(tar_take_cur_header(mut r))
+            },
+            .StreamRegData => {
+                if r.cur_phys_rem == 0u64 {
+                    if r.cur_pad > 0u64 {
+                        r.state = TarState.SkipEntryPad
+                    } else {
+                        r.state = TarState.ReadHeader
+                    }
+                    return TarStep.EntryEnd
+                }
+                let avail = tar_avail(r)
+                if avail == 0u64 {
+                    if !r.eof {
+                        return TarStep.NeedMore
+                    }
+                    fail tar_fail(mut r, "unexpected EOF in tar entry data")
+                }
+                let take = if avail < r.cur_phys_rem { avail } else { r.cur_phys_rem }
+                let start = r.pos
+                tar_advance(mut r, take)
+                r.cur_phys_rem -= take
+                r.emit_from_zero = false
+                return TarStep.Data { start, len: take }
+            },
+            .StreamSparseData => {
+                if r.sparse_logical_pos >= r.cur_hdr_logical_size {
+                    if r.cur_phys_rem > 0u64 {
+                        fail tar_fail(mut r, "sparse file contains unreferenced data")
+                    }
+                    if r.cur_pad > 0u64 {
+                        r.state = TarState.SkipEntryPad
+                    } else {
+                        r.state = TarState.ReadHeader
+                    }
+                    return TarStep.EntryEnd
+                }
+                while r.sparse_seg_idx < r.sparse_entries.len() {
+                    let seg = r.sparse_entries[r.sparse_seg_idx]
+                    if r.sparse_logical_pos >= seg.offset + seg.length {
+                        r.sparse_seg_idx += 1u64
+                    } else {
+                        break
+                    }
+                }
+                let in_hole: bool = if r.sparse_seg_idx >= r.sparse_entries.len() {
+                    true
+                } else {
+                    r.sparse_logical_pos < r.sparse_entries[r.sparse_seg_idx].offset
+                }
+                if in_hole {
+                    let hole_end: u64 = if r.sparse_seg_idx < r.sparse_entries.len() {
+                        r.sparse_entries[r.sparse_seg_idx].offset
+                    } else {
+                        r.cur_hdr_logical_size
+                    }
+                    let hole_rem = hole_end - r.sparse_logical_pos
+                    let chunk = if hole_rem < ZERO_HOLE_CHUNK { hole_rem } else { ZERO_HOLE_CHUNK }
+                    tar_ensure_zero_buf(mut r)
+                    r.sparse_logical_pos += chunk
+                    r.emit_from_zero = true
+                    return TarStep.Data { start: 0u64, len: chunk }
+                }
+                let seg = r.sparse_entries[r.sparse_seg_idx]
+                let seg_rem = (seg.offset + seg.length) - r.sparse_logical_pos
+                let avail = tar_avail(r)
+                if avail == 0u64 {
+                    if !r.eof {
+                        return TarStep.NeedMore
+                    }
+                    fail tar_fail(mut r, "unexpected EOF in sparse tar entry data")
+                }
+                let want = if seg_rem < r.cur_phys_rem { seg_rem } else { r.cur_phys_rem }
+                if want == 0u64 {
+                    fail tar_fail(mut r, "sparse file references non-existent data")
+                }
+                let take = if avail < want { avail } else { want }
+                let start = r.pos
+                tar_advance(mut r, take)
+                r.cur_phys_rem -= take
+                r.sparse_logical_pos += take
+                r.emit_from_zero = false
+                return TarStep.Data { start, len: take }
+            },
+            .SkipEntryPad => {
+                if r.cur_pad > 0u64 {
+                    let avail = tar_avail(r)
+                    if avail == 0u64 {
+                        if !r.eof {
+                            return TarStep.NeedMore
+                        }
+                        fail tar_fail(mut r, "unexpected EOF in tar entry padding")
+                    }
+                    let take = if avail < r.cur_pad { avail } else { r.cur_pad }
+                    tar_advance(mut r, take)
+                    r.cur_pad -= take
+                }
+                if r.cur_pad == 0u64 {
+                    r.state = TarState.ReadHeader
+                }
+            },
+            .DrainTail => {
+                let avail = tar_avail(r)
+                if avail > 0u64 {
+                    let start = r.pos
+                    let check_len: u64 = if r.max_tail_bytes > 0u64 {
+                        let rem_budget = r.max_tail_bytes - r.tail_bytes_seen
+                        if avail < rem_budget { avail } else { rem_budget }
+                    } else {
+                        avail
+                    }
+                    let view_all: [u8] = r.buf.view_of()
+                    for i in start..start + check_len {
+                        if view_all[i] != 0u8 {
+                            fail tar_fail(mut r, "nonzero data after tar end marker")
+                        }
+                    }
+                    if r.max_tail_bytes > 0u64 && avail > check_len {
+                        fail tar_fail(mut r, "layer tar padding exceeds limit")
+                    }
+                    tar_advance(mut r, avail)
+                    r.tail_bytes_seen += avail
+                }
+                if !r.eof {
+                    return TarStep.NeedMore
+                }
+                r.state = TarState.Done
+                return TarStep.End
+            },
+        }
+    }
+}

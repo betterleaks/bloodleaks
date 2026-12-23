@@ -1,0 +1,222 @@
+namespace bl_redact
+
+priv fn b64_std(data: [u8]) -> str {
+    let alpha: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = data.len
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let v: u32 = (data[i].to_u32() << 16u32) | (data[i + 1u64].to_u32() << 8u32) | data[i + 2u64].to_u32()
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 6u32) & 63u32).to_u64()])
+        out.push_byte(alpha[(v & 63u32).to_u64()])
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let v: u32 = data[i].to_u32() << 16u32
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+    } else if rem == 2u64 {
+        let v: u32 = (data[i].to_u32() << 16u32) | (data[i + 1u64].to_u32() << 8u32)
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 6u32) & 63u32).to_u64()])
+        out.push_byte(61u8)
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_lower(data: [u8]) -> str {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(data.len * 2u64)
+    for i in 0u64..data.len {
+        let c = data[i]
+        out.push_byte(hex[(c >> 4u8).to_u64()])
+        out.push_byte(hex[(c & 0x0Fu8).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+test "capture spans: binary bytes, newlines, optional absent group, specificity, prefilter, allow markers ignored" {
+    let cfg = bl_types.Config {
+        prefilter_expr: "attributes[\"path\"] == \"ignored.log\"",
+        filter_expr: "finding.secret == \"public\"",
+        rules: [
+            bl_types.Rule { id: "assignment", regex: "(key)=(\\w+)", value_group: 2u64, keywords: ["key="], tags: Vec.new(), components: Vec.new(), filter_expr: "finding.secret == \"example\"" },
+            bl_types.Rule { id: "left", regex: "a(bcd)", specificity: 10i64, keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "right", regex: "cdef", keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "newline", regex: "\nBEGIN[^!]*!\n", keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "optional", regex: "(absent)?optional", value_group: 1u64, keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "scoped", path: "\\.log$", regex: "SCOPED", keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+        ],
+    }
+    let r = Redactor.new(cfg, RedactOptions.default())?
+
+    // Build binary input containing 0xFF and 0x00 bytes (exact port of Go TestCaptureSpans)
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0xFFu8)
+    raw.push_str("key key=secret key=example key=public abcdef\nBEGIN🦖")
+    raw.push_byte(0x00u8)
+    raw.push_str("\nend!\noptional key=value gitleaks:allow SCOPED")
+
+    let want_base = std.bytes.Bytes.new()
+    want_base.push_byte(0xFFu8)
+    want_base.push_str("key key=[REDACTED] key=example key=public a[REDACTED]\n[REDACTED]\noptional key=[REDACTED] gitleaks:allow ")
+
+    let got_bytes = r.redact_bytes(raw.view_of())?
+    let want_no_path = std.bytes.Bytes.new()
+    want_no_path.push_bytes(want_base.view_of())
+    want_no_path.push_str("SCOPED")
+    assert bytes_eq(got_bytes.view_of(), want_no_path.view_of())
+
+    // Prefilter pass-through on ignored.log vs scoped match on application.log
+    let ws = r.new_standalone_scratch()
+    defer bl_scan.WorkerScratch.release(move ws)
+    let labels1 = LabelTable.new()
+    let attrs_ign: Map<str, str> = Map.new()
+    attrs_ign.insert("path", "ignored.log")
+    let (out_ign, chg_ign) = r.redact_fragment(raw.view_of(), attrs_ign, mut ws, mut labels1)?
+    assert !chg_ign
+    assert bytes_eq(out_ign.view_of(), raw.view_of())
+
+    let labels2 = LabelTable.new()
+    let attrs_app: Map<str, str> = Map.new()
+    attrs_app.insert("path", "application.log")
+    let (out_app, chg_app) = r.redact_fragment(raw.view_of(), attrs_app, mut ws, mut labels2)?
+    assert chg_app
+    let want_app = std.bytes.Bytes.new()
+    want_app.push_bytes(want_base.view_of())
+    want_app.push_str("[REDACTED]")
+    assert bytes_eq(out_app.view_of(), want_app.view_of())
+}
+
+test "decoded capture spans: base64, nested base64+hex, percent, unicode, decoded label repeats" {
+    let val = "SENSITIVE-CREDENTIAL"
+    let plain = "key=${val}"
+    let cfg = bl_types.Config {
+        rules: [
+            bl_types.Rule {
+                id: "key",
+                regex: "key=(SENSITIVE-CREDENTIAL|PUBLIC-CREDENTIAL)",
+                filter_expr: "finding.secret == \"PUBLIC-CREDENTIAL\"",
+                keywords: Vec.new(),
+                tags: Vec.new(),
+                components: Vec.new(),
+            },
+        ],
+    }
+    let opts = RedactOptions.default()
+    opts.replacement = "***"
+    let r = Redactor.new(cfg, opts)?
+
+    let clean = b64_std("key=PUBLIC-CREDENTIAL")
+    let enc_plain = b64_std(plain)
+    assert r.redact_string("é ${clean} | ${enc_plain} | ${plain}\r\n")? == "é ${clean} | *** | key=***\r\n"
+    assert r.redact_string(b64_std("${plain}\n${plain}"))? == "***"
+    assert r.redact_string("arg=${b64_std(hex_lower(plain))}")? == "arg=***"
+    assert r.redact_string("key=${hex_lower(val)}")? == "key=***"
+    assert r.redact_string("key=SENS%49TIVE-CREDENTIAL!")? == "key=***!"
+    assert r.redact_string("key=SENS\\u0049TIVE-CREDENTIAL!")? == "key=***!"
+    assert r.redact_string("k%2565y=${val} other")? == "k%2565y=*** other"
+    assert r.redact_string("k%2565y=${val} ${val}")? == "k%2565y=*** ***"
+    assert r.redact_string("key=SENS%49TIVE-CREDENTIAL!\nBearer SENS%49TIVE-CREDENTIAL\nBearer ${val}")? == "key=***!\nBearer ***\nBearer ***"
+
+    // Shallow depth 1 does not decode depth-2 nested base64(hex(...))
+    let shallow_opts = RedactOptions.default()
+    shallow_opts.max_decode_depth = 1u64
+    let shallow = Redactor.new(cfg, shallow_opts)?
+    let nested = b64_std(hex_lower(plain))
+    assert shallow.redact_string(nested)? == nested
+}
+
+test "numbered replacements, components, overlaps, and required windowed components" {
+    // 1. Numbered replacements across plain, base64, hex, url, multi-secret blob
+    let cfg1 = bl_types.Config {
+        rules: [
+            bl_types.Rule { id: "first", regex: "key=(FIRST)", specificity: 10i64, keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "token", regex: "key=([A-Z]+)", filter_expr: "finding.secret == \"PUBLIC\"", keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+        ],
+    }
+    let opts1 = RedactOptions.default()
+    opts1.replacement = "<{n}/{n}>"
+    let r1 = Redactor.new(cfg1, opts1)?
+    let one = b64_std("payload key=FIRST key=FIRST")
+    let one_hex = hex_lower("payload key=FIRST")
+    let both = b64_std("payload key=FIRST key=SECOND")
+    let inp1 = "key=PUBLIC ${one} ${one_hex} key=FI%52ST key=SECOND key=FIRST ${both} ${both} key=THIRD"
+    let want1 = "key=PUBLIC <1/1> <1/1> key=<1/1> key=<2/2> key=<1/1> <3/3> <3/3> key=<4/4>"
+    assert r1.redact_string(inp1)? == want1
+
+    // 2. Numbered components and overlapping spans (exact port of Go TestNumberedComponentsAndOverlaps)
+    let blob = b64_std("payload sec=VAL")
+    let cfg2 = bl_types.Config {
+        rules: [
+            bl_types.Rule { id: "pair", regex: "key=(\\d+)", components: [bl_types.Component { rule_id: "part" }], keywords: Vec.new(), tags: Vec.new() },
+            bl_types.Rule { id: "part", regex: "part=(\\d+)", skip_report: true, keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "left", regex: "ABC", keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "right", regex: "BCD", keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "rep1", regex: "x(AAA)", keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "rep2", regex: "xA(AAA)", keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "rep3", regex: "y(AAA)", keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "dec", regex: "sec=([A-Z]+)", keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+            bl_types.Rule { id: "rawblob", regex: blob.clone(), keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+        ],
+    }
+    let opts2 = RedactOptions.default()
+    opts2.replacement = "[{n}]"
+    let r2 = Redactor.new(cfg2, opts2)?
+    let got2 = r2.redact_string("xAAAA yAAA ABCD part=34 key=12 key=34 ABCD sec=VAL ${blob}")?
+    assert got2 == "x[1] y[2] [3] part=[4] key=[5] key=[4] [3] sec=[6] [7]"
+
+    // 3. Windowed components across plaintext + encoded + >100 components (exact port of Go TestRequiredComponents)
+    let win_cfg = bl_types.Config {
+        rules: [
+            bl_types.Rule { id: "key", regex: "key=(\\d+)", components: [bl_types.Component { rule_id: "part", within: "2L" }], keywords: Vec.new(), tags: Vec.new() },
+            bl_types.Rule { id: "part", regex: "part=(\\d+)", skip_report: true, keywords: Vec.new(), tags: Vec.new(), components: Vec.new() },
+        ],
+    }
+    let rn = Redactor.new(win_cfg, opts2)?
+    let k12 = b64_std("payload key=12")
+    let p34 = b64_std("payload part=34")
+    let k56 = b64_std("payload key=56")
+    let got3 = rn.redact_string("${k12}\npart=34\n\n\nkey=12\n${p34}\n\n\n${k56}\n\n\npart=99\n\n\n${k12}")?
+    assert got3 == "[1]\npart=[2]\n\n\nkey=[1]\n[2]\n\n\n${k56}\n\n\npart=99\n\n\n[1]"
+}
+
+test "Aho-Corasick repeat path (>=5 needles on >32KiB) and max_span_matches budget" {
+    let cfg = bl_types.Config {
+        rules: [
+            bl_types.Rule { id: "tok", regex: "SECRET=(TOK_[0-9]{2}_[A-Z]{8})", keywords: ["SECRET="], tags: Vec.new(), components: Vec.new() },
+        ],
+    }
+    let opts = RedactOptions.default()
+    opts.replacement = "[R{n}]"
+    let r = Redactor.new(cfg, opts)?
+
+    // Build >40 KiB text with 8 distinct secrets initially labeled, then repeated bare later!
+    let buf = std.bytes.Bytes.with_capacity(48000u64)
+    buf.push_str("SECRET=TOK_01_AAAAAAAA SECRET=TOK_02_BBBBBBBB SECRET=TOK_03_CCCCCCCC SECRET=TOK_04_DDDDDDDD ")
+    buf.push_str("SECRET=TOK_05_EEEEEEEE SECRET=TOK_06_FFFFFFFF SECRET=TOK_07_GGGGGGGG SECRET=TOK_08_HHHHHHHH\n")
+    for _ in 0u64..400u64 {
+        buf.push_str("padding_line_with_no_secrets_at_all_0123456789_abcdefghijklmnopqrstuvwxyz_9876543210\n")
+    }
+    buf.push_str("repeats: TOK_08_HHHHHHHH and TOK_01_AAAAAAAA and TOK_05_EEEEEEEE\n")
+
+    let redacted = r.redact_string(buf.into_str_lossy())?
+    assert redacted.contains("SECRET=[R1]")
+    assert redacted.contains("SECRET=[R8]")
+    assert redacted.contains("repeats: [R8] and [R1] and [R5]\n")
+    assert !redacted.contains("TOK_01_AAAAAAAA")
+    assert !redacted.contains("TOK_08_HHHHHHHH")
+
+    // max_span_matches budget enforcement
+    let lim_opts = RedactOptions.default()
+    lim_opts.max_span_matches = 2u64
+    let r_lim = Redactor.new(cfg, lim_opts)?
+    assert (try r_lim.redact_string("SECRET=TOK_01_AAAAAAAA SECRET=TOK_02_BBBBBBBB")) is .Ok
+    assert (try r_lim.redact_string("SECRET=TOK_01_AAAAAAAA SECRET=TOK_02_BBBBBBBB SECRET=TOK_03_CCCCCCCC")) is .Err
+}

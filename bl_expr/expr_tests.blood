@@ -1,0 +1,1144 @@
+namespace bl_expr
+
+// ---------------------------------------------------------------------------
+// Test Helpers (TOML extractor for default_config_toml + Go PCG-DXSM for corpus)
+// ---------------------------------------------------------------------------
+
+priv struct ExtractedFilter {
+    priv kind: str,
+    priv rule_id: str,
+    priv expr_src: str,
+}
+
+/// Extracts top-level `prefilter`, top-level `filter`, and every rule's `filter`
+/// from the embedded `config/betterleaks.toml` (all use `'''...'''` blocks).
+priv fn extract_all_default_filters(toml_text: str) -> Vec<ExtractedFilter> {
+    let out: Vec<ExtractedFilter> = Vec.new()
+    let d: [u8] = toml_text
+    let n: u64 = d.len
+    let pos: u64 = 0u64
+    let cur_rule_id: str = ""
+    let in_rules: bool = false
+
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(d, pos, n, 10u8)
+        let line_end: u64 = nl
+        if line_end > pos && d[line_end - 1u64] == 13u8 {
+            line_end = line_end - 1u64
+        }
+        let line: str = toml_text[pos..line_end].clone()
+        let next_pos: u64 = if nl < n { nl + 1u64 } else { n }
+
+        if line == "[[rules]]" {
+            in_rules = true
+            cur_rule_id = ""
+            pos = next_pos
+            continue
+        }
+        if in_rules && line.starts_with("id = \"") && line.ends_with("\"") && line.len() > 7u64 {
+            cur_rule_id = line[6u64..line.len() - 1u64].clone()
+            pos = next_pos
+            continue
+        }
+        if line.starts_with("prefilter = '''") || line.starts_with("filter = '''") {
+            let is_pf: bool = line.starts_with("prefilter = '''")
+            let open_len: u64 = if is_pf { 15u64 } else { 12u64 }
+            let body_start: u64 = pos + open_len
+            // TOML strips an immediate leading newline right after `'''`.
+            if body_start < n && d[body_start] == 10u8 {
+                body_start = body_start + 1u64
+            } else if body_start + 1u64 < n && d[body_start] == 13u8 && d[body_start + 1u64] == 10u8 {
+                body_start = body_start + 2u64
+            }
+            let close_pos: u64 = std.bytes.find(d, body_start, n, "'''")
+            if close_pos < n {
+                let expr_src: str = toml_text[body_start..close_pos].clone()
+                out.push(ExtractedFilter {
+                    kind: if is_pf { "prefilter" } else { "filter" },
+                    rule_id: if in_rules { cur_rule_id.clone() } else { "global" },
+                    expr_src: move expr_src,
+                })
+                let after_close: u64 = std.bytes.find_byte(d, close_pos + 3u64, n, 10u8)
+                pos = if after_close < n { after_close + 1u64 } else { n }
+                continue
+            }
+        }
+        pos = next_pos
+    }
+    out
+}
+
+priv fn find_extracted_filter(items: Vec<ExtractedFilter>, kind: str, rule_id: str) -> str {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].kind == kind && items[i].rule_id == rule_id {
+            return items[i].expr_src.clone()
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+// 128-bit unsigned multiplication `(hi, lo)` of two `u64` values for Go `math/rand/v2` PCG parity.
+@overflow(wrap)
+priv fn mul64_wide(a: u64, b: u64) -> (u64, u64) {
+    let a_lo: u64 = a & 0xFFFF_FFFFu64
+    let a_hi: u64 = a >> 32u64
+    let b_lo: u64 = b & 0xFFFF_FFFFu64
+    let b_hi: u64 = b >> 32u64
+
+    let p0: u64 = a_lo * b_lo
+    let p1: u64 = a_lo * b_hi
+    let p2: u64 = a_hi * b_lo
+    let p3: u64 = a_hi * b_hi
+
+    let mid: u64 = (p0 >> 32u64) + (p1 & 0xFFFF_FFFFu64) + (p2 & 0xFFFF_FFFFu64)
+    let lo: u64 = (p0 & 0xFFFF_FFFFu64) | (mid << 32u64)
+    let hi: u64 = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+    (hi, lo)
+}
+
+@derive(Copy)
+priv struct GoPcg {
+    priv hi: u64,
+    priv lo: u64,
+}
+
+@overflow(wrap)
+priv fn GoPcg.uint64(mut p: GoPcg) -> u64 {
+    let mul_hi: u64 = 2549297995355413924u64
+    let mul_lo: u64 = 4865540595714422341u64
+    let inc_hi: u64 = 6364136223846793005u64
+    let inc_lo: u64 = 1442695040888963407u64
+
+    let (m_hi, m_lo) = mul64_wide(p.lo, mul_lo)
+    let hi0: u64 = m_hi + p.hi * mul_lo + p.lo * mul_hi
+    let lo1: u64 = m_lo + inc_lo
+    let carry: u64 = if lo1 < m_lo { 1u64 } else { 0u64 }
+    let hi1: u64 = hi0 + inc_hi + carry
+    p.lo = lo1
+    p.hi = hi1
+
+    let x: u64 = hi1
+    x = x ^ (x >> 32u64)
+    x = x * 0xda942042e4dd58b5u64
+    x = x ^ (x >> 48u64)
+    x = x * (lo1 | 1u64)
+    x
+}
+
+@overflow(wrap)
+priv fn GoPcg.intn(mut p: GoPcg, n: u64) -> u64 {
+    if (n & (n - 1u64)) == 0u64 {
+        return p.uint64() & (n - 1u64)
+    }
+    let (hi, lo) = mul64_wide(p.uint64(), n)
+    if lo < n {
+        let thresh: u64 = (0u64 - n) % n
+        while lo < thresh {
+            let (h2, l2) = mul64_wide(p.uint64(), n)
+            hi = h2
+            lo = l2
+        }
+    }
+    hi
+}
+
+@overflow(wrap)
+priv fn fnv1a_update_u64_le(h_in: u64, v: u64) -> u64 {
+    let h: u64 = h_in
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b: u64 = (v >> (i * 8u64)) & 255u64
+        h = (h ^ b) * 0x0000_0100_0000_01b3u64
+        i = i + 1u64
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// 1. Tokenizer & WordDict Tests
+// ---------------------------------------------------------------------------
+
+test "cl100k_base golden token counts and 2010-input tiktoken compatibility digest" {
+    let c: TokenCounter = TokenCounter.load_embedded()?
+
+    assert c.count("") == 0u64
+    assert c.count("MIGRATE_HELM_2TO3") == 9u64
+    assert c.count("linkedinX9qB2mK7pR4zT8") == 15u64
+    assert c.count("this-is-a-long-readable-placeholder-value") == 7u64
+    assert c.count("ghp_aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5") == 38u64
+    assert c.count("line one\r\nline two\n\nline three") == 8u64
+    assert c.count("<|endoftext|>") == 7u64
+    assert c.count("こんにちは世界") == 4u64
+    assert c.count("🔐 secrets café") == 5u64
+
+    let thousand_a: str = repeat_str("a", 1000i64)
+    assert c.count(thousand_a) == 125u64
+
+    // Exact 2,010-input corpus from Go `internal/tokenizer/tokenizer_test.go`
+    // (generated with tiktoken-go v0.1.8, golden FNV-64a digest 0x5183dc9c07b70cf4).
+    let digest: u64 = 0xcbf2_9ce4_8422_2325u64
+    let fixed: Vec<str> = Vec.new()
+    fixed.push("")
+    fixed.push("MIGRATE_HELM_2TO3")
+    fixed.push("linkedinX9qB2mK7pR4zT8")
+    fixed.push("this-is-a-long-readable-placeholder-value")
+    fixed.push("ghp_aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5")
+    fixed.push("line one\r\nline two\n\nline three")
+    fixed.push("<|endoftext|>")
+    fixed.push("こんにちは世界")
+    fixed.push("🔐 secrets café")
+    fixed.push(thousand_a)
+    let fi: u64 = 0u64
+    while fi < fixed.len() {
+        digest = fnv1a_update_u64_le(digest, c.count(fixed[fi]))
+        fi = fi + 1u64
+    }
+
+    let alphabet_str: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./:+ =\r\n世界🔐é"
+    let alpha_chars: Vec<str> = split_go(alphabet_str, "")
+    let alpha_len: u64 = alpha_chars.len()
+    let rng: GoPcg = GoPcg { hi: 0x5eedu64, lo: 0xc0ffeeu64 }
+    let sample_idx: u64 = 0u64
+    while sample_idx < 2000u64 {
+        let slen: u64 = rng.intn(128u64)
+        let buf_s: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slen * 2u64)
+        let j: u64 = 0u64
+        while j < slen {
+            let ci: u64 = rng.intn(alpha_len)
+            buf_s.push_str(alpha_chars[ci])
+            j = j + 1u64
+        }
+        let sample: str = buf_s.to_str()?
+        digest = fnv1a_update_u64_le(digest, c.count(sample))
+        sample_idx = sample_idx + 1u64
+    }
+    assert digest == 0x5183_dc9c_07b7_0cf4u64
+}
+
+test "cl100k_base pre-tokenization edge cases and token_ratio newline stripping" {
+    let c: TokenCounter = TokenCounter.load_embedded()?
+    assert c.count("hello world") == 2u64
+    assert c.count("don't") == 2u64
+    assert c.count("DON'T") == 2u64
+    assert c.count("1234567") == 3u64
+    assert c.count("foo   \nbar") == 3u64
+
+    // Empty & all-newline short strings yield 0.0
+    assert token_ratio(c, "") == 0.0
+    assert token_ratio(c, "\r\n\n\r") == 0.0
+
+    // Short string (< 20 bytes) strips \n and \r before counting
+    let r_plain: f64 = token_ratio(c, "password123")
+    let r_with_nl: f64 = token_ratio(c, "pass\nword\r123")
+    assert r_plain == r_with_nl
+
+    // Readable placeholder vs random secret
+    assert token_ratio(c, "this-is-a-long-readable-placeholder-value") >= 2.5
+    assert token_ratio(c, "linkedinX9qB2mK7pR4zT8") < 2.5
+}
+
+test "word dictionary contains_word and fails_token_efficiency parity" {
+    let c: TokenCounter = TokenCounter.load_embedded()?
+    let w: WordDict = WordDict.load_embedded()?
+
+    assert !w.contains_word("", 3u64)
+    assert !w.contains_word("ab", 3u64)
+    assert !w.contains_word("xyzabc", 3u64)
+    assert w.contains_word("pass", 3u64)
+    assert w.contains_word("password", 3u64)
+    assert w.contains_word("xxwordxx", 3u64)
+    assert w.contains_word("word", 4u64)
+    assert !w.contains_word("aba", 4u64)
+    assert w.contains_word("xxPaSsWoRdxx", 5u64)
+
+    // Parity with Go `TestTokenEfficiencyBindings`
+    assert fails_token_efficiency(c, w, "linkedinX9qB2mK7pR4zT8")
+    assert fails_token_efficiency(c, w, "this-is-a-long-readable-placeholder-value")
+    assert !fails_token_efficiency(c, w, "ghp_aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Compile ALL 472 Real Expressions From config/betterleaks.toml
+// ---------------------------------------------------------------------------
+
+test "compile every prefilter and filter in embedded default config/betterleaks.toml" {
+    let toml_text: str = bl_assets.default_config_toml()?
+    let extracted: Vec<ExtractedFilter> = extract_all_default_filters(toml_text)
+    assert extracted.len() >= 470u64
+
+    let prefilter_count: u64 = 0u64
+    let filter_count: u64 = 0u64
+    let tok_filter_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < extracted.len() {
+        if extracted[i].kind == "prefilter" {
+            let pf: CompiledExpr = compile_prefilter(extracted[i].expr_src)?
+            assert !pf.is_empty()
+            prefilter_count = prefilter_count + 1u64
+        } else {
+            let fl: CompiledExpr = compile_filter(extracted[i].expr_src)?
+            assert !fl.is_empty()
+            if fl.needs_tokenizer() {
+                tok_filter_count = tok_filter_count + 1u64
+            }
+            filter_count = filter_count + 1u64
+        }
+        i = i + 1u64
+    }
+    assert prefilter_count == 1u64
+    assert filter_count >= 469u64
+    assert tok_filter_count >= 100u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. Global Prefilter, Global Filter, and Fast-Path Tests
+// ---------------------------------------------------------------------------
+
+test "global prefilter evaluation and empty expression handling" {
+    let empty_pf: CompiledExpr = compile_prefilter("   // just a comment\n")?
+    assert empty_pf.is_empty()
+    let sc: regex.Scratch = regex.Scratch.new()
+    let empty_attrs: Map<str, str> = Map.new<str, str>()
+    assert !empty_pf.eval_prefilter("anything.png", empty_attrs, mut sc)
+
+    let toml_text: str = bl_assets.default_config_toml()?
+    let extracted: Vec<ExtractedFilter> = extract_all_default_filters(toml_text)
+    let pf_src: str = find_extracted_filter(extracted, "prefilter", "global")
+    assert !pf_src.is_empty()
+    let pf: CompiledExpr = compile_prefilter(pf_src)?
+    assert !pf.is_empty()
+    assert !pf.needs_tokenizer()
+
+    assert pf.eval_prefilter("gitleaks.toml", empty_attrs, mut sc)
+    assert pf.eval_prefilter("assets/logo.PNG", empty_attrs, mut sc)
+    assert pf.eval_prefilter("repo/node_modules/lodash/index.js", empty_attrs, mut sc)
+    assert pf.eval_prefilter("vendor/github.com/pkg/errors/errors.go", empty_attrs, mut sc)
+    assert pf.eval_prefilter("go.sum", empty_attrs, mut sc)
+    assert pf.eval_prefilter("package-lock.json", empty_attrs, mut sc)
+    assert !pf.eval_prefilter("src/main.go", empty_attrs, mut sc)
+    assert !pf.eval_prefilter("config/prod.env", empty_attrs, mut sc)
+
+    // Path supplied via attributes map when path param is empty
+    let attrs: Map<str, str> = Map.new<str, str>()
+    attrs.insert("path", "static/photo.jpeg")
+    assert pf.eval_prefilter("", attrs, mut sc)
+}
+
+test "global filter evaluation" {
+    let toml_text: str = bl_assets.default_config_toml()?
+    let extracted: Vec<ExtractedFilter> = extract_all_default_filters(toml_text)
+    let gf_src: str = find_extracted_filter(extracted, "filter", "global")
+    assert !gf_src.is_empty()
+    let gf: CompiledExpr = compile_filter(gf_src)?
+    assert !gf.needs_tokenizer()
+
+    let rt: EvalRuntime = EvalRuntime.new()
+    let cases_filtered: Vec<str> = Vec.new()
+    cases_filtered.push("true")
+    cases_filtered.push("FALSE")
+    cases_filtered.push("null")
+    cases_filtered.push("aaaaaaaaaaaaaa")
+    cases_filtered.push("$$API_TOKEN")
+    cases_filtered.push("$${SECRET_KEY}")
+    cases_filtered.push("{{ .Values.secret }}")
+    cases_filtered.push("$${{ secrets.DEPLOY_TOKEN }}")
+    cases_filtered.push("/Users/alice/projects/app/config.yaml")
+    cases_filtered.push("/etc/ssl/private/server.key")
+    cases_filtered.push("foo_ABCDEFGHIJKLMNOPQRSTUVWXYZ_bar")
+    cases_filtered.push("014df517-39d1-4453-b7b3-9930c563627c")
+    let i: u64 = 0u64
+    while i < cases_filtered.len() {
+        let ctx: FilterContext = FilterContext { secret: cases_filtered[i].clone(), ..FilterContext.empty() }
+        assert gf.eval_filter(mut ctx, mut rt)
+        i = i + 1u64
+    }
+
+    let real_ctx: FilterContext = FilterContext {
+        secret: "sk_live_9f8e7d6c5b4a3210fedcba9876543210",
+        ..FilterContext.empty(),
+    }
+    assert !gf.eval_filter(mut real_ctx, mut rt)
+}
+
+test "fast-path entropy and entropy-or-tokenRatio rules plus shared runtime" {
+    let f_ent: CompiledExpr = compile_filter("entropy(finding[\"secret\"]) < 3.5")?
+    assert !f_ent.needs_tokenizer()
+    let f_both: CompiledExpr = compile_filter("entropy(finding[\"secret\"]) < 3.5 || tokenRatio(finding[\"secret\"]) >= 2.5")?
+    assert f_both.needs_tokenizer()
+
+    let rt: EvalRuntime = EvalRuntime.new()
+    let low_ctx: FilterContext = FilterContext { secret: "aaaaaaaaaaaa", ..FilterContext.empty() }
+    assert f_ent.eval_filter(mut low_ctx, mut rt)
+    // Short-circuited before loading tokenizer!
+    assert f_both.eval_filter(mut low_ctx, mut rt)
+    assert rt.tok is .None
+
+    // Readable placeholder triggers tokenRatio and lazily loads tokenizer into rt
+    let ph_ctx: FilterContext = FilterContext {
+        secret: "this-is-a-long-readable-placeholder-value",
+        ..FilterContext.empty(),
+    }
+    assert !f_ent.eval_filter(mut ph_ctx, mut rt)
+    assert f_both.eval_filter(mut ph_ctx, mut rt)
+    assert rt.tok is .Some
+
+    // High-entropy random token passes both
+    let real_ctx: FilterContext = FilterContext {
+        secret: "ghp_aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5",
+        ..FilterContext.empty(),
+    }
+    assert !f_both.eval_filter(mut real_ctx, mut rt)
+
+    // Shared immutable TokenCounter/WordDict evaluation
+    let sc: regex.Scratch = regex.Scratch.new()
+    assert f_both.eval_filter_with_shared(mut ph_ctx, rt.tok, Option.None, mut sc)
+    assert !f_both.eval_filter_with_shared(mut real_ctx, rt.tok, Option.None, mut sc)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Complex Rule Filter Evaluations (Real Expressions From betterleaks.toml)
+// ---------------------------------------------------------------------------
+
+test "mapbox-api-token and upstash filters (base64, split, replace, repeat, matches)" {
+    let toml_text: str = bl_assets.default_config_toml()?
+    let extracted: Vec<ExtractedFilter> = extract_all_default_filters(toml_text)
+    let rt: EvalRuntime = EvalRuntime.new()
+
+    // mapbox-api-token
+    let mb_expr: CompiledExpr = compile_filter(find_extracted_filter(extracted, "filter", "mapbox-api-token"))?
+    // base64url(`{"u":"alice","a":"cl123456"}`) = "eyJ1IjoiYWxpY2UiLCJhIjoiY2wxMjM0NTYifQ"
+    let mb_valid: FilterContext = FilterContext {
+        secret: "pk.eyJ1IjoiYWxpY2UiLCJhIjoiY2wxMjM0NTYifQ.9X8y7Z6w5V4u3T2s1R0qPoNmLkJiHg",
+        ..FilterContext.empty(),
+    }
+    assert !mb_expr.eval_filter(mut mb_valid, mut rt)
+
+    // Invalid payload JSON -> filtered
+    let mb_bad_json: FilterContext = FilterContext {
+        secret: "pk.eyJmb28iOiJiYXIifQ.9X8y7Z6w5V4u3T2s1R0qPoNmLkJiHg",
+        ..FilterContext.empty(),
+    }
+    assert mb_expr.eval_filter(mut mb_bad_json, mut rt)
+
+    // upstash-developer-api-key.1
+    let up_expr: CompiledExpr = compile_filter(find_extracted_filter(extracted, "filter", "upstash-developer-api-key.1"))?
+    let up_raw_ok: FilterContext = FilterContext {
+        secret: "dev@company.io:a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        ..FilterContext.empty(),
+    }
+    assert !up_expr.eval_filter(mut up_raw_ok, mut rt)
+
+    // Base64 of "dev@company.io:a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+    // = "ZGV2QGNvbXBhbnkuaW86YTFiMmMzZDQtZTVmNi03ODkwLWFiY2QtZWYxMjM0NTY3ODkw"
+    let up_b64_ok: FilterContext = FilterContext {
+        secret: "ZGV2QGNvbXBhbnkuaW86YTFiMmMzZDQtZTVmNi03ODkwLWFiY2QtZWYxMjM0NTY3ODkw",
+        ..FilterContext.empty(),
+    }
+    assert !up_expr.eval_filter(mut up_b64_ok, mut rt)
+
+    // Garbage base64 -> filtered without error/panic
+    let up_bad: FilterContext = FilterContext {
+        secret: "!!!not-valid-base64!!!",
+        ..FilterContext.empty(),
+    }
+    assert up_expr.eval_filter(mut up_bad, mut rt)
+
+    // Low-entropy UUID -> filtered
+    let up_low_ent: FilterContext = FilterContext {
+        secret: "dev@company.io:00000000-0000-0000-0000-000000000000",
+        ..FilterContext.empty(),
+    }
+    assert up_expr.eval_filter(mut up_low_ent, mut rt)
+
+    // upstash-redis-rest-url.1
+    let up_url: CompiledExpr = compile_filter(find_extracted_filter(extracted, "filter", "upstash-redis-rest-url.1"))?
+    let vec_ctx: FilterContext = FilterContext { secret: "https://my-db-VECTOR.upstash.io", ..FilterContext.empty() }
+    let red_ctx: FilterContext = FilterContext { secret: "https://my-db.upstash.io", ..FilterContext.empty() }
+    assert up_url.eval_filter(mut vec_ctx, mut rt)
+    assert !up_url.eval_filter(mut red_ctx, mut rt)
+}
+
+test "box-api-access-token, github-legacy-oauth-client-secret, kubernetes-secret-yaml" {
+    let toml_text: str = bl_assets.default_config_toml()?
+    let extracted: Vec<ExtractedFilter> = extract_all_default_filters(toml_text)
+    let rt: EvalRuntime = EvalRuntime.new()
+
+    // box-api-access-token
+    let box_expr: CompiledExpr = compile_filter(find_extracted_filter(extracted, "filter", "box-api-access-token"))?
+    let box_raw_client: str = "box_client_secret = \"aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY\""
+    let box_raw_client_len: u64 = box_raw_client.len()
+    let box_ctx_client: FilterContext = FilterContext {
+        secret: "aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY",
+        match_full: "secret = \"aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY\"",
+        fragment_raw: box_raw_client,
+        match_start_idx: 11u64,
+        match_end_idx: box_raw_client_len,
+        match_line_start_idx: 0u64,
+        match_line_end_idx: box_raw_client_len,
+        ..FilterContext.empty(),
+    }
+    assert box_expr.eval_filter(mut box_ctx_client, mut rt)
+
+    let box_raw_access: str = "box_access_token = \"aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY\""
+    let box_raw_access_len: u64 = box_raw_access.len()
+    let box_ctx_access: FilterContext = FilterContext {
+        secret: "aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY",
+        match_full: "token = \"aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY\"",
+        fragment_raw: box_raw_access,
+        match_start_idx: 11u64,
+        match_end_idx: box_raw_access_len,
+        match_line_start_idx: 0u64,
+        match_line_end_idx: box_raw_access_len,
+        ..FilterContext.empty(),
+    }
+    assert !box_expr.eval_filter(mut box_ctx_access, mut rt)
+
+    // github-legacy-oauth-client-secret
+    let gh_expr: CompiledExpr = compile_filter(find_extracted_filter(extracted, "filter", "github-legacy-oauth-client-secret"))?
+    let gh_raw_no: str = "oauth:\n  client_secret = \"0123456789abcdef0123456789abcdef01234567\"\n"
+    let gh_ctx_no: FilterContext = FilterContext {
+        secret: "0123456789abcdef0123456789abcdef01234567",
+        match_full: "client_secret = \"0123456789abcdef0123456789abcdef01234567\"",
+        fragment_raw: gh_raw_no,
+        match_start_idx: 9u64,
+        match_end_idx: 66u64,
+        ..FilterContext.empty(),
+    }
+    assert gh_expr.eval_filter(mut gh_ctx_no, mut rt)
+
+    let gh_raw_yes: str = "url = \"https://github.com/login/oauth/access_token\"\nclient_secret = \"0123456789abcdef0123456789abcdef01234567\"\n"
+    let gh_ctx_yes: FilterContext = FilterContext {
+        secret: "0123456789abcdef0123456789abcdef01234567",
+        match_full: "client_secret = \"0123456789abcdef0123456789abcdef01234567\"",
+        fragment_raw: gh_raw_yes,
+        match_start_idx: 52u64,
+        match_end_idx: 109u64,
+        ..FilterContext.empty(),
+    }
+    assert !gh_expr.eval_filter(mut gh_ctx_yes, mut rt)
+
+    // kubernetes-secret-yaml
+    let k8s_expr: CompiledExpr = compile_filter(find_extracted_filter(extracted, "filter", "kubernetes-secret-yaml"))?
+    let k8s_tpl: FilterContext = FilterContext {
+        secret: "api_key: {{ .Values.apiKey }}",
+        match_full: "kind: Secret\ndata:\n  api_key: {{ .Values.apiKey }}",
+        ..FilterContext.empty(),
+    }
+    assert k8s_expr.eval_filter(mut k8s_tpl, mut rt)
+
+    let k8s_multi: FilterContext = FilterContext {
+        secret: "api_key: c2VjcmV0Cg==",
+        match_full: "kind: Secret\n---\nmetadata:\n  name: x\ndata:\n  api_key: c2VjcmV0Cg==",
+        ..FilterContext.empty(),
+    }
+    assert k8s_expr.eval_filter(mut k8s_multi, mut rt)
+
+    let k8s_ok: FilterContext = FilterContext {
+        secret: "api_key: c2VjcmV0Cg==",
+        match_full: "kind: Secret\nmetadata:\n  name: x\ndata:\n  api_key: c2VjcmV0Cg==",
+        ..FilterContext.empty(),
+    }
+    assert !k8s_expr.eval_filter(mut k8s_ok, mut rt)
+}
+
+test "generic-username and generic-credential-uri with setConfidence side effects" {
+    let toml_text: str = bl_assets.default_config_toml()?
+    let extracted: Vec<ExtractedFilter> = extract_all_default_filters(toml_text)
+    let rt: EvalRuntime = EvalRuntime.new()
+
+    // generic-username
+    let gu_expr: CompiledExpr = compile_filter(find_extracted_filter(extracted, "filter", "generic-username"))?
+    let gu_code_unq: FilterContext = FilterContext {
+        secret: "myVar",
+        match_full: "username = myVar",
+        path: "src/auth.go",
+        ..FilterContext.empty(),
+    }
+    assert gu_expr.eval_filter(mut gu_code_unq, mut rt)
+
+    let gu_code_q: FilterContext = FilterContext {
+        secret: "prod_db_admin",
+        match_full: "username = \"prod_db_admin\"",
+        path: "src/auth.go",
+        ..FilterContext.empty(),
+    }
+    assert !gu_expr.eval_filter(mut gu_code_q, mut rt)
+
+    let gu_dots: FilterContext = FilterContext {
+        secret: "••••••",
+        match_full: "username = \"••••••\"",
+        path: "config.yaml",
+        ..FilterContext.empty(),
+    }
+    assert gu_expr.eval_filter(mut gu_dots, mut rt)
+
+    // generic-credential-uri
+    let gcu_expr: CompiledExpr = compile_filter(find_extracted_filter(extracted, "filter", "generic-credential-uri"))?
+    let gcu_prod: FilterContext = FilterContext {
+        secret: "S3cr3tP4ss!",
+        match_full: "postgres://admin:S3cr3tP4ss!@db.prod.internal:5432/app",
+        path: "src/db.go",
+        ..FilterContext.empty(),
+    }
+    assert !gcu_expr.eval_filter(mut gcu_prod, mut rt)
+    assert gcu_prod.confidence == "medium"
+
+    let gcu_test: FilterContext = FilterContext {
+        secret: "S3cr3tP4ss!",
+        match_full: "postgres://admin:S3cr3tP4ss!@db.prod.internal:5432/app",
+        path: "tests/db_test.go",
+        ..FilterContext.empty(),
+    }
+    assert !gcu_expr.eval_filter(mut gcu_test, mut rt)
+    assert gcu_test.confidence == "low"
+
+    let gcu_ex: FilterContext = FilterContext {
+        secret: "S3cr3tP4ss!",
+        match_full: "postgres://admin:S3cr3tP4ss!@db.example.com:5432/app",
+        path: "src/db.go",
+        ..FilterContext.empty(),
+    }
+    assert gcu_expr.eval_filter(mut gcu_ex, mut rt)
+}
+
+test "generic-api-key real filter (map/split/join/lambda, replace-n, slicing, setConfidence)" {
+    let toml_text: str = bl_assets.default_config_toml()?
+    let extracted: Vec<ExtractedFilter> = extract_all_default_filters(toml_text)
+    let rt: EvalRuntime = EvalRuntime.new()
+    let gak_expr: CompiledExpr = compile_filter(find_extracted_filter(extracted, "filter", "generic-api-key"))?
+
+    // Real high-entropy token with `*_token` name -> kept, confidence set to "medium"
+    let raw_med: str = "service_token = \"9x8K7m2P4qR6tV1wY3zB5nD0fG2hJ4kL\""
+    let raw_med_len: u64 = raw_med.len()
+    let ctx_med: FilterContext = FilterContext {
+        secret: "9x8K7m2P4qR6tV1wY3zB5nD0fG2hJ4kL",
+        match_full: raw_med.clone(),
+        line: raw_med.clone(),
+        fragment_raw: raw_med,
+        match_start_idx: 0u64,
+        match_end_idx: raw_med_len,
+        match_line_start_idx: 0u64,
+        match_line_end_idx: raw_med_len,
+        path: "src/client.go",
+        ..FilterContext.empty(),
+    }
+    assert !gak_expr.eval_filter(mut ctx_med, mut rt)
+    assert ctx_med.confidence == "medium"
+
+    // XML attribute stripping via map(split(..., "<"), { let tag = ...; replace(#, tag, ..., 1) })
+    // Attribute `hint="keyboard"` would trigger FP if NOT stripped, but XML lambda strips attributes!
+    let raw_xml: str = "<api_secret hint=\"keyboard\">9x8K7m2P4qR6tV1wY3zB5nD0fG2hJ4kL</api_secret>"
+    let raw_xml_len: u64 = raw_xml.len()
+    let ctx_xml: FilterContext = FilterContext {
+        secret: "9x8K7m2P4qR6tV1wY3zB5nD0fG2hJ4kL",
+        match_full: raw_xml.clone(),
+        line: raw_xml.clone(),
+        fragment_raw: raw_xml,
+        match_start_idx: 0u64,
+        match_end_idx: raw_xml_len,
+        match_line_start_idx: 0u64,
+        match_line_end_idx: raw_xml_len,
+        path: "config/app.xml",
+        ..FilterContext.empty(),
+    }
+    assert !gak_expr.eval_filter(mut ctx_xml, mut rt)
+    assert ctx_xml.confidence == "low"
+
+    // Public Stripe publishable key in Stripe context -> filtered
+    let raw_pk: str = "stripe_key = \"pk_live_1234567890AbCdEfGhIjKlMn\""
+    let raw_pk_len: u64 = raw_pk.len()
+    let ctx_pk: FilterContext = FilterContext {
+        secret: "pk_live_1234567890AbCdEfGhIjKlMn",
+        match_full: raw_pk.clone(),
+        line: raw_pk.clone(),
+        fragment_raw: raw_pk,
+        match_start_idx: 0u64,
+        match_end_idx: raw_pk_len,
+        match_line_start_idx: 0u64,
+        match_line_end_idx: raw_pk_len,
+        path: "src/pay.js",
+        ..FilterContext.empty(),
+    }
+    assert gak_expr.eval_filter(mut ctx_pk, mut rt)
+}
+
+test "generic-password real filter (line slicing, auth context, setConfidence, durations, crypto)" {
+    let toml_text: str = bl_assets.default_config_toml()?
+    let extracted: Vec<ExtractedFilter> = extract_all_default_filters(toml_text)
+    let rt: EvalRuntime = EvalRuntime.new()
+    let gp_expr: CompiledExpr = compile_filter(find_extracted_filter(extracted, "filter", "generic-password"))?
+
+    // Auth context + identity field nearby -> kept, confidence "medium"
+    let raw_auth: str = "host = \"db.prod.internal\"\nusername = \"admin\"\npassword = \"K9#mP2$$vL8qR\"\n"
+    let match_start: u64 = 45u64
+    let match_str: str = "password = \"K9#mP2$$vL8qR\""
+    let match_len: u64 = match_str.len()
+    let ctx_auth: FilterContext = FilterContext {
+        secret: "K9#mP2$$vL8qR",
+        match_full: match_str.clone(),
+        line: match_str.clone(),
+        fragment_raw: raw_auth,
+        match_start_idx: match_start,
+        match_end_idx: match_start + match_len,
+        match_line_start_idx: match_start,
+        match_line_end_idx: match_start + match_len,
+        path: "config.toml",
+        ..FilterContext.empty(),
+    }
+    assert !gp_expr.eval_filter(mut ctx_auth, mut rt)
+    assert ctx_auth.confidence == "medium"
+
+    // Commented password -> kept, confidence downgraded to "low"
+    let raw_cmt: str = "host = \"db.prod.internal\"\nusername = \"admin\"\n// password = \"K9#mP2$$vL8qR\"\n"
+    let cmt_start: u64 = 48u64
+    let ctx_cmt: FilterContext = FilterContext {
+        secret: "K9#mP2$$vL8qR",
+        match_full: match_str,
+        line: "// password = \"K9#mP2$$vL8qR\"",
+        fragment_raw: raw_cmt,
+        match_start_idx: cmt_start,
+        match_end_idx: cmt_start + match_len,
+        match_line_start_idx: 45u64,
+        match_line_end_idx: cmt_start + match_len,
+        path: "src/db.go",
+        ..FilterContext.empty(),
+    }
+    assert !gp_expr.eval_filter(mut ctx_cmt, mut rt)
+    assert ctx_cmt.confidence == "low"
+
+    // Encrypted envelope ENC[...] -> filtered
+    let raw_enc: str = "password = \"ENC[AES256_GCM,data:abc123]\""
+    let raw_enc_len: u64 = raw_enc.len()
+    let ctx_enc: FilterContext = FilterContext {
+        secret: "ENC[AES256_GCM,data:abc123]",
+        match_full: raw_enc.clone(),
+        line: raw_enc.clone(),
+        fragment_raw: raw_enc,
+        match_start_idx: 0u64,
+        match_end_idx: raw_enc_len,
+        match_line_start_idx: 0u64,
+        match_line_end_idx: raw_enc_len,
+        path: "config.yaml",
+        ..FilterContext.empty(),
+    }
+    assert gp_expr.eval_filter(mut ctx_enc, mut rt)
+
+    // Microsecond timing field with UTF-8 `µs` -> filtered
+    let raw_dur: str = "password: { \"elapsed\": \"15µs\" }"
+    let raw_dur_len: u64 = raw_dur.len()
+    let ctx_dur: FilterContext = FilterContext {
+        secret: "15µs",
+        match_full: raw_dur.clone(),
+        line: raw_dur.clone(),
+        fragment_raw: raw_dur,
+        match_start_idx: 0u64,
+        match_end_idx: raw_dur_len,
+        match_line_start_idx: 0u64,
+        match_line_end_idx: raw_dur_len,
+        path: "metrics.json",
+        ..FilterContext.empty(),
+    }
+    assert gp_expr.eval_filter(mut ctx_dur, mut rt)
+}
+
+// ---------------------------------------------------------------------------
+// 5. General Expr Language Features, Built-ins, Edge Cases, & Compile Errors
+// ---------------------------------------------------------------------------
+
+test "expr built-ins, crypto.sha256, Unicode escapes, higher-order fns, and safe UTF-8 slicing" {
+    let rt: EvalRuntime = EvalRuntime.new()
+
+    // crypto.sha256("hello")
+    let sha_e: CompiledExpr = compile_filter("crypto.sha256(finding.secret) == \"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\"")?
+    let hello_ctx: FilterContext = FilterContext { secret: "hello", ..FilterContext.empty() }
+    assert sha_e.eval_filter(mut hello_ctx, mut rt)
+
+    // Unicode escape \u0060 (literal backtick, parity with Go TestFilterLiteralBacktick)
+    let bt_e: CompiledExpr = compile_filter("len(finding.secret) > 2 && finding.secret startsWith \"\\u0060\" && finding.secret endsWith \"\\u0060\"")?
+    let bt_yes: FilterContext = FilterContext { secret: "`example`", ..FilterContext.empty() }
+    let bt_no: FilterContext = FilterContext { secret: "``", ..FilterContext.empty() }
+    assert bt_e.eval_filter(mut bt_yes, mut rt)
+    assert !bt_e.eval_filter(mut bt_no, mut rt)
+
+    // filter, any, all, none, count, one, find with `{ ... # ... }`
+    let ho_e: CompiledExpr = compile_filter("
+        let xs = [1, 2, 3, 4, 5];
+        let evens = filter(xs, { # % 2 == 0 });
+        len(evens) == 2
+        && any(xs, { # == 4 })
+        && all(evens, { # > 0 })
+        && none(xs, { # > 10 })
+        && count(xs, { # >= 3 }) == 3
+        && one(xs, { # == 5 })
+        && find(xs, { # > 3 }) == 4
+    ")?
+    let dummy: FilterContext = FilterContext.empty()
+    assert ho_e.eval_filter(mut dummy, mut rt)
+
+    // startsWithAny, intersects, containsAny (single, multi-Teddy, list input, mixed-type list)
+    let list_e: CompiledExpr = compile_filter("
+        startsWithAny([\"read_api\", \"write_repo\"], [\"write_\"])
+        && !startsWithAny([\"read_api\", 42], [\"read_\"])
+        && intersects([\"a\", \"b\"], [\"b\", \"c\"])
+        && !intersects([\"a\"], [\"ab\"])
+        && containsAny(\"BearerTokenAuthorization\", [\"authorization\"])
+        && containsAny([\"read_repository\", \"write_registry\"], [\"registry\", \"other\"])
+        && !containsAny([\"read_repository\", 42], [\"repository\"])
+    ")?
+    assert list_e.eval_filter(mut dummy, mut rt)
+
+    // Mid-codepoint UTF-8 slicing must never trap
+    let utf8_e: CompiledExpr = compile_filter("len(finding.fragment_raw[1:8]) > 0")?
+    let utf8_ctx: FilterContext = FilterContext {
+        fragment_raw: "🔐hello世界",
+        ..FilterContext.empty(),
+    }
+    assert utf8_e.eval_filter(mut utf8_ctx, mut rt)
+
+    // Arithmetic, type conversions, trim, upper/lower, captures access
+    let misc_e: CompiledExpr = compile_filter("
+        int(\"42\") == 42
+        && float(\"3.5\") == 3.5
+        && string(123) == \"123\"
+        && upper(trim(\"  hi  \")) == \"HI\"
+        && finding.captures[\"host\"] == \"db.local\"
+        && finding[\"captures\"][\"missing\"] == \"\"
+    ")?
+    let caps: Map<str, str> = Map.new<str, str>()
+    caps.insert("host", "db.local")
+    let cap_ctx: FilterContext = FilterContext { captures: move caps, ..FilterContext.empty() }
+    assert misc_e.eval_filter(mut cap_ctx, mut rt)
+}
+
+test "compile errors on malformed expressions and invalid regex literals" {
+    let bad1: bool = try { let _ = compile_filter("(")?; false } catch { ExprError { .. } => true }
+    assert bad1
+    let bad2: bool = try { let _ = compile_filter("1 +")?; false } catch { ExprError { .. } => true }
+    assert bad2
+    let bad3: bool = try { let _ = compile_filter("let x = 1")?; false } catch { ExprError { .. } => true }
+    assert bad3
+    let bad4: bool = try { let _ = compile_filter("1 2")?; false } catch { ExprError { .. } => true }
+    assert bad4
+    let bad5: bool = try { let _ = compile_filter("matchesAny(finding.secret, [\"[\"])")?; false } catch { ExprError { .. } => true }
+    assert bad5
+    let bad6: bool = try { let _ = compile_filter("finding.secret matches \"(\"")?; false } catch { ExprError { .. } => true }
+    assert bad6
+    let bad7: bool = try { let _ = compile_filter("finding.secret matches \"^(?:a|{1})$\"")?; false } catch { ExprError { .. } => true }
+    assert bad7
+}
+
+test "containsAny wide Aho-Corasick (>64 terms), RE2 literal brace matching, and confidence readback" {
+    let rt: EvalRuntime = EvalRuntime.new()
+
+    // Build a 70-term containsAny expression to exercise the MultiAho backend
+    let expr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    expr_buf.push_str("containsAny(finding.secret, [")
+    let i: u64 = 0u64
+    while i < 70u64 {
+        if i > 0u64 { expr_buf.push_str(", ") }
+        expr_buf.push_str("\"term_pattern_")
+        expr_buf.push_u64(100u64 + i)
+        expr_buf.push_str("\"")
+        i = i + 1u64
+    }
+    expr_buf.push_str("])")
+    let wide_expr: CompiledExpr = compile_filter(expr_buf.to_str()?)?
+    let hit_ctx: FilterContext = FilterContext { secret: "prefix_TERM_PATTERN_169_suffix", ..FilterContext.empty() }
+    let miss_ctx: FilterContext = FilterContext { secret: "prefix_TERM_PATTERN_999_suffix", ..FilterContext.empty() }
+    assert wide_expr.eval_filter(mut hit_ctx, mut rt)
+    assert !wide_expr.eval_filter(mut miss_ctx, mut rt)
+
+    // RE2 literal `{` normalization preserves valid `{m,n}` quantifiers and treats `{foo}` / `{}` / `{,2}` as literals
+    let re2_expr: CompiledExpr = compile_filter("
+        (\"aaab\" matches `^a{1,3}b$`)
+        && !(\"aaaab\" matches `^a{1,3}b$`)
+        && (\"a{foo}b\" matches `^a{foo}b$`)
+        && (\"a{}b\" matches `^a{}b$`)
+        && (\"a{,2}b\" matches `^a{,2}b$`)
+    ")?
+    let dummy: FilterContext = FilterContext.empty()
+    assert re2_expr.eval_filter(mut dummy, mut rt)
+
+    // setConfidence updates both ctx.confidence and subsequent attributes["confidence"] reads
+    let conf_expr: CompiledExpr = compile_filter("let _ = setConfidence(\"high\"); attributes[\"confidence\"] == \"high\" && finding.confidence == \"high\"")?
+    let conf_ctx: FilterContext = FilterContext.empty()
+    assert conf_expr.eval_filter(mut conf_ctx, mut rt)
+    assert conf_ctx.confidence == "high"
+}
+
+test "GuardedTeddy matchesAny required-literal extraction and path-only prefilter parity" {
+    let toml_text: str = bl_assets.default_config_toml()?
+    let extracted: Vec<ExtractedFilter> = extract_all_default_filters(toml_text)
+    let pf_src: str = find_extracted_filter(extracted, "prefilter", "global")
+    let pf: CompiledExpr = compile_prefilter(pf_src)?
+    assert pf.is_path_only_prefilter()
+
+    // Confirm the default 22-pattern prefilter compiles to GuardedTeddy with 0 always_check patterns
+    assert pf.regexes.len() == 1u64
+    match pf.regexes[0] {
+        CompiledRegex.GuardedTeddy { always_check, .. } => {
+            assert always_check.is_empty()
+        },
+        _ => assert false,
+    }
+
+    let sc: regex.Scratch = regex.Scratch.new()
+    // Positive cases across extensions, vendor, lockfiles, python, ruby, dist-info, case-insensitivity
+    assert pf.eval_prefilter_path_only("/app/logo.PNG", mut sc) == .Some(true)
+    assert pf.eval_prefilter_path_only("assets/font.woff2", mut sc) == .Some(true)
+    assert pf.eval_prefilter_path_only("vendor/bundle/ruby/3.2/foo.rb", mut sc) == .Some(true)
+    assert pf.eval_prefilter_path_only("vendor/modules.txt", mut sc) == .Some(true)
+    assert pf.eval_prefilter_path_only("/opt/app/node_modules/pkg/index.js", mut sc) == .Some(true)
+    assert pf.eval_prefilter_path_only("sub/jquery-ui.min.js.map", mut sc) == .Some(true)
+    assert pf.eval_prefilter_path_only("venv/lib64/python3.11/site-packages/a.py", mut sc) == .Some(true)
+    assert pf.eval_prefilter_path_only("pkg-1.0.dist-info/METADATA", mut sc) == .Some(true)
+    assert pf.eval_prefilter_path_only("dir/go.work.sum", mut sc) == .Some(true)
+    assert pf.eval_prefilter_path_only("config/gitleaks.toml", mut sc) == .Some(true)
+
+    // Negative cases (including literal substring hits that must fail exact regex verification)
+    assert pf.eval_prefilter_path_only("/opt/rails/app/models/user.rb", mut sc) == .Some(false)
+    assert pf.eval_prefilter_path_only("src/png_decoder.rs", mut sc) == .Some(false)
+    assert pf.eval_prefilter_path_only("myvendor/bundle/file.rb", mut sc) == .Some(false)
+    assert pf.eval_prefilter_path_only("src/jquery_helper.rb", mut sc) == .Some(false)
+    assert pf.eval_prefilter_path_only("go.mod.bak", mut sc) == .Some(false)
+
+    // Mixed guarded + unguarded (no len>=2 literal) + overlapping literals in matchesAny
+    let mix: CompiledExpr = compile_prefilter(
+        "matchesAny(attributes[\"path\"], [`^\\d+$`, `(?:^|/)ab(?:c|d)$`, `bcd$`])",
+    )?
+    assert mix.eval_prefilter_path_only("12345", mut sc) == .Some(true)
+    assert mix.eval_prefilter_path_only("dir/abc", mut sc) == .Some(true)
+    assert mix.eval_prefilter_path_only("xxbcd", mut sc) == .Some(true)
+    assert mix.eval_prefilter_path_only("dir/abe", mut sc) == .Some(false)
+
+    // Non-path prefilter must return None from eval_prefilter_path_only
+    let non_path: CompiledExpr = compile_prefilter("attributes[\"resource\"] == \"container.file\"")?
+    assert !non_path.is_path_only_prefilter()
+    assert non_path.eval_prefilter_path_only("/a/b", mut sc) is .None
+}
+
+priv fn extract_provider_exprs(toml_text: str, field_name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let lines: Vec<str> = toml_text.split("\n")
+    let cur_rule: str = ""
+    let i: u64 = 0u64
+    let needle = "$field_name = '''"
+    while i < lines.len() {
+        let line: str = lines[i]
+        if line.starts_with("id = \"") {
+            let end_q: u64 = std.bytes.find_byte(line, 6u64, line.len(), 34u8)
+            if end_q < line.len() {
+                cur_rule = line[6u64..end_q].clone()
+            }
+        } else if line.starts_with(needle) {
+            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            let rest: str = line[needle.len()..line.len()].clone()
+            if rest.contains("'''") {
+                let end_i = std.bytes.find(rest, 0u64, rest.len(), "'''")
+                body.push_str(rest[0u64..end_i])
+            } else {
+                if !rest.is_empty() {
+                    body.push_str(rest)
+                    body.push_byte(10u8)
+                }
+                i += 1u64
+                while i < lines.len() {
+                    if lines[i].starts_with("'''") {
+                        break
+                    }
+                    body.push_str(lines[i])
+                    body.push_byte(10u8)
+                    i += 1u64
+                }
+            }
+            let expr_s = bytes_to_str_lossy(body)
+            out.push((cur_rule.clone(), move expr_s))
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv layer TestMockHost: ProviderHost {
+    fn http_request(method: str, url: str, headers: Vec<(str, str)>, body: str) -> ProviderHttpResp fails { ProviderCallError } {
+        let _ = method
+        let _ = headers
+        let _ = body
+        if url.contains("adafruit.com") {
+            let jb = b"{\"user\":{\"id\":42,\"username\":\"ada\",\"name\":\"Ada Lovelace\"}}"
+            return ProviderHttpResp { status: 200i64, body: jb.to_vec(), headers: Vec.new() }
+        }
+        if url.contains("1password.com") {
+            let jb = b"{\"features\":[\"read\"]}"
+            return ProviderHttpResp { status: 200i64, body: jb.to_vec(), headers: Vec.new() }
+        }
+        if url.contains("posthog") {
+            let jb = b"{\"id\":99,\"user_id\":7,\"scopes\":[\"query:read\"],\"scoped_teams\":[1,2]}"
+            return ProviderHttpResp { status: 200i64, body: jb.to_vec(), headers: Vec.new() }
+        }
+        ProviderHttpResp { status: 401i64, body: b"{\"error\":\"unauthorized\"}".to_vec(), headers: Vec.new() }
+    }
+    fn env_get(name: str) -> Option<str> {
+        if name == "TEST_BASE_URL" { return .Some("http://127.0.0.1:9999") }
+        .None
+    }
+    fn now_unix() -> i64 { 1_700_000_000i64 }
+    fn aws_validate(access_key: str, secret_key: str) -> ExprVal {
+        let _ = access_key
+        let _ = secret_key
+        let es: Vec<(str, ExprVal)> = Vec.new()
+        es.push(("status", ExprVal.Int { v: 200i64 }))
+        es.push(("arn", ExprVal.Str { v: "arn:aws:iam::123456789012:user/alice" }))
+        es.push(("account", ExprVal.Str { v: "123456789012" }))
+        es.push(("userid", ExprVal.Str { v: "AIDAEXAMPLE" }))
+        ExprVal.Map { entries: move es }
+    }
+    fn gcp_validate(cred_json: str) -> ExprVal {
+        let _ = cred_json
+        let es: Vec<(str, ExprVal)> = Vec.new()
+        es.push(("status", ExprVal.Int { v: 401i64 }))
+        ExprVal.Map { entries: move es }
+    }
+    fn azure_validate_storage(account: str, account_key: str) -> ExprVal {
+        let _ = account
+        let _ = account_key
+        ExprVal.Map { entries: Vec.new() }
+    }
+    fn azure_validate_service_principal(tenant_id: str, client_id: str, client_secret: str) -> ExprVal {
+        let _ = tenant_id
+        let _ = client_id
+        let _ = client_secret
+        ExprVal.Map { entries: Vec.new() }
+    }
+    fn azure_validate_app_config(endpoint: str, id: str, secret: str) -> ExprVal {
+        let _ = endpoint
+        let _ = id
+        let _ = secret
+        ExprVal.Map { entries: Vec.new() }
+    }
+    fn azure_validate_service_bus_sas(conn_str: str) -> ExprVal {
+        let _ = conn_str
+        ExprVal.Map { entries: Vec.new() }
+    }
+}
+
+test "compile ALL 304 validate and 90 analyze expressions in embedded config" {
+    let toml_text: str = bl_assets.default_config_toml()?
+    let val_exprs = extract_provider_exprs(toml_text, "validate")
+    let ana_exprs = extract_provider_exprs(toml_text, "analyze")
+    assert val_exprs.len() >= 300u64
+    assert ana_exprs.len() >= 85u64
+
+    for i in 0u64..val_exprs.len() {
+        let res: Result<CompiledExpr, ExprError> = try compile_validation(val_exprs[i].1)
+        assert res.is_ok()
+    }
+    for i in 0u64..ana_exprs.len() {
+        let res: Result<CompiledExpr, ExprError> = try compile_analysis(ana_exprs[i].1)
+        assert res.is_ok()
+    }
+}
+
+priv fn find_provider_expr(list: Vec<(str, str)>, id: str) -> str {
+    for i in 0u64..list.len() {
+        if list[i].0 == id { return list[i].1.clone() }
+    }
+    ""
+}
+
+test "evaluate real validate and analyze rule expressions with mock ProviderHost" {
+    let toml_text: str = bl_assets.default_config_toml()?
+    let val_exprs = extract_provider_exprs(toml_text, "validate")
+    let ana_exprs = extract_provider_exprs(toml_text, "analyze")
+
+    provide { TestMockHost } {
+        let sc = regex.Scratch.new()
+
+        // 1. adafruit-api-key validate (uses http.get, reduce with #acc, get, type, r.json)
+        let ada_v = compile_validation(find_provider_expr(val_exprs, "adafruit-api-key"))?
+        let ada_ctx = ProviderContext.for_validation("aio_test", "adafruit-api-key", Map.new(), Vec.new())
+        let ada_res = ada_v.eval_provider(ada_ctx, mut sc)?
+        assert ada_res is ExprVal.Map
+        if ada_res is ExprVal.Map { entries } {
+            assert expr_map_get(entries, "result") is .Some(ExprVal.Str { v: "valid" })
+            let ana_in = expr_map_get(entries, "analysis") ?? ExprVal.Map { entries: Vec.new() }
+
+            // 2. adafruit-api-key analyze (uses validation.analysis, type(...) in ["int", "float"], toJSON)
+            let ada_a = compile_analysis(find_provider_expr(ana_exprs, "adafruit-api-key"))?
+            let vwrap: Vec<(str, ExprVal)> = Vec.new()
+            vwrap.push(("status", ExprVal.Str { v: "valid" }))
+            vwrap.push(("analysis", move ana_in))
+            let ada_actx = ProviderContext.for_analysis(
+                "aio_test",
+                "adafruit-api-key",
+                Map.new(),
+                Vec.new(),
+                ExprVal.Map { entries: move vwrap },
+            )
+            let ana_out = ada_a.eval_provider(ada_actx, mut sc)?
+            if ana_out is ExprVal.Map { entries: ae } {
+                if expr_map_get(ae, "identity") is .Some(ExprVal.Map { entries: ide }) {
+                    assert expr_map_get(ide, "id") is .Some(ExprVal.Str { v: "42" })
+                    assert expr_map_get(ide, "username") is .Some(ExprVal.Str { v: "ada" })
+                    assert expr_map_get(ide, "name") is .Some(ExprVal.Str { v: "Ada Lovelace" })
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        }
+
+        // 3. aws-access-token validate + analyze (uses aws.validate, components?., last(split(...)))
+        let aws_v = compile_validation(find_provider_expr(val_exprs, "aws-access-token"))?
+        let comps: Vec<(str, ProviderComponent)> = Vec.new()
+        comps.push(("aws-secret-access-key", ProviderComponent { secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", captures: Map.new() }))
+        let aws_ctx = ProviderContext.for_validation("AKIAIOSFODNN7EXAMPLE", "aws-access-token", Map.new(), move comps)
+        let aws_res = aws_v.eval_provider(aws_ctx, mut sc)?
+        if aws_res is ExprVal.Map { entries } {
+            assert expr_map_get(entries, "result") is .Some(ExprVal.Str { v: "valid" })
+            let aws_in = expr_map_get(entries, "analysis") ?? ExprVal.Map { entries: Vec.new() }
+            let aws_a = compile_analysis(find_provider_expr(ana_exprs, "aws-access-token"))?
+            let vw: Vec<(str, ExprVal)> = Vec.new()
+            vw.push(("status", ExprVal.Str { v: "valid" }))
+            vw.push(("analysis", move aws_in))
+            let aws_actx = ProviderContext.for_analysis(
+                "AKIAIOSFODNN7EXAMPLE",
+                "aws-access-token",
+                Map.new(),
+                Vec.new(),
+                ExprVal.Map { entries: move vw },
+            )
+            let aws_aout = aws_a.eval_provider(aws_actx, mut sc)?
+            if aws_aout is ExprVal.Map { entries: ae } {
+                if expr_map_get(ae, "identity") is .Some(ExprVal.Map { entries: ide }) {
+                    assert expr_map_get(ide, "username") is .Some(ExprVal.Str { v: "alice" })
+                    assert expr_map_get(ide, "id") is .Some(ExprVal.Str { v: "AIDAEXAMPLE" })
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // 4. Pure provider builtins: analysis.capabilities, time, env, crypto, base64, hex, toPairs/fromPairs, strings
+        let b_expr = compile_analysis(
+            "let caps = analysis.capabilities({\"write\": true, \"read\": true, \"admin\": false}); let ts = time.nowRFC3339(); let base = env.getOrDefault(\"TEST_BASE_URL\", \"fallback\"); let h = hex.encode(crypto.sha1(bytes(\"abc\"))); let b64 = base64.encode(crypto.hmacSha256(bytes(\"k\"), bytes(\"m\"))); let filt = fromPairs(filter(toPairs({\"a\": \"x\", \"b\": \"\"}), {#[1] != \"\"})); {\"caps\": caps, \"ts\": ts, \"base\": base, \"h\": h, \"b64_ok\": len(b64) > 0, \"filt\": filt, \"q\": strings.urlQueryEscape(\"a b+c\"), \"st\": strings.splitTrim(\" a , , b \", \",\")}",
+        )?
+        let b_ctx = ProviderContext.for_analysis("s", "r", Map.new(), Vec.new(), ExprVal.Map { entries: Vec.new() })
+        let b_out = b_expr.eval_provider(b_ctx, mut sc)?
+        if b_out is ExprVal.Map { entries: be } {
+            assert expr_map_get(be, "ts") is .Some(ExprVal.Str { v: "2023-11-14T22:13:20Z" })
+            assert expr_map_get(be, "base") is .Some(ExprVal.Str { v: "http://127.0.0.1:9999" })
+            assert expr_map_get(be, "h") is .Some(ExprVal.Str { v: "a9993e364706816aba3e25717850c26c9cd0d89d" })
+            assert expr_map_get(be, "q") is .Some(ExprVal.Str { v: "a+b%2Bc" })
+        } else {
+            assert false
+        }
+    }
+}

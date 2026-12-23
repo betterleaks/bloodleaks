@@ -1,0 +1,2068 @@
+namespace bl_analyze
+
+// ---------------------------------------------------------------------------
+// Validation & Analysis Closed-Schema Result Parsers (Exact Go Parity)
+// ---------------------------------------------------------------------------
+
+pub struct ValidationResult {
+    pub status: str,
+    pub reason: str,
+    pub metadata: Vec<(str, bl_types.JsonVal)>,
+    pub analysis: Vec<(str, bl_expr.ExprVal)>,
+    pub debug: Vec<(str, bl_types.JsonVal)>,
+}
+
+pub fn ValidationResult.dup(r: ValidationResult) -> ValidationResult {
+    ValidationResult {
+        status: r.status.clone(),
+        reason: r.reason.clone(),
+        metadata: bl_types.json_entries_clone(r.metadata),
+        analysis: expr_entries_clone(r.analysis),
+        debug: bl_types.json_entries_clone(r.debug),
+    }
+}
+
+priv fn expr_entries_clone(entries: Vec<(str, bl_expr.ExprVal)>) -> Vec<(str, bl_expr.ExprVal)> {
+    let out: Vec<(str, bl_expr.ExprVal)> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let (k, v) = entries[i]
+        out.push((k.clone(), expr_val_dup(v)))
+    }
+    move out
+}
+
+priv fn expr_val_dup(v: bl_expr.ExprVal) -> bl_expr.ExprVal {
+    match v {
+        bl_expr.ExprVal.Nil => bl_expr.ExprVal.Nil,
+        bl_expr.ExprVal.Bool { v: b } => bl_expr.ExprVal.Bool { v: b },
+        bl_expr.ExprVal.Int { v: n } => bl_expr.ExprVal.Int { v: n },
+        bl_expr.ExprVal.Float { v: f } => bl_expr.ExprVal.Float { v: f },
+        bl_expr.ExprVal.Str { v: s } => bl_expr.ExprVal.Str { v: s.clone() },
+        bl_expr.ExprVal.Bytes { v: bs } => bl_expr.ExprVal.Bytes { v: bs.clone() },
+        bl_expr.ExprVal.List { items } => {
+            let out: Vec<bl_expr.ExprVal> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(expr_val_dup(items[i]))
+            }
+            bl_expr.ExprVal.List { items: move out }
+        },
+        bl_expr.ExprVal.Map { entries } => bl_expr.ExprVal.Map { entries: expr_entries_clone(entries) },
+        _ => bl_expr.ExprVal.Nil,
+    }
+}
+
+priv fn validation_error_result(reason: str) -> ValidationResult {
+    ValidationResult {
+        status: bl_types.STATUS_ERROR.clone(),
+        reason: reason.clone(),
+        metadata: Vec.new(),
+        analysis: Vec.new(),
+        debug: Vec.new(),
+    }
+}
+
+/// Closed-schema parser for validation Expr output (exact port of Go `internal/provider/result.go`).
+pub fn parse_validation_result(val: bl_expr.ExprVal) -> ValidationResult {
+    let entries = match val {
+        bl_expr.ExprVal.Map { entries } => entries,
+        _ => return validation_error_result("expression returned unexpected type"),
+    }
+
+    let status_val: Option<str> = .None
+    let reason_val: str = ""
+    let meta_val: Vec<(str, bl_types.JsonVal)> = Vec.new()
+    let analysis_val: Vec<(str, bl_expr.ExprVal)> = Vec.new()
+
+    for i in 0u64..entries.len() {
+        let (k, v) = entries[i]
+        if k == "result" {
+            match v {
+                bl_expr.ExprVal.Str { v: s } => {
+                    let lo = ascii_lower_str(s)
+                    if !bl_types.is_valid_status(lo) {
+                        return validation_error_result("validation result must be one of: valid, needs_validation, invalid, revoked, unknown, error")
+                    }
+                    status_val = .Some(lo)
+                },
+                _ => return validation_error_result("validation result must be a string"),
+            }
+        } else if k == "reason" {
+            match v {
+                bl_expr.ExprVal.Str { v: s } => { reason_val = s.clone() },
+                bl_expr.ExprVal.Nil => {},
+                _ => return validation_error_result("validation reason must be a string"),
+            }
+        } else if k == "metadata" {
+            match v {
+                bl_expr.ExprVal.Map { entries: me } => {
+                    for mi in 0u64..me.len() {
+                        let (mk, mv) = me[mi]
+                        meta_val.push((mk.clone(), bl_expr.expr_val_to_json_val(mv)))
+                    }
+                },
+                bl_expr.ExprVal.Nil => {},
+                _ => return validation_error_result("validation metadata must be an object"),
+            }
+        } else if k == "analysis" {
+            match v {
+                bl_expr.ExprVal.Map { entries: ae } => {
+                    analysis_val = expr_entries_clone(ae)
+                },
+                bl_expr.ExprVal.Nil => {},
+                _ => return validation_error_result("validation analysis must be an object"),
+            }
+        } else {
+            return validation_error_result("unknown validation result field \"${k}\"")
+        }
+    }
+
+    let status = match status_val {
+        .Some(s) => s,
+        .None => return validation_error_result("validation result is required"),
+    }
+
+    ValidationResult {
+        status,
+        reason: reason_val,
+        metadata: move meta_val,
+        analysis: move analysis_val,
+        debug: Vec.new(),
+    }
+}
+
+priv fn parse_str_list(val: bl_expr.ExprVal, field: str) -> Result<Vec<str>, str> {
+    match val {
+        bl_expr.ExprVal.List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                match items[i] {
+                    bl_expr.ExprVal.Str { v: s } => out.push(s.clone()),
+                    _ => return .Err("${field} must contain only strings"),
+                }
+            }
+            .Ok(move out)
+        },
+        _ => .Err("${field} must be an array"),
+    }
+}
+
+priv fn parse_analysis_account(val: bl_expr.ExprVal) -> Result<Option<bl_types.AnalysisAccount>, str> {
+    let entries = match val {
+        bl_expr.ExprVal.Map { entries } => entries,
+        _ => return .Err("analysis identity account must be an object"),
+    }
+    let id: str = ""
+    let name: str = ""
+    let domains: Vec<str> = Vec.new()
+    for i in 0u64..entries.len() {
+        let (k, v) = entries[i]
+        if k == "id" {
+            match v {
+                bl_expr.ExprVal.Nil => {},
+                bl_expr.ExprVal.Str { v: s } => { id = s.trim().clone() },
+                _ => return .Err("analysis identity account id must be a string"),
+            }
+        } else if k == "name" {
+            match v {
+                bl_expr.ExprVal.Nil => {},
+                bl_expr.ExprVal.Str { v: s } => { name = s.trim().clone() },
+                _ => return .Err("analysis identity account name must be a string"),
+            }
+        } else if k == "domains" {
+            if !(v is bl_expr.ExprVal.Nil) {
+                let raw = match parse_str_list(v, "analysis identity account domains") {
+                    .Ok(l) => move l,
+                    .Err(e) => return .Err(e),
+                }
+                for ri in 0u64..raw.len() {
+                    let d = raw[ri].trim()
+                    if d.is_empty() { continue }
+                    let dup: bool = for dj in 0u64..domains.len() {
+                        if domains[dj] == d { break true }
+                    } else { false }
+                    if !dup {
+                        domains.push(d.clone())
+                    }
+                }
+                domains.sort()
+            }
+        } else {
+            return .Err("unknown analysis identity account field \"${k}\"")
+        }
+    }
+    if id.is_empty() && name.is_empty() && domains.is_empty() {
+        return .Ok(.None)
+    }
+    .Ok(.Some(bl_types.AnalysisAccount { id, name, domains: move domains }))
+}
+
+priv fn parse_analysis_identity(val: bl_expr.ExprVal) -> Result<Option<bl_types.AnalysisIdentity>, str> {
+    let entries = match val {
+        bl_expr.ExprVal.Map { entries } => entries,
+        _ => return .Err("analysis identity must be an object"),
+    }
+    let id: str = ""
+    let username: str = ""
+    let name: str = ""
+    let email: str = ""
+    let account: Option<bl_types.AnalysisAccount> = .None
+    for i in 0u64..entries.len() {
+        let (k, v) = entries[i]
+        if k == "id" {
+            match v {
+                bl_expr.ExprVal.Nil => {},
+                bl_expr.ExprVal.Str { v: s } => { id = s.trim().clone() },
+                _ => return .Err("analysis identity id must be a string"),
+            }
+        } else if k == "username" {
+            match v {
+                bl_expr.ExprVal.Nil => {},
+                bl_expr.ExprVal.Str { v: s } => { username = s.trim().clone() },
+                _ => return .Err("analysis identity username must be a string"),
+            }
+        } else if k == "name" {
+            match v {
+                bl_expr.ExprVal.Nil => {},
+                bl_expr.ExprVal.Str { v: s } => { name = s.trim().clone() },
+                _ => return .Err("analysis identity name must be a string"),
+            }
+        } else if k == "email" {
+            match v {
+                bl_expr.ExprVal.Nil => {},
+                bl_expr.ExprVal.Str { v: s } => { email = s.trim().clone() },
+                _ => return .Err("analysis identity email must be a string"),
+            }
+        } else if k == "account" {
+            if !(v is bl_expr.ExprVal.Nil) {
+                account = match parse_analysis_account(v) {
+                    .Ok(a) => move a,
+                    .Err(e) => return .Err(e),
+                }
+            }
+        } else {
+            return .Err("unknown analysis identity field \"${k}\"")
+        }
+    }
+    if id.is_empty() && username.is_empty() && name.is_empty() && email.is_empty() && (account is .None) {
+        return .Ok(.None)
+    }
+    .Ok(.Some(bl_types.AnalysisIdentity { id, username, name, email, account: move account }))
+}
+
+priv fn parse_analysis_capabilities(val: bl_expr.ExprVal) -> Result<Vec<str>, str> {
+    let raw = match parse_str_list(val, "analysis capabilities") {
+        .Ok(l) => move l,
+        .Err(e) => return .Err(e),
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0u64..raw.len() {
+        let c = raw[i].trim()
+        if c.is_empty() { continue }
+        if !bl_types.is_known_capability(c) {
+            return .Err("unknown analysis capability \"${c}\"")
+        }
+        seen.insert(c.clone())
+    }
+    let known = bl_types.known_capabilities()
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..known.len() {
+        if seen.contains(known[i]) {
+            out.push(known[i].clone())
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn parse_analysis_metadata(val: bl_expr.ExprVal) -> Result<Vec<(str, bl_types.JsonVal)>, str> {
+    let entries = match val {
+        bl_expr.ExprVal.Map { entries } => entries,
+        _ => return .Err("analysis metadata must be an object"),
+    }
+    let out: Vec<(str, bl_types.JsonVal)> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let (k, v) = entries[i]
+        if k == "analysis_error" {
+            return .Err("analysis metadata key \"analysis_error\" is reserved")
+        }
+        if k == "notes" {
+            let raw = match parse_str_list(v, "analysis metadata.notes") {
+                .Ok(l) => move l,
+                .Err(e) => return .Err(e),
+            }
+            let dedup: Vec<str> = Vec.new()
+            for ri in 0u64..raw.len() {
+                let note = raw[ri].trim()
+                if note.is_empty() { continue }
+                let exists: bool = for di in 0u64..dedup.len() {
+                    if dedup[di] == note { break true }
+                } else { false }
+                if !exists {
+                    dedup.push(note.clone())
+                }
+            }
+            if !dedup.is_empty() {
+                let items: Vec<bl_types.JsonVal> = Vec.with_capacity(dedup.len())
+                for di in 0u64..dedup.len() {
+                    items.push(bl_types.JsonVal.Str { v: dedup[di].clone() })
+                }
+                out.push(("notes", bl_types.JsonVal.Array { items: move items }))
+            }
+        } else {
+            out.push((k.clone(), bl_expr.expr_val_to_json_val(v)))
+        }
+    }
+    .Ok(move out)
+}
+
+/// Closed-schema parser for analysis Expr output (exact port of Go `internal/analyze/result.go`).
+pub fn parse_analysis_result(val: bl_expr.ExprVal) -> Result<bl_types.Analysis, str> {
+    let entries = match val {
+        bl_expr.ExprVal.Map { entries } => entries,
+        _ => return .Err("analysis expression returned unexpected type"),
+    }
+    let res = bl_types.Analysis.empty()
+    for i in 0u64..entries.len() {
+        let (k, v) = entries[i]
+        if k == "identity" {
+            if !(v is bl_expr.ExprVal.Nil) {
+                res.identity = match parse_analysis_identity(v) {
+                    .Ok(id) => move id,
+                    .Err(e) => return .Err(e),
+                }
+            }
+        } else if k == "capabilities" {
+            if !(v is bl_expr.ExprVal.Nil) {
+                res.capabilities = match parse_analysis_capabilities(v) {
+                    .Ok(caps) => move caps,
+                    .Err(e) => return .Err(e),
+                }
+            }
+        } else if k == "metadata" {
+            if !(v is bl_expr.ExprVal.Nil) {
+                res.metadata = match parse_analysis_metadata(v) {
+                    .Ok(md) => move md,
+                    .Err(e) => return .Err(e),
+                }
+            }
+        } else {
+            return .Err("unknown analysis field \"${k}\"")
+        }
+    }
+    res.severity = bl_types.analysis_severity(res.capabilities)
+    .Ok(move res)
+}
+
+// ---------------------------------------------------------------------------
+// Status & Analysis Priority Rollup (Exact Go Parity)
+// ---------------------------------------------------------------------------
+
+pub fn status_priority(status: str) -> u64 {
+    if status == bl_types.STATUS_VALID { return 6u64 }
+    if status == bl_types.STATUS_NEEDS_VALIDATION { return 5u64 }
+    if status == bl_types.STATUS_REVOKED { return 4u64 }
+    if status == bl_types.STATUS_UNKNOWN { return 3u64 }
+    if status == bl_types.STATUS_INVALID { return 2u64 }
+    if status == bl_types.STATUS_ERROR { return 1u64 }
+    0u64
+}
+
+pub fn better_status(a: str, b: str) -> str {
+    if status_priority(b) > status_priority(a) {
+        return b.clone()
+    }
+    a.clone()
+}
+
+priv fn severity_rank(sev: str) -> u64 {
+    if sev == bl_types.SEVERITY_HIGH { return 3u64 }
+    if sev == bl_types.SEVERITY_MEDIUM { return 2u64 }
+    0u64
+}
+
+pub fn better_analysis(current: bl_types.Analysis, candidate: bl_types.Analysis) -> bool {
+    if candidate.is_zero() { return false }
+    if current.is_zero() { return true }
+    if candidate.status != current.status {
+        return status_priority(candidate.status) > status_priority(current.status)
+    }
+    let c_sev = severity_rank(candidate.severity)
+    let cur_sev = severity_rank(current.severity)
+    if c_sev != cur_sev {
+        return c_sev > cur_sev
+    }
+    let c_err = bl_types.json_entries_has_key(candidate.metadata, "analysis_error")
+    let cur_err = bl_types.json_entries_has_key(current.metadata, "analysis_error")
+    if c_err != cur_err {
+        return !c_err
+    }
+    if candidate.capabilities.len() != current.capabilities.len() {
+        return candidate.capabilities.len() > current.capabilities.len()
+    }
+    (candidate.identity is .Some) && (current.identity is .None)
+}
+
+priv fn combine_analysis(val: ValidationResult, enrichment: bl_types.Analysis) -> bl_types.Analysis {
+    let res = enrichment.dup()
+    res.status = val.status.clone()
+    res.status_reason = val.reason.clone()
+    res.status_metadata = bl_types.json_entries_clone(val.metadata)
+    res.debug = Vec.new()
+    if !val.debug.is_empty() || !enrichment.debug.is_empty() {
+        if !val.debug.is_empty() {
+            res.debug.push(("validation", bl_types.JsonVal.Object { entries: bl_types.json_entries_clone(val.debug) }))
+        }
+        if !enrichment.debug.is_empty() {
+            res.debug.push(("analysis", bl_types.JsonVal.Object { entries: bl_types.json_entries_clone(enrichment.debug) }))
+        }
+    }
+    move res
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Cache Key & Thread-Safe Validation/Analysis Cache
+// ---------------------------------------------------------------------------
+
+priv fn push_sorted_str_map_json(mut out: std.bytes.Bytes, m: Map<str, str>) {
+    let keys: Vec<str> = Vec.new()
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    out.push_byte(123u8)
+    for i in 0u64..keys.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, keys[i])
+        out.push_byte(58u8)
+        let v = m.get(keys[i]) ?? ""
+        std.json.push_str(mut out, v)
+    }
+    out.push_byte(125u8)
+}
+
+/// Exact canonical cache key matching Go `provider.CacheKey`.
+pub fn compute_cache_key(
+    rule_id: str,
+    secret: str,
+    captures: Map<str, str>,
+    components: Vec<(str, bl_expr.ProviderComponent)>,
+) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("{\"rule_id\":")
+    std.json.push_str(mut buf, rule_id)
+    buf.push_str(",\"secret\":")
+    std.json.push_str(mut buf, secret)
+    if !captures.is_empty() {
+        buf.push_str(",\"captures\":")
+        push_sorted_str_map_json(mut buf, captures)
+    }
+    if !components.is_empty() {
+        // Sort component indices by rule ID
+        let order: Vec<u64> = Vec.with_capacity(components.len())
+        for i in 0u64..components.len() { order.push(i) }
+        let oi: u64 = 1u64
+        while oi < order.len() {
+            let j = oi
+            while j > 0u64 {
+                let (kp, _) = components[order[j - 1u64]]
+                let (kc, _) = components[order[j]]
+                if kp <= kc { break }
+                order.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            oi += 1u64
+        }
+        buf.push_str(",\"components\":{")
+        for i in 0u64..order.len() {
+            if i > 0u64 { buf.push_byte(44u8) }
+            let (cid, comp) = components[order[i]]
+            std.json.push_str(mut buf, cid)
+            buf.push_str(":{\"secret\":")
+            std.json.push_str(mut buf, comp.secret)
+            if !comp.captures.is_empty() {
+                buf.push_str(",\"captures\":")
+                push_sorted_str_map_json(mut buf, comp.captures)
+            }
+            buf.push_byte(125u8)
+        }
+        buf.push_byte(125u8)
+    }
+    buf.push_byte(125u8)
+    sha256_hex(buf.view_of())
+}
+
+priv struct CacheState {
+    val_entries: Map<str, ValidationResult>,
+    val_hits: u64,
+    val_misses: u64,
+    an_entries: Map<str, bl_types.Analysis>,
+    an_hits: u64,
+    an_misses: u64,
+}
+
+pub linear struct ResultCache {
+    priv state: std.sync.Shared<std.sync.Mutex<CacheState>>,
+}
+
+pub fn ResultCache.new() -> ResultCache {
+    ResultCache {
+        state: std.sync.Shared.new_mutex<CacheState>(CacheState {
+            val_entries: Map.new(),
+            val_hits: 0u64,
+            val_misses: 0u64,
+            an_entries: Map.new(),
+            an_hits: 0u64,
+            an_misses: 0u64,
+        }),
+    }
+}
+
+pub fn ResultCache.dup(c: ResultCache) -> ResultCache {
+    ResultCache { state: std.sync.Shared.share(c.state) }
+}
+
+pub fn ResultCache.close(move c: ResultCache) {
+    let ResultCache { state } = move c
+    std.sync.Shared.release_mutex<CacheState>(move state)
+}
+
+pub fn ResultCache.get_validation(c: ResultCache, key: str) -> Option<ValidationResult> {
+    std.sync.Shared.with_mutex<CacheState, Option<ValidationResult>>(c.state, |mut st: CacheState| -> Option<ValidationResult> {
+        match st.val_entries.get_view(key) {
+            .Some(r) => {
+                st.val_hits += 1u64
+                .Some(r.dup())
+            },
+            .None => .None,
+        }
+    })
+}
+
+pub fn ResultCache.put_validation(c: ResultCache, key: str, res: ValidationResult) {
+    std.sync.Shared.with_mutex<CacheState, ()>(c.state, |mut st: CacheState| {
+        st.val_misses += 1u64
+        // Never cache transient error results (matches Go internalcache store policy)
+        if res.status != bl_types.STATUS_ERROR {
+            st.val_entries.insert(key.clone(), res.dup())
+        }
+    })
+}
+
+pub fn ResultCache.get_analysis(c: ResultCache, key: str) -> Option<bl_types.Analysis> {
+    std.sync.Shared.with_mutex<CacheState, Option<bl_types.Analysis>>(c.state, |mut st: CacheState| -> Option<bl_types.Analysis> {
+        match st.an_entries.get_view(key) {
+            .Some(a) => {
+                st.an_hits += 1u64
+                .Some(a.dup())
+            },
+            .None => .None,
+        }
+    })
+}
+
+pub fn ResultCache.put_analysis(c: ResultCache, key: str, an: bl_types.Analysis, store: bool) {
+    std.sync.Shared.with_mutex<CacheState, ()>(c.state, |mut st: CacheState| {
+        st.an_misses += 1u64
+        if store {
+            st.an_entries.insert(key.clone(), an.dup())
+        }
+    })
+}
+
+pub fn ResultCache.stats(c: ResultCache) -> (u64, u64, u64, u64) {
+    std.sync.Shared.with_mutex<CacheState, (u64, u64, u64, u64)>(c.state, |mut st: CacheState| -> (u64, u64, u64, u64) {
+        (st.val_hits, st.val_misses, st.an_hits, st.an_misses)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Direct Credential Input / Requirements / Report (for `validate` & `analyze` CLI)
+// ---------------------------------------------------------------------------
+
+pub struct CredentialComponentInput {
+    pub secret: str,
+    pub captures: Map<str, str> = Map.new(),
+}
+
+pub struct CredentialInput {
+    pub rule_id: str,
+    pub secret: str,
+    pub captures: Map<str, str> = Map.new(),
+    pub components: Map<str, CredentialComponentInput> = Map.new(),
+    pub attributes: Map<str, str> = Map.new(),
+}
+
+pub struct CredentialComponentReport {
+    pub rule_id: str,
+    pub optional: bool = false,
+}
+
+pub struct CredentialComponentSetReport {
+    pub components: Vec<CredentialComponentReport>,
+    pub analysis: bl_types.Analysis,
+}
+
+pub struct CredentialReport {
+    pub schema_version: str,
+    pub rule_id: str,
+    pub attributes: Map<str, str>,
+    pub analysis: bl_types.Analysis,
+    pub component_sets: Vec<CredentialComponentSetReport>,
+}
+
+pub fn new_credential_report(f: bl_types.Finding, secrets: Vec<str>) -> CredentialReport {
+    let attrs: Map<str, str> = Map.new()
+    for k in f.attributes.keys_view() {
+        if k == bl_types.ATTR_FS_FIRST_FRAGMENT || k == bl_types.ATTR_PATH {
+            continue
+        }
+        let v = f.attributes.get(k) ?? ""
+        attrs.insert(k.clone(), bl_types.sanitize_secret_string(v, secrets))
+    }
+    let sets: Vec<CredentialComponentSetReport> = Vec.with_capacity(f.component_sets.len())
+    for si in 0u64..f.component_sets.len() {
+        let cs = f.component_sets[si]
+        let comps: Vec<CredentialComponentReport> = Vec.with_capacity(cs.components.len())
+        for ci in 0u64..cs.components.len() {
+            comps.push(CredentialComponentReport {
+                rule_id: cs.components[ci].rule_id.clone(),
+                optional: cs.components[ci].optional,
+            })
+        }
+        // Sort components by rule_id
+        let ci: u64 = 1u64
+        while ci < comps.len() {
+            let j = ci
+            while j > 0u64 {
+                if comps[j - 1u64].rule_id <= comps[j].rule_id { break }
+                comps.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            ci += 1u64
+        }
+        sets.push(CredentialComponentSetReport {
+            components: move comps,
+            analysis: bl_types.sanitize_analysis(cs.analysis, secrets),
+        })
+    }
+    CredentialReport {
+        schema_version: bl_types.SCHEMA_VERSION.clone(),
+        rule_id: f.rule_id.clone(),
+        attributes: move attrs,
+        analysis: bl_types.sanitize_analysis(f.analysis, secrets),
+        component_sets: move sets,
+    }
+}
+
+/// Serializes an `Analysis` JSON object matching Go `report.Analysis` field order and omitempty rules.
+pub fn push_analysis_json(mut out: std.bytes.Bytes, a: bl_types.Analysis, compact_component: bool) {
+    out.push_byte(123u8)
+    let first: bool = true
+    if !a.status.is_empty() {
+        out.push_str("\"status\":")
+        std.json.push_str(mut out, a.status)
+        first = false
+    }
+    if !compact_component && !a.status_reason.is_empty() {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"status_reason\":")
+        std.json.push_str(mut out, a.status_reason)
+        first = false
+    }
+    if !compact_component && !a.status_metadata.is_empty() {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"status_metadata\":")
+        bl_types.push_json_entries_sorted(mut out, a.status_metadata)
+        first = false
+    }
+    if !a.severity.is_empty() {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"severity\":")
+        std.json.push_str(mut out, a.severity)
+        first = false
+    }
+    if !compact_component {
+        if a.identity is .Some(ident) {
+            if !first { out.push_byte(44u8) }
+            out.push_str("\"identity\":{")
+            let id_first: bool = true
+            if !ident.id.is_empty() {
+                out.push_str("\"id\":")
+                std.json.push_str(mut out, ident.id)
+                id_first = false
+            }
+            if !ident.username.is_empty() {
+                if !id_first { out.push_byte(44u8) }
+                out.push_str("\"username\":")
+                std.json.push_str(mut out, ident.username)
+                id_first = false
+            }
+            if !ident.name.is_empty() {
+                if !id_first { out.push_byte(44u8) }
+                out.push_str("\"name\":")
+                std.json.push_str(mut out, ident.name)
+                id_first = false
+            }
+            if !ident.email.is_empty() {
+                if !id_first { out.push_byte(44u8) }
+                out.push_str("\"email\":")
+                std.json.push_str(mut out, ident.email)
+                id_first = false
+            }
+            if ident.account is .Some(acc) {
+                if !id_first { out.push_byte(44u8) }
+                out.push_str("\"account\":{")
+                let ac_first: bool = true
+                if !acc.id.is_empty() {
+                    out.push_str("\"id\":")
+                    std.json.push_str(mut out, acc.id)
+                    ac_first = false
+                }
+                if !acc.name.is_empty() {
+                    if !ac_first { out.push_byte(44u8) }
+                    out.push_str("\"name\":")
+                    std.json.push_str(mut out, acc.name)
+                    ac_first = false
+                }
+                if !acc.domains.is_empty() {
+                    if !ac_first { out.push_byte(44u8) }
+                    out.push_str("\"domains\":[")
+                    for di in 0u64..acc.domains.len() {
+                        if di > 0u64 { out.push_byte(44u8) }
+                        std.json.push_str(mut out, acc.domains[di])
+                    }
+                    out.push_byte(93u8)
+                }
+                out.push_byte(125u8)
+            }
+            out.push_byte(125u8)
+            first = false
+        }
+        if !a.capabilities.is_empty() {
+            if !first { out.push_byte(44u8) }
+            out.push_str("\"capabilities\":[")
+            for ci in 0u64..a.capabilities.len() {
+                if ci > 0u64 { out.push_byte(44u8) }
+                std.json.push_str(mut out, a.capabilities[ci])
+            }
+            out.push_byte(93u8)
+            first = false
+        }
+        if !a.metadata.is_empty() {
+            if !first { out.push_byte(44u8) }
+            out.push_str("\"metadata\":")
+            bl_types.push_json_entries_sorted(mut out, a.metadata)
+            first = false
+        }
+        if !a.debug.is_empty() {
+            if !first { out.push_byte(44u8) }
+            out.push_str("\"debug\":")
+            bl_types.push_json_entries_sorted(mut out, a.debug)
+        }
+    }
+    out.push_byte(125u8)
+}
+
+pub fn format_credential_report_jsonl(r: CredentialReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema_version\":")
+    std.json.push_str(mut out, r.schema_version)
+    out.push_str(",\"rule_id\":")
+    std.json.push_str(mut out, r.rule_id)
+    if !r.attributes.is_empty() {
+        out.push_str(",\"attributes\":")
+        push_sorted_str_map_json(mut out, r.attributes)
+    }
+    if !r.analysis.is_zero() {
+        out.push_str(",\"analysis\":")
+        push_analysis_json(mut out, r.analysis, false)
+    }
+    if !r.component_sets.is_empty() {
+        out.push_str(",\"component_sets\":[")
+        for si in 0u64..r.component_sets.len() {
+            if si > 0u64 { out.push_byte(44u8) }
+            let cs = r.component_sets[si]
+            out.push_str("{\"components\":[")
+            for ci in 0u64..cs.components.len() {
+                if ci > 0u64 { out.push_byte(44u8) }
+                let comp = cs.components[ci]
+                out.push_str("{\"rule_id\":")
+                std.json.push_str(mut out, comp.rule_id)
+                if comp.optional {
+                    out.push_str(",\"optional\":true")
+                }
+                out.push_byte(125u8)
+            }
+            out.push_byte(93u8)
+            if !cs.analysis.status.is_empty() || !cs.analysis.severity.is_empty() {
+                out.push_str(",\"analysis\":")
+                push_analysis_json(mut out, cs.analysis, true)
+            }
+            out.push_byte(125u8)
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+pub fn style_validation_status(status: str, text: str, no_color: bool) -> str {
+    if no_color || text.is_empty() {
+        return text.clone()
+    }
+    if status == bl_types.STATUS_VALID {
+        return "\x1b[1;38;2;0;210;106m${text}\x1b[0m"
+    }
+    if status == bl_types.STATUS_NEEDS_VALIDATION {
+        return "\x1b[1;38;2;96;165;250m${text}\x1b[0m"
+    }
+    if status == bl_types.STATUS_INVALID {
+        return "\x1b[38;2;136;136;136m${text}\x1b[0m"
+    }
+    if status == bl_types.STATUS_REVOKED {
+        return "\x1b[38;2;245;212;69m${text}\x1b[0m"
+    }
+    if status == bl_types.STATUS_UNKNOWN {
+        return "\x1b[38;2;192;192;192m${text}\x1b[0m"
+    }
+    if status == bl_types.STATUS_ERROR {
+        return "\x1b[38;2;240;92;7m${text}\x1b[0m"
+    }
+    text.clone()
+}
+
+pub fn style_analysis_severity(severity: str, text: str, no_color: bool) -> str {
+    if no_color || text.is_empty() {
+        return text.clone()
+    }
+    if severity == bl_types.SEVERITY_HIGH {
+        return "\x1b[1;38;2;239;68;68m${text}\x1b[0m"
+    }
+    text.clone()
+}
+
+pub fn format_credential_report_simple(r: CredentialReport, no_color: bool) -> str {
+    let styled = style_validation_status(r.analysis.status, r.analysis.status.upper(), no_color)
+    "${styled}\n"
+}
+
+pub fn format_analysis_display_kv(a: bl_types.Analysis, no_color: bool) -> Vec<(str, str)> {
+    let kv: Vec<(str, str)> = Vec.new()
+    if !a.status.is_empty() {
+        kv.push(("status", style_validation_status(a.status, a.status.upper(), no_color)))
+    }
+    if !a.status_reason.is_empty() {
+        kv.push(("status_reason", a.status_reason.clone()))
+    }
+    if !a.severity.is_empty() {
+        kv.push(("severity", style_analysis_severity(a.severity, a.severity.upper(), no_color)))
+    }
+    if a.identity is .Some(ident) {
+        if !ident.id.is_empty() { kv.push(("identity.id", ident.id.clone())) }
+        if !ident.username.is_empty() { kv.push(("identity.username", ident.username.clone())) }
+        if !ident.name.is_empty() { kv.push(("identity.name", ident.name.clone())) }
+        if !ident.email.is_empty() { kv.push(("identity.email", ident.email.clone())) }
+        if ident.account is .Some(acc) {
+            if !acc.id.is_empty() { kv.push(("identity.account.id", acc.id.clone())) }
+            if !acc.name.is_empty() { kv.push(("identity.account.name", acc.name.clone())) }
+            if !acc.domains.is_empty() {
+                kv.push(("identity.account.domains", join_strs(acc.domains, ", ")))
+            }
+        }
+    }
+    if !a.capabilities.is_empty() {
+        kv.push(("capabilities", join_strs(a.capabilities, ", ")))
+    }
+    for i in 0u64..a.status_metadata.len() {
+        let (k, v) = a.status_metadata[i]
+        kv.push(("status_metadata.${k}", format_json_val_display(v)))
+    }
+    for i in 0u64..a.metadata.len() {
+        let (k, v) = a.metadata[i]
+        kv.push(("metadata.${k}", format_json_val_display(v)))
+    }
+    for i in 0u64..a.debug.len() {
+        let (k, v) = a.debug[i]
+        kv.push(("debug.${k}", format_json_val_display(v)))
+    }
+    // Sort by key
+    let ki: u64 = 1u64
+    while ki < kv.len() {
+        let j = ki
+        while j > 0u64 {
+            let (kp, _) = kv[j - 1u64]
+            let (kc, _) = kv[j]
+            if kp <= kc { break }
+            kv.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        ki += 1u64
+    }
+    move kv
+}
+
+priv fn join_strs(items: Vec<str>, sep: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        if i > 0u64 { b.push_str(sep) }
+        b.push_str(items[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn format_json_val_display(v: bl_types.JsonVal) -> str {
+    match v {
+        bl_types.JsonVal.Str { v: s } => s.clone(),
+        bl_types.JsonVal.Array { items } => {
+            let all_str: bool = for i in 0u64..items.len() {
+                if !(items[i] is bl_types.JsonVal.Str) { break false }
+            } else { true }
+            if all_str {
+                let b = std.bytes.Bytes.new()
+                b.push_byte(91u8)
+                for i in 0u64..items.len() {
+                    if i > 0u64 { b.push_str(", ") }
+                    if items[i] is bl_types.JsonVal.Str { v: s } {
+                        b.push_str(s)
+                    }
+                }
+                b.push_byte(93u8)
+                return b.into_str_lossy()
+            }
+            let b = std.bytes.Bytes.new()
+            bl_types.push_json_val(mut b, v)
+            b.into_str_lossy()
+        },
+        _ => {
+            let b = std.bytes.Bytes.new()
+            bl_types.push_json_val(mut b, v)
+            b.into_str_lossy()
+        },
+    }
+}
+
+pub fn format_credential_report_pretty(r: CredentialReport, no_color: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("\n┌─${r.rule_id}──○\n│\n")
+    if !r.analysis.is_zero() {
+        out.push_str("│\n│ analysis:\n")
+        let kv = format_analysis_display_kv(r.analysis, no_color)
+        let max_k: u64 = 0u64
+        for i in 0u64..kv.len() {
+            let (k, v) = kv[i]
+            if !v.is_empty() && k.len() > max_k { max_k = k.len() }
+        }
+        for i in 0u64..kv.len() {
+            let (k, v) = kv[i]
+            if v.is_empty() { continue }
+            out.push_str("│   ${k} ")
+            let dots = max_k + 6u64 - k.len()
+            for _ in 0u64..dots { out.push_byte(46u8) }
+            out.push_str(" ${v}\n")
+        }
+    }
+    if !r.component_sets.is_empty() {
+        out.push_str("│\n│ components:\n")
+        for si in 0u64..r.component_sets.len() {
+            let cs = r.component_sets[si]
+            let raw_icon: str = if cs.analysis.status == bl_types.STATUS_VALID {
+                "✓"
+            } else if cs.analysis.status == bl_types.STATUS_INVALID || cs.analysis.status == bl_types.STATUS_ERROR {
+                "✗"
+            } else if cs.analysis.status == bl_types.STATUS_REVOKED {
+                "!"
+            } else if cs.analysis.status == bl_types.STATUS_NEEDS_VALIDATION || cs.analysis.status == bl_types.STATUS_UNKNOWN {
+                "?"
+            } else {
+                "-"
+            }
+            let icon = style_validation_status(cs.analysis.status, raw_icon, no_color)
+            let labels: Vec<str> = Vec.with_capacity(cs.components.len())
+            for ci in 0u64..cs.components.len() {
+                let comp = cs.components[ci]
+                if comp.optional {
+                    labels.push("${comp.rule_id} (optional)")
+                } else {
+                    labels.push(comp.rule_id.clone())
+                }
+            }
+            out.push_str("│   ${icon}  ${join_strs(labels, ", ")}\n")
+            if !cs.analysis.status_reason.is_empty() {
+                out.push_str("│      status reason: ${cs.analysis.status_reason}\n")
+            }
+        }
+    }
+    out.push_str("└○\n\n")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Analyzer: Rule Compilation, Input Validation, and Bounded Parallel Pool
+// ---------------------------------------------------------------------------
+
+priv struct CompiledRuleProgs {
+    validate: Option<bl_expr.CompiledExpr>,
+    analyze: Option<bl_expr.CompiledExpr>,
+    val_primary_caps: Vec<str>,
+    val_comp_caps: Map<str, Vec<str>>,
+    an_primary_caps: Vec<str>,
+    an_comp_caps: Map<str, Vec<str>>,
+}
+
+priv struct AnalyzerState {
+    rules: Map<str, bl_types.Rule>,
+    primary_captures: Map<str, str>,
+    progs: Map<str, CompiledRuleProgs>,
+}
+
+pub linear struct Analyzer {
+    priv opts: RuntimeOptions,
+    priv has_validation_flag: bool,
+    priv has_analysis_flag: bool,
+    priv state: std.sync.Shared<std.sync.Mutex<AnalyzerState>>,
+}
+
+pub fn Analyzer.close(move a: Analyzer) {
+    let Analyzer { state, .. } = move a
+    std.sync.Shared.release_mutex<AnalyzerState>(move state)
+}
+
+priv fn rule_dup(r: bl_types.Rule) -> bl_types.Rule {
+    let comps: Vec<bl_types.Component> = Vec.with_capacity(r.components.len())
+    for i in 0u64..r.components.len() {
+        comps.push(bl_types.Component {
+            rule_id: r.components[i].rule_id.clone(),
+            optional: r.components[i].optional,
+            within: r.components[i].within.clone(),
+        })
+    }
+    bl_types.Rule {
+        id: r.id.clone(),
+        description: r.description.clone(),
+        regex: r.regex.clone(),
+        path: r.path.clone(),
+        value_group: r.value_group,
+        keywords: r.keywords.clone(),
+        tags: r.tags.clone(),
+        specificity: r.specificity,
+        confidence: r.confidence.clone(),
+        filter_expr: r.filter_expr.clone(),
+        skip_report: r.skip_report,
+        components: move comps,
+        validate_expr: r.validate_expr.clone(),
+        analyze_expr: r.analyze_expr.clone(),
+        revoke_expr: r.revoke_expr.clone(),
+    }
+}
+
+priv fn extract_primary_capture(rule: bl_types.Rule) -> str {
+    if rule.regex.is_empty() { return "" }
+    let m = match try { regex.Matcher.compile(rule.regex, regex.CompileOptions {})? } {
+        .Ok(re) => move re,
+        .Err(_) => return "",
+    }
+    let names = m.capture_names()
+    let vg = rule.value_group
+    if vg == 0u64 && names.len == 1u64 {
+        return names[0].clone()
+    }
+    if vg > 0u64 && vg <= names.len {
+        return names[vg - 1u64].clone()
+    }
+    ""
+}
+
+pub fn Analyzer.new(cfg: bl_types.Config, opts: RuntimeOptions) -> Analyzer fails { AnalyzeError } {
+    // Validate rate limit options upfront (matches Go analyze.New)
+    validate_runtime_options(opts)?
+    let eff_opts = opts.dup()
+    if eff_opts.workers == 0u64 {
+        eff_opts.workers = 10u64
+    }
+
+    let rules_map: Map<str, bl_types.Rule> = Map.new()
+    let prim_caps: Map<str, str> = Map.new()
+    let has_val: bool = false
+    let has_an: bool = false
+
+    for i in 0u64..cfg.rules.len() {
+        let r = rule_dup(cfg.rules[i])
+        let id = r.id.clone()
+        if !r.validate_expr.trim().is_empty() {
+            has_val = true
+            if !r.analyze_expr.trim().is_empty() {
+                has_an = true
+            }
+        }
+        let pc = extract_primary_capture(r)
+        prim_caps.insert(id.clone(), pc)
+        rules_map.insert(id, move r)
+    }
+
+    let st = AnalyzerState {
+        rules: move rules_map,
+        primary_captures: move prim_caps,
+        progs: Map.new(),
+    }
+    let a = Analyzer {
+        opts: move eff_opts,
+        has_validation_flag: has_val,
+        has_analysis_flag: has_an,
+        state: std.sync.Shared.new_mutex<AnalyzerState>(move st),
+    }
+
+    if a.opts.precompile {
+        for i in 0u64..cfg.rules.len() {
+            let rid = cfg.rules[i].id
+            match try { a.ensure_rule_compiled(rid, true)? } {
+                .Ok(_) => {},
+                .Err(e) => {
+                    a.close()
+                    fail move e
+                },
+            }
+        }
+    }
+
+    move a
+}
+
+pub fn Analyzer.has_validation(a: Analyzer) -> bool { a.has_validation_flag }
+pub fn Analyzer.has_analysis(a: Analyzer) -> bool { a.has_analysis_flag }
+
+priv fn merge_str_vecs(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..a.len() { out.push(a[i].clone()) }
+    for i in 0u64..b.len() {
+        let s = b[i]
+        let dup: bool = for j in 0u64..out.len() {
+            if out[j] == s { break true }
+        } else { false }
+        if !dup { out.push(s.clone()) }
+    }
+    out.sort()
+    move out
+}
+
+priv fn Analyzer.ensure_rule_compiled(a: Analyzer, rule_id: str, need_analysis: bool) fails { AnalyzeError } {
+    let err_opt: Option<str> = std.sync.Shared.with_mutex<AnalyzerState, Option<str>>(a.state, |mut st: AnalyzerState| -> Option<str> {
+        let rule = match st.rules.get_view(rule_id) {
+            .Some(r) => rule_dup(r),
+            .None => return .Some("rule \"${rule_id}\" not found in config"),
+        }
+        let need_v = !rule.validate_expr.trim().is_empty()
+        let need_a = need_analysis && !rule.analyze_expr.trim().is_empty()
+        let existing_has_v = match st.progs.get_view(rule_id) {
+            .Some(p) => p.validate is .Some,
+            .None => false,
+        }
+        let existing_has_a = match st.progs.get_view(rule_id) {
+            .Some(p) => p.analyze is .Some,
+            .None => false,
+        }
+        if (!need_v || existing_has_v) && (!need_a || existing_has_a) {
+            return .None
+        }
+
+        let val_prog: Option<bl_expr.CompiledExpr> = if need_v {
+            match try { bl_expr.compile_validation(rule.validate_expr)? } {
+                .Ok(ce) => .Some(move ce),
+                .Err(e) => return .Some("compiling rule ${rule_id} validation: ${e.msg}"),
+            }
+        } else {
+            .None
+        }
+        let an_prog: Option<bl_expr.CompiledExpr> = if need_a {
+            match try { bl_expr.compile_analysis(rule.analyze_expr)? } {
+                .Ok(ce) => .Some(move ce),
+                .Err(e) => return .Some("compiling rule ${rule_id} analysis: ${e.msg}"),
+            }
+        } else {
+            .None
+        }
+
+        let (vp, vc): (Vec<str>, Map<str, Vec<str>>) = match val_prog {
+            .Some(vp_c) => vp_c.extract_required_captures(),
+            .None => (Vec.new<str>(), Map.new<str, Vec<str>>()),
+        }
+        let (ap, ac): (Vec<str>, Map<str, Vec<str>>) = match an_prog {
+            .Some(ap_c) => ap_c.extract_required_captures(),
+            .None => (Vec.new<str>(), Map.new<str, Vec<str>>()),
+        }
+        let merged_an_p = merge_str_vecs(vp, ap)
+        let merged_an_c: Map<str, Vec<str>> = vc.clone()
+        for cid in ac.keys_view() {
+            if ac.get_view(cid) is .Some(clist) {
+                let clist_owned: Vec<str> = Vec.with_capacity(clist.len())
+                for ci in 0u64..clist.len() { clist_owned.push(clist[ci].clone()) }
+                let cur: Vec<str> = match merged_an_c.get_view(cid) {
+                    .Some(ex) => {
+                        let ex_owned: Vec<str> = Vec.with_capacity(ex.len())
+                        for ei in 0u64..ex.len() { ex_owned.push(ex[ei].clone()) }
+                        merge_str_vecs(ex_owned, clist_owned)
+                    },
+                    .None => move clist_owned,
+                }
+                merged_an_c.insert(cid.clone(), move cur)
+            }
+        }
+
+        st.progs.insert(rule_id.clone(), CompiledRuleProgs {
+            validate: move val_prog,
+            analyze: move an_prog,
+            val_primary_caps: move vp,
+            val_comp_caps: move vc,
+            an_primary_caps: move merged_an_p,
+            an_comp_caps: move merged_an_c,
+        })
+        .None
+    })
+    if err_opt is .Some(msg) {
+        fail AnalyzeError { msg }
+    }
+}
+
+priv fn validate_match_inputs(
+    label: str,
+    mut m: bl_types.Match,
+    rule_id: str,
+    required: Vec<str>,
+    primary_name: str,
+) -> Option<str> {
+    if m.value.is_empty() {
+        return .Some("${label} must not be empty")
+    }
+    if m.value.len() > MAX_RESPONSE_BODY {
+        return .Some("${label} exceeds ${MAX_RESPONSE_BODY} bytes")
+    }
+    for k in m.captures.keys_view() {
+        if k.is_empty() {
+            return .Some("capture name must not be empty")
+        }
+    }
+    if !primary_name.is_empty() {
+        if m.captures.get_view(primary_name) is .Some(v) {
+            if v != m.value {
+                return .Some("${label} capture \"${primary_name}\" disagrees with its value")
+            }
+        }
+        m.captures.insert(primary_name.clone(), m.value.clone())
+    }
+    let missing: Vec<str> = Vec.new()
+    for i in 0u64..required.len() {
+        let req_name = required[i]
+        if req_name == primary_name { continue }
+        let present = match m.captures.get_view(req_name) {
+            .Some(v) => !v.is_empty(),
+            .None => false,
+        }
+        if !present {
+            missing.push(req_name.clone())
+        }
+    }
+    if !missing.is_empty() {
+        return .Some("missing required capture(s) for rule \"${rule_id}\": ${join_strs(missing, ", ")}")
+    }
+    .None
+}
+
+priv fn Analyzer.prepare_finding_for_eval(
+    a: Analyzer,
+    mut f: bl_types.Finding,
+    run_analysis: bool,
+) -> bool fails { AnalyzeError } {
+    a.ensure_rule_compiled(f.rule_id, run_analysis)?
+    if f.component_sets.len() > bl_types.MAX_COMPONENT_SETS {
+        fail AnalyzeError { msg: "component sets exceed limit of ${bl_types.MAX_COMPONENT_SETS}" }
+    }
+    f.analysis = bl_types.Analysis.empty()
+    for si in 0u64..f.component_sets.len() {
+        f.component_sets[si].analysis = bl_types.Analysis.empty()
+    }
+
+    let check_res: (bool, Option<str>) = std.sync.Shared.with_mutex<AnalyzerState, (bool, Option<str>)>(a.state, |mut st: AnalyzerState| -> (bool, Option<str>) {
+        let rule = match st.rules.get_view(f.rule_id) {
+            .Some(r) => rule_dup(r),
+            .None => return (false, .Some("rule \"${f.rule_id}\" not found in config")),
+        }
+        if rule.validate_expr.trim().is_empty() {
+            return (false, .None)
+        }
+        let prim_name = st.primary_captures.get(f.rule_id) ?? ""
+        let (req_primary, req_comps): (Vec<str>, Map<str, Vec<str>>) = match st.progs.get_view(f.rule_id) {
+            .Some(p) => if run_analysis {
+                (p.an_primary_caps.clone(), p.an_comp_caps.clone())
+            } else {
+                (p.val_primary_caps.clone(), p.val_comp_caps.clone())
+            },
+            .None => (Vec.new(), Map.new()),
+        }
+        if validate_match_inputs("secret", mut f.match_info, f.rule_id, req_primary, prim_name) is .Some(err) {
+            return (false, .Some("rule \"${f.rule_id}\": ${err}"))
+        }
+        if f.component_sets.is_empty() {
+            for ci in 0u64..rule.components.len() {
+                if !rule.components[ci].optional {
+                    return (false, .Some("rule \"${f.rule_id}\": missing required component(s): ${rule.components[ci].rule_id}"))
+                }
+            }
+            return (true, .None)
+        }
+        for si in 0u64..f.component_sets.len() {
+            let seen: Set<str> = Set.new()
+            for ci in 0u64..f.component_sets[si].components.len() {
+                let comp_id = f.component_sets[si].components[ci].rule_id.clone()
+                let decl_opt: Option<bool> = for di in 0u64..rule.components.len() {
+                    if rule.components[di].rule_id == comp_id {
+                        break .Some(rule.components[di].optional)
+                    }
+                } else { .None }
+                let is_opt = match decl_opt {
+                    .Some(b) => b,
+                    .None => return (false, .Some("rule \"${f.rule_id}\": component \"${comp_id}\" not declared by rule \"${f.rule_id}\"")),
+                }
+                if seen.contains(comp_id) {
+                    return (false, .Some("rule \"${f.rule_id}\": component set ${si} repeats component \"${comp_id}\""))
+                }
+                seen.insert(comp_id.clone())
+                f.component_sets[si].components[ci].optional = is_opt
+                let c_prim = st.primary_captures.get(comp_id) ?? ""
+                let c_req: Vec<str> = Vec.new()
+                if req_comps.get_view(comp_id) is .Some(v) {
+                    for vi in 0u64..v.len() { c_req.push(v[vi].clone()) }
+                }
+                if validate_match_inputs("component \"${comp_id}\"", mut f.component_sets[si].components[ci].match_info, comp_id, c_req, c_prim) is .Some(err) {
+                    return (false, .Some("rule \"${f.rule_id}\": ${err}"))
+                }
+            }
+            for di in 0u64..rule.components.len() {
+                if !rule.components[di].optional && !seen.contains(rule.components[di].rule_id) {
+                    return (false, .Some("rule \"${f.rule_id}\": component set ${si} missing required component(s): ${rule.components[di].rule_id}"))
+                }
+            }
+        }
+        (true, .None)
+    })
+    let (has_prog, err_opt) = move check_res
+    if err_opt is .Some(msg) {
+        fail AnalyzeError { msg }
+    }
+    has_prog
+}
+
+priv fn eval_single_validation(
+    val_expr: bl_expr.CompiledExpr,
+    secret: str,
+    rule_id: str,
+    captures: Map<str, str>,
+    components: Vec<(str, bl_expr.ProviderComponent)>,
+    opts: RuntimeOptions,
+    limiter: RequestLimiter,
+    env_map: Map<str, str>,
+    mut sc: regex.Scratch,
+) -> ValidationResult needs { http.Client, std.sys.Clock } {
+    let capture = EvalCapture.new(opts.debug)
+    defer capture.close()
+    let comps_copy: Vec<(str, bl_expr.ProviderComponent)> = Vec.with_capacity(components.len())
+    for i in 0u64..components.len() {
+        let (k, c) = components[i]
+        comps_copy.push((k.clone(), bl_expr.ProviderComponent { secret: c.secret.clone(), captures: c.captures.clone() }))
+    }
+    let host_cfg = std.sync.Shared.new_mutex<LiveHostConfig>(LiveHostConfig {
+        opts: opts.dup(),
+        rule_id: rule_id.clone(),
+        env_map: env_map.clone(),
+    })
+    defer std.sync.Shared.release_mutex<LiveHostConfig>(move host_cfg)
+    let ctx = bl_expr.ProviderContext.for_validation(secret, rule_id, captures, move comps_copy)
+    let eval_res: Result<bl_expr.ExprVal, bl_expr.ExprError> = provide {
+        LiveProviderHost(host_cfg, limiter.state, capture.state)
+    } {
+        try { val_expr.eval_provider(ctx, mut sc)? }
+    }
+
+    let debug_entries = capture.take_debug()
+    if capture.take_limit_hit() is .Some(hit) {
+        let meta: Vec<(str, bl_types.JsonVal)> = [
+            ("betterleaks_max_requests_hit", bl_types.JsonVal.Bool { v: true }),
+            ("betterleaks_validation_target", bl_types.JsonVal.Str { v: hit.target.clone() }),
+            ("betterleaks_validation_max_requests", bl_types.JsonVal.Int { v: hit.max_requests.to_i64() }),
+            ("betterleaks_validation_requests_sent", bl_types.JsonVal.Int { v: hit.requests_sent.to_i64() }),
+        ]
+        if !hit.rule_id.is_empty() {
+            meta.push(("betterleaks_validation_rule_id", bl_types.JsonVal.Str { v: hit.rule_id.clone() }))
+        }
+        return ValidationResult {
+            status: bl_types.STATUS_NEEDS_VALIDATION.clone(),
+            reason: "validation request limit reached for ${hit.target} after ${hit.requests_sent} requests",
+            metadata: move meta,
+            analysis: Vec.new(),
+            debug: move debug_entries,
+        }
+    }
+
+    match move eval_res {
+        .Ok(val) => {
+            let parsed = parse_validation_result(val)
+            parsed.debug = move debug_entries
+            move parsed
+        },
+        .Err(err) => ValidationResult {
+            status: bl_types.STATUS_ERROR.clone(),
+            reason: err.msg,
+            metadata: Vec.new(),
+            analysis: Vec.new(),
+            debug: move debug_entries,
+        },
+    }
+}
+
+priv fn eval_single_analysis(
+    an_expr: bl_expr.CompiledExpr,
+    secret: str,
+    rule_id: str,
+    captures: Map<str, str>,
+    components: Vec<(str, bl_expr.ProviderComponent)>,
+    validation: ValidationResult,
+    opts: RuntimeOptions,
+    limiter: RequestLimiter,
+    env_map: Map<str, str>,
+    mut sc: regex.Scratch,
+) -> (bl_types.Analysis, bool) needs { http.Client, std.sys.Clock } {
+    let capture = EvalCapture.new(opts.debug)
+    defer capture.close()
+    let comps_copy: Vec<(str, bl_expr.ProviderComponent)> = Vec.with_capacity(components.len())
+    for i in 0u64..components.len() {
+        let (k, c) = components[i]
+        comps_copy.push((k.clone(), bl_expr.ProviderComponent { secret: c.secret.clone(), captures: c.captures.clone() }))
+    }
+    // Build `validation` input map for analysis Expr (includes private `validation.analysis`)
+    let meta_expr_entries: Vec<(str, bl_expr.ExprVal)> = Vec.with_capacity(validation.metadata.len())
+    for i in 0u64..validation.metadata.len() {
+        let (k, v) = validation.metadata[i]
+        meta_expr_entries.push((k.clone(), bl_expr.json_val_to_expr_val(v)))
+    }
+    let val_map = bl_expr.ExprVal.Map {
+        entries: [
+            ("status", bl_expr.ExprVal.Str { v: validation.status.clone() }),
+            ("reason", bl_expr.ExprVal.Str { v: validation.reason.clone() }),
+            ("metadata", bl_expr.ExprVal.Map { entries: move meta_expr_entries }),
+            ("analysis", bl_expr.ExprVal.Map { entries: expr_entries_clone(validation.analysis) }),
+        ],
+    }
+
+    let host_cfg = std.sync.Shared.new_mutex<LiveHostConfig>(LiveHostConfig {
+        opts: opts.dup(),
+        rule_id: rule_id.clone(),
+        env_map: env_map.clone(),
+    })
+    defer std.sync.Shared.release_mutex<LiveHostConfig>(move host_cfg)
+    let ctx = bl_expr.ProviderContext.for_analysis(secret, rule_id, captures, move comps_copy, move val_map)
+    let eval_res: Result<bl_expr.ExprVal, bl_expr.ExprError> = provide {
+        LiveProviderHost(host_cfg, limiter.state, capture.state)
+    } {
+        try { an_expr.eval_provider(ctx, mut sc)? }
+    }
+
+    let debug_entries = capture.take_debug()
+    if capture.take_limit_hit() is .Some(hit) {
+        let a = bl_types.Analysis.empty()
+        a.metadata = [("analysis_error", bl_types.JsonVal.Str { v: "analysis request limit reached for ${hit.target} after ${hit.requests_sent} requests" })]
+        a.severity = bl_types.SEVERITY_UNKNOWN.clone()
+        a.debug = move debug_entries
+        return (move a, false)
+    }
+
+    match move eval_res {
+        .Ok(val) => match parse_analysis_result(val) {
+            .Ok(an) => {
+                an.debug = move debug_entries
+                (move an, true)
+            },
+            .Err(msg) => {
+                let a = bl_types.Analysis.empty()
+                a.metadata = [("analysis_error", bl_types.JsonVal.Str { v: msg })]
+                a.severity = bl_types.SEVERITY_UNKNOWN.clone()
+                a.debug = move debug_entries
+                (move a, false)
+            },
+        },
+        .Err(err) => {
+            let a = bl_types.Analysis.empty()
+            a.metadata = [("analysis_error", bl_types.JsonVal.Str { v: err.msg })]
+            a.severity = bl_types.SEVERITY_UNKNOWN.clone()
+            a.debug = move debug_entries
+            (move a, false)
+        },
+    }
+}
+
+priv fn resolve_combo(
+    cache_key: str,
+    val_expr: bl_expr.CompiledExpr,
+    an_expr: Option<bl_expr.CompiledExpr>,
+    secret: str,
+    rule_id: str,
+    captures: Map<str, str>,
+    components: Vec<(str, bl_expr.ProviderComponent)>,
+    secrets: Vec<str>,
+    opts: RuntimeOptions,
+    limiter: RequestLimiter,
+    cache: ResultCache,
+    env_map: Map<str, str>,
+    mut local_vals: Map<str, ValidationResult>,
+    mut sc: regex.Scratch,
+) -> bl_types.Analysis needs { http.Client, std.sys.Clock } {
+    let val_res: ValidationResult = match local_vals.get_view(cache_key) {
+        .Some(v) => v.dup(),
+        .None => {
+            let v_out: ValidationResult = if opts.debug {
+                eval_single_validation(val_expr, secret, rule_id, captures, components, opts, limiter, env_map, mut sc)
+            } else {
+                match cache.get_validation(cache_key) {
+                    .Some(hit) => move hit,
+                    .None => {
+                        let fresh = eval_single_validation(val_expr, secret, rule_id, captures, components, opts, limiter, env_map, mut sc)
+                        cache.put_validation(cache_key, fresh)
+                        move fresh
+                    },
+                }
+            }
+            local_vals.insert(cache_key.clone(), v_out.dup())
+            move v_out
+        },
+    }
+
+    let enrichment = bl_types.Analysis.empty()
+    if val_res.status == bl_types.STATUS_VALID {
+        if an_expr is .Some(ae) {
+            if opts.debug {
+                let (an, _) = eval_single_analysis(ae, secret, rule_id, captures, components, val_res, opts, limiter, env_map, mut sc)
+                enrichment = move an
+            } else {
+                match cache.get_analysis(cache_key) {
+                    .Some(hit) => { enrichment = move hit },
+                    .None => {
+                        let (fresh, ok) = eval_single_analysis(ae, secret, rule_id, captures, components, val_res, opts, limiter, env_map, mut sc)
+                        cache.put_analysis(cache_key, fresh, ok)
+                        enrichment = move fresh
+                    },
+                }
+            }
+        }
+    }
+
+    let combined = combine_analysis(val_res, enrichment)
+    bl_types.sanitize_analysis(combined, secrets)
+}
+
+priv fn process_one_finding(
+    move f: bl_types.Finding,
+    val_expr: bl_expr.CompiledExpr,
+    an_expr: Option<bl_expr.CompiledExpr>,
+    opts: RuntimeOptions,
+    limiter: RequestLimiter,
+    cache: ResultCache,
+    env_map: Map<str, str>,
+    mut sc: regex.Scratch,
+) -> bl_types.Finding needs { http.Client, std.sys.Clock } {
+    let secrets = bl_types.finding_credential_values(f)
+    let local_vals: Map<str, ValidationResult> = Map.new()
+
+    if f.component_sets.is_empty() {
+        let empty_comps: Vec<(str, bl_expr.ProviderComponent)> = Vec.new()
+        let key = compute_cache_key(f.rule_id, f.match_info.value, f.match_info.captures, empty_comps)
+        f.analysis = resolve_combo(
+            key,
+            val_expr,
+            an_expr,
+            f.match_info.value,
+            f.rule_id,
+            f.match_info.captures,
+            empty_comps,
+            secrets,
+            opts,
+            limiter,
+            cache,
+            env_map,
+            mut local_vals,
+            mut sc,
+        )
+    } else {
+        f.analysis = bl_types.Analysis.empty()
+        for si in 0u64..f.component_sets.len() {
+            let comps: Vec<(str, bl_expr.ProviderComponent)> = Vec.with_capacity(f.component_sets[si].components.len())
+            for ci in 0u64..f.component_sets[si].components.len() {
+                let c = f.component_sets[si].components[ci]
+                comps.push((
+                    c.rule_id.clone(),
+                    bl_expr.ProviderComponent {
+                        secret: c.match_info.value.clone(),
+                        captures: c.match_info.captures.clone(),
+                    },
+                ))
+            }
+            let key = compute_cache_key(f.rule_id, f.match_info.value, f.match_info.captures, comps)
+            let set_an = resolve_combo(
+                key,
+                val_expr,
+                an_expr,
+                f.match_info.value,
+                f.rule_id,
+                f.match_info.captures,
+                comps,
+                secrets,
+                opts,
+                limiter,
+                cache,
+                env_map,
+                mut local_vals,
+                mut sc,
+            )
+            if better_analysis(f.analysis, set_an) {
+                f.analysis = set_an.dup()
+            }
+            f.component_sets[si].analysis = move set_an
+        }
+
+        // Prune to valid component sets if at least one succeeded (matches Go pool.go)
+        let has_valid: bool = for si in 0u64..f.component_sets.len() {
+            if f.component_sets[si].analysis.status == bl_types.STATUS_VALID { break true }
+        } else { false }
+        if has_valid {
+            let kept: Vec<bl_types.ComponentSet> = Vec.new()
+            for si in 0u64..f.component_sets.len() {
+                if f.component_sets[si].analysis.status == bl_types.STATUS_VALID {
+                    kept.push(bl_types.component_set_dup(f.component_sets[si]))
+                }
+            }
+            f.component_sets = move kept
+        }
+    }
+
+    if f.component_sets_truncated && f.analysis.status != bl_types.STATUS_VALID {
+        f.analysis.status = bl_types.STATUS_NEEDS_VALIDATION.clone()
+        f.analysis.status_reason = "Component combination limit reached; credential search is incomplete"
+    }
+
+    move f
+}
+
+priv struct WorkQueue {
+    findings: Vec<Option<bl_types.Finding>>,
+    results: Vec<Option<bl_types.Finding>>,
+    next_idx: u64,
+}
+
+priv fn run_analyzer_worker(
+    queue: std.sync.Shared<std.sync.Mutex<WorkQueue>>,
+    state: std.sync.Shared<std.sync.Mutex<AnalyzerState>>,
+    run_analysis: bool,
+    opts_snap: RuntimeOptions,
+    limiter: RequestLimiter,
+    cache: ResultCache,
+    env_map: Map<str, str>,
+) -> u64 needs { http.Client, std.sys.Clock } {
+    let sc = regex.Scratch.new()
+    loop {
+        let job_opt: Option<(u64, bl_types.Finding)> = std.sync.Shared.with_mutex<WorkQueue, Option<(u64, bl_types.Finding)>>(queue, |mut q: WorkQueue| -> Option<(u64, bl_types.Finding)> {
+            while q.next_idx < q.findings.len() {
+                let idx = q.next_idx
+                q.next_idx += 1u64
+                if q.findings[idx] is .Some(f) {
+                    let taken = bl_types.finding_dup(f)
+                    q.findings[idx] = .None
+                    return .Some((idx, move taken))
+                }
+            }
+            .None
+        })
+        let (idx, f) = match move job_opt {
+            .Some(j) => move j,
+            .None => break,
+        }
+        let progs_opt: Option<(bl_expr.CompiledExpr, Option<bl_expr.CompiledExpr>)> = std.sync.Shared.with_mutex<AnalyzerState, Option<(bl_expr.CompiledExpr, Option<bl_expr.CompiledExpr>)>>(state, |mut st: AnalyzerState| -> Option<(bl_expr.CompiledExpr, Option<bl_expr.CompiledExpr>)> {
+            match st.progs.get_view(f.rule_id) {
+                .Some(p) => match p.validate {
+                    .Some(vp) => {
+                        let ap: Option<bl_expr.CompiledExpr> = if run_analysis {
+                            match p.analyze {
+                                .Some(a_c) => Option.Some(a_c.clone()),
+                                .None => Option.None,
+                            }
+                        } else {
+                            Option.None
+                        }
+                        .Some((vp.clone(), move ap))
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        })
+        let resolved = match move progs_opt {
+            .Some((vp, ap)) => process_one_finding(
+                move f,
+                vp,
+                ap,
+                opts_snap,
+                limiter,
+                cache,
+                env_map,
+                mut sc,
+            ),
+            .None => move f,
+        }
+        std.sync.Shared.with_mutex<WorkQueue, ()>(queue, |mut q: WorkQueue| {
+            q.results[idx] = .Some(move resolved)
+        })
+    }
+    0u64
+}
+
+/// Evaluates `findings` concurrently using a bounded worker pool and a shared pooled
+/// HTTP/1.1 + TLS 1.3 `http.Client.Reactor` + `http.Client.Redirects` stack.
+/// Preserves input finding order.
+pub fn Analyzer.analyze_findings(
+    a: Analyzer,
+    move findings: Vec<bl_types.Finding>,
+    run_analysis: bool,
+) -> Vec<bl_types.Finding>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.tasks.Tasks }
+    fails { AnalyzeError }
+{
+    let n = findings.len()
+    if n == 0u64 {
+        return Vec.new()
+    }
+
+    // Prepare & validate all findings upfront (compiles needed rules and validates captures/components)
+    let prepared: Vec<Option<bl_types.Finding>> = Vec.with_capacity(n)
+    let results_init: Vec<Option<bl_types.Finding>> = Vec.with_capacity(n)
+    let active_flags: Vec<bool> = Vec.with_capacity(n)
+    let active_count: u64 = 0u64
+
+    for i in 0u64..n {
+        let f = bl_types.finding_dup(findings[i])
+        let has_prog = a.prepare_finding_for_eval(mut f, run_analysis)?
+        if has_prog {
+            prepared.push(.Some(move f))
+            results_init.push(.None)
+            active_flags.push(true)
+            active_count += 1u64
+        } else {
+            prepared.push(.None)
+            results_init.push(.Some(move f))
+            active_flags.push(false)
+        }
+    }
+
+    if active_count == 0u64 {
+        let out: Vec<bl_types.Finding> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            if results_init[i] is .Some(f) {
+                out.push(bl_types.finding_dup(f))
+            }
+        }
+        return move out
+    }
+
+    let limiter = RequestLimiter.new(a.opts)?
+    defer limiter.close()
+    let cache = ResultCache.new()
+    defer cache.close()
+    let env_map = snapshot_allowed_env(a.opts.env_vars.view_of())
+    let queue = std.sync.Shared.new_mutex<WorkQueue>(WorkQueue {
+        findings: move prepared,
+        results: move results_init,
+        next_idx: 0u64,
+    })
+    defer std.sync.Shared.release_mutex<WorkQueue>(move queue)
+
+    let worker_count = if a.opts.workers > active_count { active_count } else { a.opts.workers }
+    if worker_count == 0u64 { worker_count = 1u64 }
+
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(a.opts.allow_http)
+        .with_allow_private_ips(a.opts.allow_private_ips)
+        .with_max_idle_per_host(worker_count * 2u64)
+        .with_max_idle_total(worker_count * 4u64)
+    let redir_cfg = http.RedirectConfig {
+        max_redirects: 10u32,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+
+    let opts_snap = a.opts.dup()
+
+    provide { http.DnsLookup } {
+        provide { http.Client.Reactor(reactor_cfg) } {
+            provide { http.Client.Redirects(redir_cfg) } {
+                let _ = std.tasks.run_workers<u64>(worker_count, |_wid: u64| -> u64 {
+                    run_analyzer_worker(queue, a.state, run_analysis, opts_snap, limiter, cache, env_map)
+                })
+            }
+        }
+    }
+
+    std.sync.Shared.with_mutex<WorkQueue, Vec<bl_types.Finding>>(queue, |mut q: WorkQueue| -> Vec<bl_types.Finding> {
+        let out: Vec<bl_types.Finding> = Vec.with_capacity(q.results.len())
+        for i in 0u64..q.results.len() {
+            if q.results[i] is .Some(f) {
+                out.push(bl_types.finding_dup(f))
+            }
+        }
+        move out
+    })
+}
+
+/// Captures allowlisted environment variables on the calling thread so `analyze_stream_with_env`
+/// can run inside a parallel `fork` task without capturing non-`Shareable` `std.sys.Env`.
+pub fn Analyzer.resolve_env_map(a: Analyzer) -> Map<str, str> needs { std.sys.Env } {
+    snapshot_allowed_env(a.opts.env_vars.view_of())
+}
+
+priv fn run_analyzer_stream_worker(
+    a: Analyzer,
+    raw_ch: std.sync.Channel<bl_types.Finding>,
+    out_ch: std.sync.Channel<bl_types.Finding>,
+    err_slot: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+    run_analysis: bool,
+    opts_snap: RuntimeOptions,
+    limiter: RequestLimiter,
+    cache: ResultCache,
+    env_map: Map<str, str>,
+) -> u64 needs { http.Client, std.sys.Clock } {
+    let sc = regex.Scratch.new()
+    loop {
+        let item_res: Result<bl_types.Finding, std.sync.ChannelClosed> = try raw_ch.recv()
+        let f = match move item_res {
+            .Ok(finding) => move finding,
+            .Err(_) => break,
+        }
+        let prep_res: Result<bool, AnalyzeError> = try a.prepare_finding_for_eval(mut f, run_analysis)
+        let has_prog = match move prep_res {
+            .Ok(b) => b,
+            .Err(err) => {
+                std.sync.Shared.with_mutex<Option<str>, ()>(err_slot, |mut e: Option<str>| {
+                    if e is .None {
+                        e = .Some(err.msg)
+                    }
+                })
+                std.sync.Channel.close(raw_ch)
+                break
+            },
+        }
+        if !has_prog {
+            let _ = out_ch.send(move f)
+            continue
+        }
+        let progs_opt: Option<(bl_expr.CompiledExpr, Option<bl_expr.CompiledExpr>)> = std.sync.Shared.with_mutex<AnalyzerState, Option<(bl_expr.CompiledExpr, Option<bl_expr.CompiledExpr>)>>(a.state, |mut st: AnalyzerState| -> Option<(bl_expr.CompiledExpr, Option<bl_expr.CompiledExpr>)> {
+            match st.progs.get_view(f.rule_id) {
+                .Some(p) => match p.validate {
+                    .Some(vp) => {
+                        let ap: Option<bl_expr.CompiledExpr> = if run_analysis {
+                            match p.analyze {
+                                .Some(a_c) => Option.Some(a_c.clone()),
+                                .None => Option.None,
+                            }
+                        } else {
+                            Option.None
+                        }
+                        .Some((vp.clone(), move ap))
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        })
+        let resolved = match move progs_opt {
+            .Some((vp, ap)) => process_one_finding(
+                move f,
+                vp,
+                ap,
+                opts_snap,
+                limiter,
+                cache,
+                env_map,
+                mut sc,
+            ),
+            .None => move f,
+        }
+        let _ = out_ch.send(move resolved)
+    }
+    0u64
+}
+
+/// Streams findings from `raw_ch` through a bounded pool of concurrent provider workers
+/// and immediately forwards each enriched finding to `out_ch`. Returns once `raw_ch` is
+/// closed and fully drained. Does not require `std.sys.Env` so callers can `fork` it directly.
+pub fn Analyzer.analyze_stream_with_env(
+    a: Analyzer,
+    raw_ch: std.sync.Channel<bl_types.Finding>,
+    out_ch: std.sync.Channel<bl_types.Finding>,
+    run_analysis: bool,
+    env_map: Map<str, str>,
+)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    fails { AnalyzeError }
+{
+    let limiter = RequestLimiter.new(a.opts)?
+    defer limiter.close()
+    let cache = ResultCache.new()
+    defer cache.close()
+    let err_slot = std.sync.Shared.new_mutex<Option<str>>(.None)
+    defer std.sync.Shared.release_mutex<Option<str>>(move err_slot)
+
+    let worker_count = if a.opts.workers == 0u64 { 10u64 } else { a.opts.workers }
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(a.opts.allow_http)
+        .with_allow_private_ips(a.opts.allow_private_ips)
+        .with_max_idle_per_host(worker_count * 2u64)
+        .with_max_idle_total(worker_count * 4u64)
+    let redir_cfg = http.RedirectConfig {
+        max_redirects: 10u32,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+    let opts_snap = a.opts.dup()
+
+    provide { http.DnsLookup } {
+        provide { http.Client.Reactor(reactor_cfg) } {
+            provide { http.Client.Redirects(redir_cfg) } {
+                let _ = std.tasks.run_workers<u64>(worker_count, |_wid: u64| -> u64 {
+                    run_analyzer_stream_worker(a, raw_ch, out_ch, err_slot, run_analysis, opts_snap, limiter, cache, env_map)
+                })
+            }
+        }
+    }
+
+    let first_err: Option<str> = std.sync.Shared.with_mutex<Option<str>, Option<str>>(err_slot, |mut e: Option<str>| -> Option<str> {
+        match e {
+            .Some(m) => .Some(m.clone()),
+            .None => .None,
+        }
+    })
+    if first_err is .Some(msg) {
+        fail AnalyzeError { msg }
+    }
+}
+
+pub fn Analyzer.validate_finding(
+    a: Analyzer,
+    move f: bl_types.Finding,
+) -> bl_types.Finding
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.tasks.Tasks }
+    fails { AnalyzeError }
+{
+    let res = a.analyze_findings([move f], false)?
+    bl_types.finding_dup(res[0])
+}
+
+pub fn Analyzer.analyze_finding(
+    a: Analyzer,
+    move f: bl_types.Finding,
+) -> bl_types.Finding
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.tasks.Tasks }
+    fails { AnalyzeError }
+{
+    let res = a.analyze_findings([move f], true)?
+    bl_types.finding_dup(res[0])
+}
+
+priv fn Analyzer.resolve_credential(
+    a: Analyzer,
+    input: CredentialInput,
+    run_analysis: bool,
+) -> CredentialReport
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.tasks.Tasks }
+    fails { AnalyzeError }
+{
+    let rule_opt: Option<bl_types.Rule> = std.sync.Shared.with_mutex<AnalyzerState, Option<bl_types.Rule>>(a.state, |mut st: AnalyzerState| -> Option<bl_types.Rule> {
+        match st.rules.get_view(input.rule_id) {
+            .Some(r) => .Some(rule_dup(r)),
+            .None => .None,
+        }
+    })
+    let rule = match move rule_opt {
+        .Some(r) => move r,
+        .None => fail AnalyzeError { msg: "rule \"${input.rule_id}\" not found in config" },
+    }
+    if rule.validate_expr.trim().is_empty() {
+        fail AnalyzeError { msg: "rule \"${input.rule_id}\" does not define validation" }
+    }
+
+    let opt_map: Map<str, bool> = Map.new()
+    for i in 0u64..rule.components.len() {
+        opt_map.insert(rule.components[i].rule_id.clone(), rule.components[i].optional)
+    }
+
+    let comp_ids: Vec<str> = Vec.new()
+    for cid in input.components.keys_view() {
+        comp_ids.push(cid.clone())
+    }
+    comp_ids.sort()
+
+    let comp_findings: Vec<bl_types.ComponentFinding> = Vec.with_capacity(comp_ids.len())
+    for i in 0u64..comp_ids.len() {
+        let cid = comp_ids[i]
+        if input.components.get_view(cid) is .Some(ci) {
+            let is_opt = opt_map.get(cid) ?? false
+            let cm = bl_types.Match.empty()
+            cm.value = ci.secret.clone()
+            cm.captures = ci.captures.clone()
+            comp_findings.push(bl_types.ComponentFinding {
+                rule_id: cid.clone(),
+                optional: is_opt,
+                match_info: move cm,
+                location: bl_types.Location {},
+                encodings: Vec.new(),
+            })
+        }
+    }
+
+    let sets: Vec<bl_types.ComponentSet> = if comp_findings.is_empty() {
+        Vec.new()
+    } else {
+        [bl_types.ComponentSet { components: move comp_findings, analysis: bl_types.Analysis.empty() }]
+    }
+
+    let fm = bl_types.Match.empty()
+    fm.value = input.secret.clone()
+    fm.captures = input.captures.clone()
+    let f = bl_types.Finding {
+        rule_id: rule.id.clone(),
+        description: rule.description.clone(),
+        confidence: rule.confidence.clone(),
+        encodings: Vec.new(),
+        match_info: move fm,
+        attributes: input.attributes.clone(),
+        location: bl_types.Location {},
+        analysis: bl_types.Analysis.empty(),
+        component_sets: move sets,
+        component_sets_truncated: false,
+        tags: rule.tags.clone(),
+    }
+    let secrets = bl_types.finding_credential_values(f)
+    let resolved_list = a.analyze_findings([move f], run_analysis)?
+    new_credential_report(resolved_list[0], secrets)
+}
+
+pub fn Analyzer.validate_credential(
+    a: Analyzer,
+    input: CredentialInput,
+) -> CredentialReport
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.tasks.Tasks }
+    fails { AnalyzeError }
+{
+    a.resolve_credential(input, false)?
+}
+
+pub fn Analyzer.analyze_credential(
+    a: Analyzer,
+    input: CredentialInput,
+) -> CredentialReport
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Env, std.tasks.Tasks }
+    fails { AnalyzeError }
+{
+    a.resolve_credential(input, true)?
+}

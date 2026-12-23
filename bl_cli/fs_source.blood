@@ -1,0 +1,1389 @@
+namespace bloodleaks
+
+priv const SMALL_FILE_THRESHOLD_BYTES: u64 = 131072u64
+priv const LARGE_FILE_FANOUT_THRESHOLD_BYTES: u64 = 200000u64
+priv const WORKER_READ_BUF_CAP: u64 = 131072u64
+priv const WORKER_STREAM_BUF_CAP: u64 = 262144u64
+priv const WORKER_BUF_MAX_RETAIN: u64 = 262144u64
+priv const ARCHIVE_PROBE_HEAD_BYTES: u64 = 512u64
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct DirId {
+    dev: u64,
+    low: u64,
+    high: u64,
+}
+
+@derive(std.Eq)
+priv enum WorkItem {
+    Dir { path: str },
+    File { path: str, symlink: str },
+    Chunk {
+        raw: Vec<u8>,
+        path: str,
+        start_line: u64,
+        start_column_offset: u64,
+        first_fragment: bool,
+        symlink: str,
+    },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ChunkRange {
+    pub start: u64,
+    pub end: u64,
+    pub start_line: u64,
+    pub start_column_offset: u64,
+    pub first_fragment: bool,
+}
+
+@derive(Copy)
+pub struct FsScanOptions {
+    pub max_file_size: u64 = 0u64,
+    pub max_archive_depth: u64 = bl_types.DEFAULT_ARCHIVE_DEPTH,
+    pub follow_symlinks: bool = false,
+    pub jobs: u64 = 0u64,
+    pub log_level: u64 = LOG_INFO,
+    pub no_color: bool = false,
+}
+
+pub struct FsScanResult {
+    pub findings: Vec<bl_types.Finding>,
+    pub bytes_scanned: u64,
+    pub files_scanned: u64,
+    pub files_skipped: u64,
+    pub errors: Vec<str>,
+}
+
+priv struct WorkerOutput {
+    findings: Vec<bl_types.Finding>,
+    bytes_scanned: u64,
+    files_scanned: u64,
+    files_skipped: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Stream Boundary Chunking (matches Go sources/internal/stream)
+// ---------------------------------------------------------------------------
+
+priv fn is_boundary_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Computes the exclusive end offset for a chunk starting at `pos` inside `data`,
+/// reading up to `buf_size` bytes plus up to `max_peek` lookahead bytes until two
+/// consecutive `\n` bytes (ignoring `' '`, `'\t'`, `'\r'`).
+/// Matches Go `sources/internal/stream/boundary.go` byte-for-byte.
+pub fn next_chunk_end(data: [u8], pos: u64, buf_size: u64, max_peek: u64) -> u64 {
+    let n = data.len
+    if pos >= n {
+        return n
+    }
+    let rem = n - pos
+    let initial_len = if rem < buf_size { rem } else { buf_size }
+    let chunk_end = pos + initial_len
+    if chunk_end >= n || initial_len == 0u64 {
+        return chunk_end
+    }
+
+    // Does the initial chunk already end in two consecutive newlines (ignoring whitespace)?
+    let last_char = data[chunk_end - 1u64]
+    if is_boundary_ws(last_char) {
+        let nl_count: u64 = 0u64
+        let i: u64 = chunk_end
+        while i > pos {
+            i -= 1u64
+            let c = data[i]
+            if c == 10u8 {
+                nl_count += 1u64
+                if nl_count >= 2u64 {
+                    return chunk_end
+                }
+            } else if !is_boundary_ws(c) {
+                break
+            }
+        }
+    }
+
+    if max_peek == 0u64 {
+        return chunk_end
+    }
+
+    // Look ahead up to max_peek bytes past chunk_end.
+    // Seed lookahead strictly from the final byte to match Go's readUntilSafeBoundary.
+    let peek_limit = if n - chunk_end < max_peek { n } else { chunk_end + max_peek }
+    let nl_count: u64 = if last_char == 10u8 { 1u64 } else { 0u64 }
+    let cur = chunk_end
+    while cur < peek_limit {
+        if nl_count == 0u64 {
+            let next_nl = std.bytes.find_byte(data, cur, peek_limit, 10u8)
+            if next_nl >= peek_limit {
+                return peek_limit
+            }
+            cur = next_nl + 1u64
+            nl_count = 1u64
+            continue
+        }
+        let b = data[cur]
+        cur += 1u64
+        if b == 10u8 {
+            return cur
+        }
+        if !is_boundary_ws(b) {
+            nl_count = 0u64
+        }
+    }
+    peek_limit
+}
+
+/// Advances `(next_line, next_col_off)` across `chunk`, matching Go `sources/internal/stream/reader.go`.
+pub fn advance_chunk_cursor(chunk: [u8], mut next_line: u64, mut next_col_off: u64) {
+    let lines = std.bytes.count_byte(chunk, 10u8)
+    if lines > 0u64 {
+        next_line += lines
+        match std.bytes.rfind_byte(chunk, 10u8) {
+            .Some(last_nl) => {
+                next_col_off = chunk.len - last_nl - 1u64
+            },
+            .None => {
+                next_col_off += chunk.len
+            },
+        }
+    } else {
+        next_col_off += chunk.len
+    }
+}
+
+/// Splits `data` into chunk ranges with exact 1-based `start_line` and 0-based
+/// `start_column_offset`, matching Go `sources/internal/stream/reader.go`.
+pub fn compute_chunks(data: [u8], buf_size: u64, max_peek: u64) -> Vec<ChunkRange> {
+    let out: Vec<ChunkRange> = Vec.new()
+    let n = data.len
+    if n == 0u64 || buf_size == 0u64 {
+        return out
+    }
+    let pos: u64 = 0u64
+    let next_line: u64 = 1u64
+    let next_col_off: u64 = 0u64
+    let first_frag = true
+    while pos < n {
+        let end = next_chunk_end(data, pos, buf_size, max_peek)
+        out.push(ChunkRange {
+            start: pos,
+            end,
+            start_line: next_line,
+            start_column_offset: next_col_off,
+            first_fragment: first_frag,
+        })
+        if end < n {
+            advance_chunk_cursor(data[pos..end], mut next_line, mut next_col_off)
+        }
+        first_frag = false
+        pos = end
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Path Cleaning, Joining & Nested-Path Deduplication
+// ---------------------------------------------------------------------------
+
+/// Cleans a root path for directory traversal, matching Go `filepath.Clean`.
+pub fn clean_walk_root(path: str) -> str {
+    if path.is_empty() {
+        return "."
+    }
+    std.path.normalize(path)
+}
+
+/// Joins directory `dir` and entry name `name` matching Go `filepath.Join` formatting
+/// (`"."` + `"foo"` -> `"foo"`, `"/"` + `"etc"` -> `"/etc"`, `"a"` + `"b"` -> `"a/b"`).
+pub fn join_walk_path(dir: str, name: str) -> str {
+    if dir.is_empty() || dir == "." {
+        return name.clone()
+    }
+    if dir.ends_with("/") {
+        return std.text.concat(dir, name)
+    }
+    std.path.join(dir, name)
+}
+
+priv fn abs_clean_with_cwd(path: str, cwd: str) -> str {
+    if std.path.is_abs(path) {
+        return std.path.normalize(path)
+    }
+    if !cwd.is_empty() {
+        return std.path.normalize(std.path.join(cwd, path))
+    }
+    std.path.normalize(path)
+}
+
+priv fn is_child_path(candidate: str, parent: str) -> bool {
+    if parent == "/" {
+        return candidate.len() > 1u64 && candidate.starts_with("/")
+    }
+    if candidate.len() <= parent.len() {
+        return false
+    }
+    candidate.starts_with(parent) && candidate.byte(parent.len()) == 47u8
+}
+
+/// Pure version of `remove_nested_paths` taking an explicit `cwd` for deterministic testing.
+pub fn remove_nested_paths_with_cwd(paths: Vec<str>, cwd: str) -> Vec<str> {
+    let abs: Vec<str> = Vec.with_capacity(paths.len())
+    for p in paths {
+        abs.push(abs_clean_with_cwd(p, cwd))
+    }
+    let kept: Vec<str> = Vec.with_capacity(paths.len())
+    for i in 0u64..paths.len() {
+        let candidate = abs[i]
+        let nested = for j in 0u64..abs.len() {
+            if i != j && is_child_path(candidate, abs[j]) {
+                break true
+            }
+        } else { false }
+        if !nested {
+            kept.push(paths[i].clone())
+        }
+    }
+    kept
+}
+
+/// Removes paths that are descendants of other paths in `paths`, preserving order and spelling.
+pub fn remove_nested_paths(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    if paths.len() <= 1u64 {
+        return paths.clone()
+    }
+    let cwd_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(".")
+    let cwd = match move cwd_res {
+        .Ok(p) => p,
+        .Err(_) => ".",
+    }
+    remove_nested_paths_with_cwd(paths, cwd)
+}
+
+priv fn path_basename(path: str) -> str {
+    let norm = std.path.normalize(path)
+    match std.path.file_name_view(norm) {
+        .Some(name) => name.to_owned(),
+        .None => norm,
+    }
+}
+
+priv fn ascii_eq_fold(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len {
+        return false
+    }
+    for i in 0u64..ab.len {
+        let ca = ab[i]
+        let cb = bb[i]
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Source Prefilter
+// ---------------------------------------------------------------------------
+
+pub struct FsPrefilter {
+    priv expr: Option<bl_expr.CompiledExpr>,
+    priv excluded_paths: Set<str>,
+    priv output_file_id: Option<DirId>,
+    priv output_base: str,
+    priv output_real_base: str,
+    priv empty_attrs: Map<str, str>,
+}
+
+pub fn FsPrefilter.compile(
+    expr_source: str,
+    excluded_paths: Vec<str>,
+    output_file_id: Option<std.sys.FileId>,
+    output_base: str,
+    output_real_base: str,
+) -> FsPrefilter fails { bl_expr.ExprError } {
+    let compiled: Option<bl_expr.CompiledExpr> = if expr_source.trim().is_empty() {
+        .None
+    } else {
+        .Some(bl_expr.compile_prefilter(expr_source)?)
+    }
+    let excluded: Set<str> = Set.new()
+    for p in excluded_paths {
+        if !p.is_empty() {
+            excluded.insert(std.path.normalize(p))
+            excluded.insert(p.clone())
+        }
+    }
+    let out_id: Option<DirId> = match output_file_id {
+        .Some(fid) => .Some(DirId { dev: fid.dev, low: fid.low, high: fid.high }),
+        .None => .None,
+    }
+    FsPrefilter {
+        expr: move compiled,
+        excluded_paths: move excluded,
+        output_file_id: out_id,
+        output_base: output_base.clone(),
+        output_real_base: output_real_base.clone(),
+        empty_attrs: Map.new<str, str>(),
+    }
+}
+
+/// Evaluates path exclusions and the compiled prefilter expression without filesystem calls.
+pub fn FsPrefilter.should_skip_pure(pf: FsPrefilter, path: str, mut scratch: regex.Scratch) -> bool {
+    if !pf.excluded_paths.is_empty() {
+        if pf.excluded_paths.contains(path) {
+            return true
+        }
+        let norm = std.path.normalize(path)
+        if pf.excluded_paths.contains(norm) {
+            return true
+        }
+    }
+    match pf.expr {
+        .Some(compiled) => compiled.eval_prefilter(path, pf.empty_attrs, mut scratch),
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File & Buffer Scanning Helpers
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_or_scan_chunk(
+    chunk: [u8],
+    path: str,
+    symlink: str,
+    start_line: u64,
+    start_column_offset: u64,
+    first_fragment: bool,
+    allow_fanout: bool,
+    ch: std.sync.Channel<WorkItem>,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    inflight_chunks: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_inflight: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    finding_sink: bl_types.FindingSink,
+    mut ws: bl_scan.WorkerScratch,
+    mut local_bytes: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) {
+    if allow_fanout {
+        let cur_inflight = std.sync.Shared.with(inflight_chunks, { a =>
+            a.load(std.sync.Ordering.Relaxed)
+        })
+        if cur_inflight < max_inflight {
+            let raw: Vec<u8> = Vec.with_capacity(chunk.len)
+            raw.push_bytes(chunk)
+            let _ = std.sync.Shared.with(inflight_chunks, { a =>
+                a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            })
+            enqueue_work(ch, pending, WorkItem.Chunk {
+                raw: move raw,
+                path: path.clone(),
+                start_line,
+                start_column_offset,
+                first_fragment,
+                symlink: symlink.clone(),
+            })
+            return
+        }
+    }
+
+    local_bytes += chunk.len
+    let found = std.sync.Shared.with(shared_scanner, { s =>
+        s.scan_bytes(
+            chunk,
+            path,
+            start_line,
+            start_column_offset,
+            first_fragment,
+            symlink,
+            bl_types.RESOURCE_FS_CONTENT,
+            mut ws,
+        )
+    })
+    for f in move found {
+        finding_sink.emit_or_push(move f, mut local_findings)
+    }
+}
+
+priv fn scan_buffer_chunked(
+    data: [u8],
+    path: str,
+    symlink: str,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    finding_sink: bl_types.FindingSink,
+    ch: std.sync.Channel<WorkItem>,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    inflight_chunks: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_inflight: u64,
+    worker_count: u64,
+    mut ws: bl_scan.WorkerScratch,
+    mut local_bytes: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) {
+    let n = data.len
+    if n == 0u64 {
+        return
+    }
+    // Zero-allocation fast path for single-chunk files (<= 100 KB).
+    if n <= bl_types.CHUNK_BUFFER_SIZE {
+        local_bytes += n
+        let found = std.sync.Shared.with(shared_scanner, { s =>
+            s.scan_bytes(
+                data,
+                path,
+                1u64,
+                0u64,
+                true,
+                symlink,
+                bl_types.RESOURCE_FS_CONTENT,
+                mut ws,
+            )
+        })
+        for f in move found {
+            finding_sink.emit_or_push(move f, mut local_findings)
+        }
+        return
+    }
+
+    let chunks = compute_chunks(data, bl_types.CHUNK_BUFFER_SIZE, bl_types.CHUNK_MAX_PEEK_SIZE)
+    let can_fanout = worker_count > 1u64 && n > LARGE_FILE_FANOUT_THRESHOLD_BYTES
+    let num_chunks = chunks.len()
+    for i in 0u64..num_chunks {
+        let c = chunks[i]
+        let allow_fanout = can_fanout && (i + 1u64 < num_chunks)
+        dispatch_or_scan_chunk(
+            data[c.start..c.end],
+            path,
+            symlink,
+            c.start_line,
+            c.start_column_offset,
+            c.first_fragment,
+            allow_fanout,
+            ch,
+            pending,
+            inflight_chunks,
+            max_inflight,
+            shared_scanner,
+            finding_sink,
+            mut ws,
+            mut local_bytes,
+            mut local_findings,
+        )
+    }
+}
+
+priv fn scan_file_bytes(
+    data: [u8],
+    path: str,
+    symlink: str,
+    max_archive_depth: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<FsPrefilter>,
+    finding_sink: bl_types.FindingSink,
+    ch: std.sync.Channel<WorkItem>,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    inflight_chunks: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_inflight: u64,
+    worker_count: u64,
+    mut ws: bl_scan.WorkerScratch,
+    mut pf_scratch: regex.Scratch,
+    mut local_bytes: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) {
+    if data.len == 0u64 {
+        return
+    }
+    if max_archive_depth > 0u64 {
+        let head_len = if data.len < ARCHIVE_PROBE_HEAD_BYTES { data.len } else { ARCHIVE_PROBE_HEAD_BYTES }
+        let kind = bl_archive.probe_magic(data[0u64..head_len], path, false)
+        if !(kind is bl_archive.ProbeKind.None) {
+            let handled = bl_archive.extract_recursive(
+                data,
+                path,
+                0u64,
+                max_archive_depth,
+                false,
+                { inner_path =>
+                    std.sync.Shared.with(shared_pf, { pf => pf.should_skip_pure(inner_path, mut pf_scratch) })
+                },
+                { inner_path, inner_bytes =>
+                    scan_buffer_chunked(
+                        inner_bytes.view_of(),
+                        inner_path,
+                        symlink,
+                        shared_scanner,
+                        finding_sink,
+                        ch,
+                        pending,
+                        inflight_chunks,
+                        max_inflight,
+                        worker_count,
+                        mut ws,
+                        mut local_bytes,
+                        mut local_findings,
+                    )
+                },
+            )
+            if handled {
+                return
+            }
+        }
+    }
+    scan_buffer_chunked(
+        data,
+        path,
+        symlink,
+        shared_scanner,
+        finding_sink,
+        ch,
+        pending,
+        inflight_chunks,
+        max_inflight,
+        worker_count,
+        mut ws,
+        mut local_bytes,
+        mut local_findings,
+    )
+}
+
+priv fn read_fd_small(
+    fd: std.os.Fd,
+    expected_len: u64,
+    mut buf: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let got = std.sys.Fs.read_some(fd, mut buf)?
+        if got == 0u64 {
+            break
+        }
+        if expected_len > 0u64 && buf.len() >= expected_len {
+            break
+        }
+    }
+}
+
+priv fn read_fd_all(fd: std.os.Fd, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let got = std.sys.Fs.read_some(fd, mut buf)?
+        if got == 0u64 {
+            break
+        }
+    }
+}
+
+priv fn fill_buf_at_least(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    target_len: u64,
+    mut eof: bool,
+) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    while !eof && buf.len() < target_len {
+        let read_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut buf)
+        match read_res {
+            .Ok(got) => {
+                if got == 0u64 {
+                    eof = true
+                }
+            },
+            .Err(err) => return .Some(err),
+        }
+    }
+    .None
+}
+
+priv fn is_plausible_zlib_prefix(prefix: [u8]) -> bool {
+    let opts = std.compress.deflate.Options { max_out: 4096u64 }
+    try {
+        let _ = std.compress.deflate.inflate_zlib(prefix, opts)?
+        true
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.BlockLimit => true,
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.UnsupportedDictionary => false,
+    }
+}
+
+priv fn process_large_file(
+    fd: std.os.Fd,
+    file_len: u64,
+    path: str,
+    symlink: str,
+    opts: FsScanOptions,
+    ch: std.sync.Channel<WorkItem>,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    inflight_chunks: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_inflight: u64,
+    worker_count: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<FsPrefilter>,
+    finding_sink: bl_types.FindingSink,
+    mut ws: bl_scan.WorkerScratch,
+    mut pf_scratch: regex.Scratch,
+    mut stream_buf: std.bytes.Bytes,
+    mut local_bytes: u64,
+    mut local_scanned: u64,
+    mut local_skipped: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    stream_buf.clear()
+    if stream_buf.cap() < WORKER_STREAM_BUF_CAP {
+        stream_buf = std.bytes.Bytes.with_capacity(WORKER_STREAM_BUF_CAP)
+    }
+
+    let min_fill: u64 = bl_types.CHUNK_BUFFER_SIZE + bl_types.CHUNK_MAX_PEEK_SIZE
+    let eof = false
+    if fill_buf_at_least(fd, mut stream_buf, min_fill, mut eof) is .Some(err) {
+        local_skipped += 1u64
+        log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping file: ${format_io_error(err)}")
+        return
+    }
+    if stream_buf.len() == 0u64 {
+        local_scanned += 1u64
+        return
+    }
+
+    if opts.max_archive_depth > 0u64 {
+        let head_len = if stream_buf.len() < ARCHIVE_PROBE_HEAD_BYTES {
+            stream_buf.len()
+        } else {
+            ARCHIVE_PROBE_HEAD_BYTES
+        }
+        let kind = bl_archive.probe_magic(stream_buf.view_of()[0u64..head_len], path, false)
+        let should_try_archive = match kind {
+            bl_archive.ProbeKind.None => false,
+            bl_archive.ProbeKind.Zlib => eof || is_plausible_zlib_prefix(stream_buf.view_of()),
+            _ => true,
+        }
+        if should_try_archive {
+            if !eof {
+                let rest_res: Result<(), std.sys.IoError> = try read_fd_all(fd, mut stream_buf)
+                if rest_res is .Err(err) {
+                    local_skipped += 1u64
+                    log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping file: ${format_io_error(err)}")
+                    if stream_buf.cap() > WORKER_BUF_MAX_RETAIN {
+                        stream_buf = std.bytes.Bytes.with_capacity(WORKER_STREAM_BUF_CAP)
+                    }
+                    return
+                }
+            }
+            local_scanned += 1u64
+            let handled = bl_archive.extract_recursive(
+                stream_buf.view_of(),
+                path,
+                0u64,
+                opts.max_archive_depth,
+                false,
+                { inner_path =>
+                    std.sync.Shared.with(shared_pf, { pf => pf.should_skip_pure(inner_path, mut pf_scratch) })
+                },
+                { inner_path, inner_bytes =>
+                    scan_buffer_chunked(
+                        inner_bytes.view_of(),
+                        inner_path,
+                        symlink,
+                        shared_scanner,
+                        finding_sink,
+                        ch,
+                        pending,
+                        inflight_chunks,
+                        max_inflight,
+                        worker_count,
+                        mut ws,
+                        mut local_bytes,
+                        mut local_findings,
+                    )
+                },
+            )
+            if !handled {
+                scan_buffer_chunked(
+                    stream_buf.view_of(),
+                    path,
+                    symlink,
+                    shared_scanner,
+                    finding_sink,
+                    ch,
+                    pending,
+                    inflight_chunks,
+                    max_inflight,
+                    worker_count,
+                    mut ws,
+                    mut local_bytes,
+                    mut local_findings,
+                )
+            }
+            if stream_buf.cap() > WORKER_BUF_MAX_RETAIN {
+                stream_buf = std.bytes.Bytes.with_capacity(WORKER_STREAM_BUF_CAP)
+            }
+            return
+        }
+    }
+
+    // Plain large file: stream in bounded 256 KiB chunks with exact 100 KB + 25 KB boundaries
+    // and self-throttling multi-core fan-out (never mmaps huge files into RSS).
+    local_scanned += 1u64
+    let next_line: u64 = 1u64
+    let next_col_off: u64 = 0u64
+    let first_frag = true
+    let can_fanout = worker_count > 1u64 && file_len > LARGE_FILE_FANOUT_THRESHOLD_BYTES
+
+    loop {
+        if !eof && stream_buf.len() < min_fill {
+            if fill_buf_at_least(fd, mut stream_buf, min_fill, mut eof) is .Some(err) {
+                log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping file: ${format_io_error(err)}")
+                break
+            }
+        }
+        let buf_len = stream_buf.len()
+        if buf_len == 0u64 {
+            break
+        }
+
+        let chunk_len = next_chunk_end(
+            stream_buf.view_of(),
+            0u64,
+            bl_types.CHUNK_BUFFER_SIZE,
+            bl_types.CHUNK_MAX_PEEK_SIZE,
+        )
+        let chunk_line = next_line
+        let chunk_col_off = next_col_off
+        let chunk_first = first_frag
+        let has_more = chunk_len < buf_len || !eof
+        if has_more {
+            advance_chunk_cursor(stream_buf.view_of()[0u64..chunk_len], mut next_line, mut next_col_off)
+        }
+        first_frag = false
+
+        dispatch_or_scan_chunk(
+            stream_buf.view_of()[0u64..chunk_len],
+            path,
+            symlink,
+            chunk_line,
+            chunk_col_off,
+            chunk_first,
+            can_fanout && has_more,
+            ch,
+            pending,
+            inflight_chunks,
+            max_inflight,
+            shared_scanner,
+            finding_sink,
+            mut ws,
+            mut local_bytes,
+            mut local_findings,
+        )
+        stream_buf.consume(chunk_len)
+    }
+
+    if stream_buf.cap() > WORKER_BUF_MAX_RETAIN {
+        stream_buf = std.bytes.Bytes.with_capacity(WORKER_STREAM_BUF_CAP)
+    }
+}
+
+priv fn process_file_item(
+    path: str,
+    symlink: str,
+    opts: FsScanOptions,
+    ch: std.sync.Channel<WorkItem>,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    inflight_chunks: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_inflight: u64,
+    worker_count: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<FsPrefilter>,
+    finding_sink: bl_types.FindingSink,
+    mut ws: bl_scan.WorkerScratch,
+    mut pf_scratch: regex.Scratch,
+    mut read_buf: std.bytes.Bytes,
+    mut local_bytes: u64,
+    mut local_scanned: u64,
+    mut local_skipped: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)
+    let fd: std.os.Fd = match move open_res {
+        .Ok(f) => f,
+        .Err(err) => {
+            local_skipped += 1u64
+            if err.kind is std.sys.IoKind.Denied {
+                log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping file: permission denied: $path")
+            } else {
+                log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping file: ${format_io_error(err)}")
+            }
+            return
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let st: std.sys.Stat = match st_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            local_skipped += 1u64
+            log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping file: ${format_io_error(err)}")
+            return
+        },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return
+    }
+    if opts.max_file_size > 0u64 {
+        if st.len == 0u64 {
+            return
+        }
+        if st.len > opts.max_file_size {
+            local_skipped += 1u64
+            let max_mb = opts.max_file_size / 1_000_000u64
+            let size_mb = st.len / 1_000_000u64
+            log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping file: too large ($path, size=${size_mb}MB, max=${max_mb}MB)")
+            return
+        }
+    }
+
+    if st.len == 0u64 {
+        local_scanned += 1u64
+        return
+    }
+
+    if st.len > SMALL_FILE_THRESHOLD_BYTES {
+        process_large_file(
+            fd,
+            st.len,
+            path,
+            symlink,
+            opts,
+            ch,
+            pending,
+            inflight_chunks,
+            max_inflight,
+            worker_count,
+            shared_scanner,
+            shared_pf,
+            finding_sink,
+            mut ws,
+            mut pf_scratch,
+            mut read_buf,
+            mut local_bytes,
+            mut local_scanned,
+            mut local_skipped,
+            mut local_findings,
+        )
+        return
+    }
+
+    // Small file (<= 128 KiB): single-syscall read into reusable worker buffer (breaks once len >= st.len).
+    read_buf.clear()
+    let read_res: Result<(), std.sys.IoError> = try read_fd_small(fd, st.len, mut read_buf)
+    match read_res {
+        .Ok(_) => {
+            local_scanned += 1u64
+            scan_file_bytes(
+                read_buf.view_of(),
+                path,
+                symlink,
+                opts.max_archive_depth,
+                shared_scanner,
+                shared_pf,
+                finding_sink,
+                ch,
+                pending,
+                inflight_chunks,
+                max_inflight,
+                worker_count,
+                mut ws,
+                mut pf_scratch,
+                mut local_bytes,
+                mut local_findings,
+            )
+            if read_buf.cap() > WORKER_BUF_MAX_RETAIN {
+                read_buf = std.bytes.Bytes.with_capacity(WORKER_READ_BUF_CAP)
+            }
+        },
+        .Err(err) => {
+            local_skipped += 1u64
+            log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping file: ${format_io_error(err)}")
+        },
+    }
+}
+
+priv fn mark_dir_seen(
+    st: std.sys.Stat,
+    seen_dirs: std.sync.Shared<std.sync.Mutex<Set<DirId>>>,
+) -> bool {
+    match st.file_id() {
+        .Some(fid) => {
+            let key = DirId { dev: fid.dev, low: fid.low, high: fid.high }
+            std.sync.Shared.with_mutex(seen_dirs, { mut seen =>
+                seen.insert(key)
+            })
+        },
+        .None => true,
+    }
+}
+
+priv fn should_skip_shared(
+    shared_pf: std.sync.Shared<FsPrefilter>,
+    path: str,
+    mut pf_scratch: regex.Scratch,
+) -> bool needs { std.sys.Fs } {
+    if std.sync.Shared.with(shared_pf, { pf => pf.should_skip_pure(path, mut pf_scratch) }) {
+        return true
+    }
+    let has_out_id = std.sync.Shared.with(shared_pf, { pf => pf.output_file_id.is_some() })
+    if !has_out_id {
+        return false
+    }
+    let base_ok = std.sync.Shared.with(shared_pf, { pf =>
+        if pf.output_base.is_empty() {
+            true
+        } else {
+            let base = path_basename(path)
+            ascii_eq_fold(base, pf.output_base)
+                || (!pf.output_real_base.is_empty() && ascii_eq_fold(base, pf.output_real_base))
+        }
+    })
+    if !base_ok {
+        return false
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st_opt {
+        .Some(st) => match st.file_id() {
+            .Some(fid) => std.sync.Shared.with(shared_pf, { pf =>
+                match pf.output_file_id {
+                    .Some(tid) => fid.dev == tid.dev && fid.low == tid.low && fid.high == tid.high,
+                    .None => false,
+                }
+            }),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn enqueue_work(
+    ch: std.sync.Channel<WorkItem>,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    move item: WorkItem,
+) {
+    let _ = std.sync.Shared.with(pending, { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) })
+    let _ = ch.send(move item)
+}
+
+priv fn process_dir_item(
+    dir_path: str,
+    opts: FsScanOptions,
+    ch: std.sync.Channel<WorkItem>,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    seen_dirs: std.sync.Shared<std.sync.Mutex<Set<DirId>>>,
+    shared_pf: std.sync.Shared<FsPrefilter>,
+    mut pf_scratch: regex.Scratch,
+    mut local_skipped: u64,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir_path)
+    let entries: Vec<std.sys.DirEntry> = match move list_res {
+        .Ok(es) => es,
+        .Err(err) => {
+            log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping directory: $dir_path (${format_io_error(err)})")
+            return
+        },
+    }
+
+    for entry in move entries {
+        let child = join_walk_path(dir_path, entry.name)
+        match entry.kind {
+            std.sys.FileKind.Dir => {
+                if should_skip_shared(shared_pf, child, mut pf_scratch) {
+                    continue
+                }
+                if opts.follow_symlinks {
+                    let st_opt: Option<std.sys.Stat> = try {
+                        .Some(std.sys.Fs.lstat(child)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    if st_opt is .Some(st) && !mark_dir_seen(st, seen_dirs) {
+                        continue
+                    }
+                }
+                enqueue_work(ch, pending, WorkItem.Dir { path: move child })
+            },
+            std.sys.FileKind.File => {
+                if should_skip_shared(shared_pf, child, mut pf_scratch) {
+                    continue
+                }
+                enqueue_work(ch, pending, WorkItem.File { path: move child, symlink: "" })
+            },
+            std.sys.FileKind.Symlink => {
+                if !opts.follow_symlinks {
+                    continue
+                }
+                let real_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(child)
+                let real_path: str = match move real_res {
+                    .Ok(r) => r,
+                    .Err(err) => {
+                        local_skipped += 1u64
+                        log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping symlink: $child (${format_io_error(err)})")
+                        continue
+                    },
+                }
+                let real_st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real_path))
+                let real_st: std.sys.Stat = match real_st_res {
+                    .Ok(s) => s,
+                    .Err(err) => {
+                        local_skipped += 1u64
+                        log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping symlink: $child (${format_io_error(err)})")
+                        continue
+                    },
+                }
+                if should_skip_shared(shared_pf, child, mut pf_scratch)
+                    || should_skip_shared(shared_pf, real_path, mut pf_scratch)
+                {
+                    continue
+                }
+                match real_st.kind {
+                    std.sys.FileKind.Dir => {
+                        if !mark_dir_seen(real_st, seen_dirs) {
+                            continue
+                        }
+                        enqueue_work(ch, pending, WorkItem.Dir { path: move child })
+                    },
+                    std.sys.FileKind.File => {
+                        enqueue_work(ch, pending, WorkItem.File { path: move real_path, symlink: move child })
+                    },
+                    _ => (),
+                }
+            },
+            std.sys.FileKind.Other => (),
+        }
+    }
+}
+
+priv fn format_io_error(err: std.sys.IoError) -> str {
+    let kind_str = match err.kind {
+        std.sys.IoKind.NotFound => "no such file or directory",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.Exists => "file exists",
+        std.sys.IoKind.NotDir => "not a directory",
+        std.sys.IoKind.IsDir => "is a directory",
+        std.sys.IoKind.Invalid => "invalid argument",
+        std.sys.IoKind.NotEmpty => "directory not empty",
+        std.sys.IoKind.TimedOut => "timed out",
+        std.sys.IoKind.BrokenPipe => "broken pipe",
+        std.sys.IoKind.UnexpectedEof => "unexpected EOF",
+        std.sys.IoKind.WouldBlock => "would block",
+        std.sys.IoKind.Other { code } => "os error $code",
+    }
+    if err.path.is_empty() {
+        kind_str
+    } else {
+        "${err.path}: $kind_str"
+    }
+}
+
+priv fn run_fs_worker(
+    opts: FsScanOptions,
+    ch: std.sync.Channel<WorkItem>,
+    pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    inflight_chunks: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_inflight: u64,
+    worker_count: u64,
+    seen_dirs: std.sync.Shared<std.sync.Mutex<Set<DirId>>>,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<FsPrefilter>,
+    shared_cache: bl_scan.SharedCache,
+    finding_sink: bl_types.FindingSink,
+) -> WorkerOutput needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let ws = std.sync.Shared.with(shared_scanner, { s =>
+        bl_scan.WorkerScratch.new(s, bl_scan.SharedCache.share(shared_cache))
+    })
+    defer bl_scan.WorkerScratch.release(move ws)
+
+    let pf_scratch = regex.Scratch.new()
+    let read_buf = std.bytes.Bytes.with_capacity(WORKER_READ_BUF_CAP)
+    let local_findings: Vec<bl_types.Finding> = Vec.new()
+    let local_bytes: u64 = 0u64
+    let local_scanned: u64 = 0u64
+    let local_skipped: u64 = 0u64
+
+    loop {
+        let item_res: Result<WorkItem, std.sync.ChannelClosed> = try ch.recv()
+        match move item_res {
+            .Ok(item) => {
+                match move item {
+                    WorkItem.Dir { path } => {
+                        process_dir_item(
+                            path,
+                            opts,
+                            ch,
+                            pending,
+                            seen_dirs,
+                            shared_pf,
+                            mut pf_scratch,
+                            mut local_skipped,
+                        )
+                    },
+                    WorkItem.File { path, symlink } => {
+                        process_file_item(
+                            path,
+                            symlink,
+                            opts,
+                            ch,
+                            pending,
+                            inflight_chunks,
+                            max_inflight,
+                            worker_count,
+                            shared_scanner,
+                            shared_pf,
+                            finding_sink,
+                            mut ws,
+                            mut pf_scratch,
+                            mut read_buf,
+                            mut local_bytes,
+                            mut local_scanned,
+                            mut local_skipped,
+                            mut local_findings,
+                        )
+                    },
+                    WorkItem.Chunk {
+                        raw,
+                        path,
+                        start_line,
+                        start_column_offset,
+                        first_fragment,
+                        symlink,
+                    } => {
+                        local_bytes += raw.len()
+                        let found = std.sync.Shared.with(shared_scanner, { s =>
+                            s.scan_bytes(
+                                raw.view_of(),
+                                path,
+                                start_line,
+                                start_column_offset,
+                                first_fragment,
+                                symlink,
+                                bl_types.RESOURCE_FS_CONTENT,
+                                mut ws,
+                            )
+                        })
+                        for f in move found {
+                            finding_sink.emit_or_push(move f, mut local_findings)
+                        }
+                        let _ = std.sync.Shared.with(inflight_chunks, { a =>
+                            a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                        })
+                    },
+                }
+                let prev = std.sync.Shared.with(pending, { a => a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+                if prev == 1u64 {
+                    std.sync.Channel.close(ch)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+
+    WorkerOutput {
+        findings: move local_findings,
+        bytes_scanned: local_bytes,
+        files_scanned: local_scanned,
+        files_skipped: local_skipped,
+    }
+}
+
+/// Scans all `targets` concurrently across `std.tasks.Tasks` workers using a unified
+/// lock-free work-stealing directory/file/chunk queue, single-syscall buffered reads
+/// for small files (<= 128 KiB), bounded 256 KiB streaming reads with self-throttling
+/// multi-core chunk fan-out for large files, exact 100 KB + 25 KB boundary chunking,
+/// and recursive archive extraction.
+priv fn scan_filesystem(
+    targets: Vec<str>,
+    move scanner: bl_scan.Scanner,
+    move prefilter: FsPrefilter,
+    opts: FsScanOptions,
+) -> FsScanResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let none_sink = bl_types.FindingSink.none()
+    defer bl_types.FindingSink.release(move none_sink)
+    scan_filesystem_stream(targets, move scanner, move prefilter, opts, none_sink)
+}
+
+/// Streaming variant of `scan_filesystem`: when `finding_sink.is_streaming()` is true, each
+/// finding is immediately sent to `finding_sink` from workers instead of being buffered.
+pub fn scan_filesystem_stream(
+    targets: Vec<str>,
+    move scanner: bl_scan.Scanner,
+    move prefilter: FsPrefilter,
+    opts: FsScanOptions,
+    finding_sink: bl_types.FindingSink,
+) -> FsScanResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let shared_cache: bl_scan.SharedCache = scanner.new_shared_cache()
+    defer bl_scan.SharedCache.release(move shared_cache)
+
+    let shared_scanner: std.sync.Shared<bl_scan.Scanner> = std.sync.Shared.new<bl_scan.Scanner>(move scanner)
+    defer std.sync.Shared.release(move shared_scanner)
+
+    let shared_pf: std.sync.Shared<FsPrefilter> = std.sync.Shared.new<FsPrefilter>(move prefilter)
+    defer std.sync.Shared.release(move shared_pf)
+
+    let ch: std.sync.Channel<WorkItem> = std.sync.Channel.unbounded<WorkItem>()
+    defer std.sync.Channel.release(move ch)
+
+    let pending: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move pending)
+
+    let inflight_chunks: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move inflight_chunks)
+
+    let seen_dirs: std.sync.Shared<std.sync.Mutex<Set<DirId>>> = std.sync.Shared.new_mutex<Set<DirId>>(Set.new<DirId>())
+    defer std.sync.Shared.release_mutex(move seen_dirs)
+
+    let errors: Vec<str> = Vec.new()
+    let seed_skipped: u64 = 0u64
+    let root_scratch = regex.Scratch.new()
+
+    for target in targets {
+        let lstat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(target)
+        let st: std.sys.Stat = match lstat_res {
+            .Ok(s) => s,
+            .Err(err) => {
+                let msg = format_io_error(err)
+                log_msg_with_color(opts.log_level, !opts.no_color, LOG_ERROR, "error scanning source: $msg")
+                errors.push(move msg)
+                continue
+            },
+        }
+
+        match st.kind {
+            std.sys.FileKind.Dir => {
+                if should_skip_shared(shared_pf, target, mut root_scratch) {
+                    continue
+                }
+                if opts.follow_symlinks {
+                    let _ = mark_dir_seen(st, seen_dirs)
+                }
+                enqueue_work(ch, pending, WorkItem.Dir { path: clean_walk_root(target) })
+            },
+            std.sys.FileKind.File => {
+                if should_skip_shared(shared_pf, target, mut root_scratch) {
+                    continue
+                }
+                enqueue_work(ch, pending, WorkItem.File { path: target.clone(), symlink: "" })
+            },
+            std.sys.FileKind.Symlink => {
+                if !opts.follow_symlinks {
+                    continue
+                }
+                let real_res: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(target)
+                let real_path: str = match move real_res {
+                    .Ok(r) => r,
+                    .Err(err) => {
+                        seed_skipped += 1u64
+                        log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping symlink: $target (${format_io_error(err)})")
+                        continue
+                    },
+                }
+                let real_st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real_path))
+                let real_st: std.sys.Stat = match real_st_res {
+                    .Ok(s) => s,
+                    .Err(err) => {
+                        seed_skipped += 1u64
+                        log_msg_with_color(opts.log_level, !opts.no_color, LOG_WARN, "skipping symlink: $target (${format_io_error(err)})")
+                        continue
+                    },
+                }
+                if should_skip_shared(shared_pf, target, mut root_scratch)
+                    || should_skip_shared(shared_pf, real_path, mut root_scratch)
+                {
+                    continue
+                }
+                match real_st.kind {
+                    std.sys.FileKind.Dir => {
+                        if !mark_dir_seen(real_st, seen_dirs) {
+                            continue
+                        }
+                        enqueue_work(ch, pending, WorkItem.Dir { path: clean_walk_root(target) })
+                    },
+                    std.sys.FileKind.File => {
+                        enqueue_work(ch, pending, WorkItem.File { path: move real_path, symlink: target.clone() })
+                    },
+                    _ => (),
+                }
+            },
+            std.sys.FileKind.Other => (),
+        }
+    }
+
+    let initial_pending = std.sync.Shared.with(pending, { a => a.load(std.sync.Ordering.Acquire) })
+    if initial_pending == 0u64 {
+        return FsScanResult {
+            findings: Vec.new(),
+            bytes_scanned: 0u64,
+            files_scanned: 0u64,
+            files_skipped: seed_skipped,
+            errors: move errors,
+        }
+    }
+
+    let pool_width = std.tasks.Tasks.width()
+    let carrier_cap = std.tasks.Tasks.carrier_limit()
+    let default_workers = if pool_width > 0u64 { pool_width } else { 1u64 }
+    let worker_count = if opts.jobs > 0u64 { opts.jobs } else { default_workers }
+    let max_workers = if carrier_cap > 0u64 { carrier_cap } else { 1u64 }
+    if worker_count > max_workers {
+        worker_count = max_workers
+    }
+    if worker_count == 0u64 {
+        worker_count = 1u64
+    }
+
+    let max_inflight: u64 = worker_count * 2u64
+    let worker_results: Vec<WorkerOutput> = std.tasks.run_workers<WorkerOutput>(worker_count, { _wid =>
+        run_fs_worker(
+            opts,
+            ch,
+            pending,
+            inflight_chunks,
+            max_inflight,
+            worker_count,
+            seen_dirs,
+            shared_scanner,
+            shared_pf,
+            shared_cache,
+            finding_sink,
+        )
+    })
+
+    let all_findings: Vec<bl_types.Finding> = Vec.new()
+    let total_bytes: u64 = 0u64
+    let total_scanned: u64 = 0u64
+    let total_skipped: u64 = seed_skipped
+    for wr in move worker_results {
+        total_bytes += wr.bytes_scanned
+        total_scanned += wr.files_scanned
+        total_skipped += wr.files_skipped
+        for f in move wr.findings {
+            all_findings.push(move f)
+        }
+    }
+
+    FsScanResult {
+        findings: move all_findings,
+        bytes_scanned: total_bytes,
+        files_scanned: total_scanned,
+        files_skipped: total_skipped,
+        errors: move errors,
+    }
+}

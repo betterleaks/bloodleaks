@@ -1,0 +1,24 @@
+Workspace {
+    members: [
+        "bl_assets",
+        "bl_types",
+        "bl_aho",
+        "bl_codec",
+        "bl_expr",
+        "bl_config",
+        "bl_archive",
+        "bl_scan",
+        "bl_redact",
+        "bl_git_core",
+        "bl_git_diff",
+        "bl_git",
+        "bl_container_core",
+        "bl_container",
+        "bl_analyze",
+        "bl_cli",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

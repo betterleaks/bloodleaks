@@ -1,0 +1,1122 @@
+namespace bl_container_core
+
+// --- Test Helpers ---
+
+priv fn make_ustar_header(
+    name: str,
+    prefix: str,
+    linkname: str,
+    uname: str,
+    gname: str,
+    typeflag: u8,
+    size: u64,
+    use_gnu_magic: bool,
+    use_base256_size: bool,
+) -> Vec<u8> {
+    let blk_b = std.bytes.Bytes.zeroed(512u64)
+    let blk = std.bytes.Bytes.into_vec(move blk_b)
+    let mut_s = blk.view_of_mut()
+
+    let nb: [u8] = name
+    let nlen = if nb.len < 100u64 { nb.len } else { 100u64 }
+    for i in 0u64..nlen {
+        mut_s[i] = nb[i]
+    }
+
+    // mode = "0000644\0"
+    let mode_b = b"0000644\x00"
+    for i in 0u64..8u64 {
+        mut_s[100u64 + i] = mode_b[i]
+    }
+    let zero8 = b"0000000\x00"
+    for i in 0u64..8u64 {
+        mut_s[108u64 + i] = zero8[i]
+        mut_s[116u64 + i] = zero8[i]
+    }
+
+    // size (124..136)
+    if use_base256_size {
+        mut_s[124u64] = 0x80u8
+        let v: u64 = size
+        let idx: u64 = 135u64
+        while idx > 124u64 {
+            mut_s[idx] = (v & 0xffu64).to_u8()
+            v = v >> 8u64
+            idx -= 1u64
+        }
+    } else {
+        write_octal_field(mut mut_s, 124u64, 12u64, size)
+    }
+
+    // mtime (136..148)
+    write_octal_field(mut mut_s, 136u64, 12u64, 1_700_000_000u64)
+
+    // typeflag (156)
+    mut_s[156u64] = typeflag
+
+    // linkname (157..257)
+    let lb: [u8] = linkname
+    let llen = if lb.len < 100u64 { lb.len } else { 100u64 }
+    for i in 0u64..llen {
+        mut_s[157u64 + i] = lb[i]
+    }
+
+    // magic & version (257..265)
+    if use_gnu_magic {
+        let m = b"ustar  \x00"
+        for i in 0u64..8u64 {
+            mut_s[257u64 + i] = m[i]
+        }
+    } else {
+        let m = b"ustar\x0000"
+        for i in 0u64..8u64 {
+            mut_s[257u64 + i] = m[i]
+        }
+    }
+
+    // uname (265..297) & gname (297..329)
+    let ub: [u8] = uname
+    let ulen = if ub.len < 32u64 { ub.len } else { 32u64 }
+    for i in 0u64..ulen {
+        mut_s[265u64 + i] = ub[i]
+    }
+    let gb: [u8] = gname
+    let glen = if gb.len < 32u64 { gb.len } else { 32u64 }
+    for i in 0u64..glen {
+        mut_s[297u64 + i] = gb[i]
+    }
+
+    // prefix (345..500) for USTAR
+    if !use_gnu_magic {
+        let pb: [u8] = prefix
+        let plen = if pb.len < 155u64 { pb.len } else { 155u64 }
+        for i in 0u64..plen {
+            mut_s[345u64 + i] = pb[i]
+        }
+    }
+
+    finalize_tar_checksum(mut mut_s)
+    blk
+}
+
+priv fn write_octal_field(mut blk: [u8], off: u64, width: u64, val: u64) {
+    let digits = width - 1u64
+    let v: u64 = val
+    let i: u64 = digits
+    while i > 0u64 {
+        i -= 1u64
+        blk[off + i] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3u64
+    }
+    blk[off + digits] = 0u8
+}
+
+priv fn finalize_tar_checksum(mut blk: [u8]) {
+    for i in 148u64..156u64 {
+        blk[i] = ' '
+    }
+    let sum: u64 = 0u64
+    for i in 0u64..512u64 {
+        sum += blk[i].to_u64()
+    }
+    write_octal_field(mut blk, 148u64, 7u64, sum)
+    blk[155u64] = ' '
+}
+
+priv fn append_tar_entry(mut archive: std.bytes.Bytes, hdr: [u8], body: [u8]) {
+    archive.push_bytes(hdr)
+    if body.len > 0u64 {
+        archive.push_bytes(body)
+        let rem = body.len & 511u64
+        if rem > 0u64 {
+            let pad = 512u64 - rem
+            for _ in 0u64..pad {
+                archive.push_byte(0u8)
+            }
+        }
+    }
+}
+
+priv fn append_tar_eof(mut archive: std.bytes.Bytes) {
+    for _ in 0u64..1024u64 {
+        archive.push_byte(0u8)
+    }
+}
+
+priv fn format_pax_record(k: str, v: str) -> str {
+    let base_len: u64 = k.len() + v.len() + 3u64 // ' ', '=', '\n'
+    let digits: u64 = 1u64
+    let total: u64 = base_len + digits
+    loop {
+        let len_s = u64_to_decimal_str(total)
+        if len_s.len() == digits {
+            return "$len_s $k=$v\n"
+        }
+        digits = len_s.len()
+        total = base_len + digits
+    }
+}
+
+priv struct CollectedTarEntry {
+    header: TarEntryHeader,
+    body: Vec<u8>,
+}
+
+priv fn drain_tar_chunked(
+    data: [u8],
+    chunk_size: u64,
+    max_tail: u64,
+) -> Vec<CollectedTarEntry> fails { CoreError } {
+    let r = StreamTar.new()
+    r.set_max_tail_bytes(max_tail)
+    let out: Vec<CollectedTarEntry> = Vec.new<CollectedTarEntry>()
+    let has_cur: bool = false
+    let cur_hdr: Option<TarEntryHeader> = .None
+    let cur_body = std.bytes.Bytes.new()
+
+    let off: u64 = 0u64
+    let finished: bool = false
+    loop {
+        match r.next()? {
+            .Entry(h) => {
+                cur_hdr = .Some(move h)
+                cur_body.clear()
+                has_cur = true
+            },
+            .Data { start, len } => {
+                let buf: [u8] = r.buffer()
+                cur_body.push_bytes(buf[start..start + len])
+            },
+            .EntryEnd => {
+                if has_cur {
+                    if std.mem.take(mut cur_hdr) is .Some(h) {
+                        let body_v = cur_body.view_of().to_vec()
+                        out.push(CollectedTarEntry {
+                            header: move h,
+                            body: move body_v,
+                        })
+                    }
+                    cur_body.clear()
+                    has_cur = false
+                }
+            },
+            .NeedMore => {
+                if off < data.len {
+                    let end = if data.len - off < chunk_size { data.len } else { off + chunk_size }
+                    r.push(data[off..end])
+                    off = end
+                } else if !finished {
+                    r.finish()
+                    finished = true
+                } else {
+                    fail CoreError { msg: "StreamTar returned NeedMore after finish" }
+                }
+            },
+            .End => {
+                break
+            },
+        }
+    }
+    out
+}
+
+// --- Compression Magic Tests ---
+
+test "detect compression magic bytes" {
+    assert detect_compression_magic(b"\x1f\x8b\x08\x00") == CompressionKind.Gzip
+    assert detect_compression_magic(b"\x28\xb5\x2f\xfd\x00") == CompressionKind.Zstd
+    assert detect_compression_magic(b"BZh91AY") == CompressionKind.Bzip2
+    assert detect_compression_magic(b"\xfd7zXZ\x00rest") == CompressionKind.Xz
+    assert detect_compression_magic(b"") == CompressionKind.None
+    assert detect_compression_magic(b"\x1f") == CompressionKind.None
+    assert detect_compression_magic(b"\xfd7zXZ") == CompressionKind.None
+    assert detect_compression_magic(b"plain text tar") == CompressionKind.None
+}
+
+// --- Digest Tests ---
+
+test "parse_digest valid and invalid cases" {
+    let empty_sha256 = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let d256 = (try parse_digest(empty_sha256)).ok()
+    assert d256 is .Some(_)
+    if d256 is .Some(sp) {
+        assert sp.alg == DigestAlg.Sha256
+        assert sp.hex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert sp.raw == empty_sha256
+    }
+
+    let empty_sha512 = "sha512:cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    let d512 = (try parse_digest(empty_sha512)).ok()
+    assert d512 is .Some(_)
+    if d512 is .Some(sp) {
+        assert sp.alg == DigestAlg.Sha512
+        assert sp.hex.len() == 128u64
+        assert sp.raw == empty_sha512
+    }
+
+    // Reject uppercase, wrong length, unsupported algorithm, missing colon
+    assert (try parse_digest("sha256:E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855")).is_err()
+    assert (try parse_digest("sha256:deadbeef")).is_err()
+    assert (try parse_digest("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8550")).is_err()
+    assert (try parse_digest("sha512:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")).is_err()
+    assert (try parse_digest("md5:d41d8cd98f00b204e9800998ecf8427e")).is_err()
+    assert (try parse_digest("")).is_err()
+    assert (try parse_digest("sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")).is_err()
+}
+
+test "StreamDigest streaming chunked sha256 and sha512 vectors" {
+    // Empty vector
+    assert sha256_digest_str(b"") == "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    // "abc" NIST FIPS 180-4 test vectors streamed 1 byte at a time
+    let h256 = StreamDigest.new(DigestAlg.Sha256)
+    h256.update(b"a")
+    h256.update(b"")
+    h256.update(b"b")
+    h256.update(b"c")
+    assert StreamDigest.finish_digest_str(move h256)
+        == "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let h512 = StreamDigest.new(DigestAlg.Sha512)
+    h512.update(b"a")
+    h512.update(b"bc")
+    assert StreamDigest.finish_digest_str(move h512)
+        == "sha512:ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+
+    // Larger multi-block chunked digest equals one-shot sha256_digest_str
+    let msg_b = std.bytes.Bytes.new()
+    for i in 0u64..500u64 {
+        msg_b.push_byte((i & 0xffu64).to_u8())
+    }
+    let msg: [u8] = msg_b.view_of()
+    let streamed = StreamDigest.new(DigestAlg.Sha256)
+    let pos: u64 = 0u64
+    while pos < msg.len {
+        let end = if msg.len - pos < 17u64 { msg.len } else { pos + 17u64 }
+        streamed.update(msg[pos..end])
+        pos = end
+    }
+    assert StreamDigest.finish_digest_str(move streamed) == sha256_digest_str(msg)
+}
+
+// --- Platform & Media Type Tests ---
+
+test "Platform parsing formatting matching and runtime checks" {
+    assert Platform.empty().is_empty()
+    assert Platform.empty().format() == ""
+
+    let p1 = Platform { os: "linux", arch: "amd64", variant: "", os_version: "" }
+    assert p1.format() == "linux/amd64"
+    assert is_runtime_platform(p1)
+
+    let p2 = Platform { os: "linux", arch: "arm", variant: "v7", os_version: "" }
+    assert p2.format() == "linux/arm/v7"
+    assert is_runtime_platform(p2)
+
+    let p3 = Platform { os: "windows", arch: "amd64", variant: "", os_version: "10.0.17763" }
+    assert p3.format() == "windows/amd64:10.0.17763"
+
+    let unk = Platform { os: "unknown", arch: "unknown", variant: "", os_version: "" }
+    assert !is_runtime_platform(unk)
+    assert !is_runtime_platform(Platform.empty())
+
+    // parse_platform_filter
+    let f1 = (try parse_platform_filter("linux/amd64")).ok()
+    assert f1 == .Some(Platform { os: "linux", arch: "amd64", variant: "", os_version: "" })
+    let f2 = (try parse_platform_filter("linux/arm/v7")).ok()
+    assert f2 == .Some(Platform { os: "linux", arch: "arm", variant: "v7", os_version: "" })
+    assert (try parse_platform_filter("")).is_err()
+    assert (try parse_platform_filter("linux")).is_err()
+    assert (try parse_platform_filter("linux/")).is_err()
+    assert (try parse_platform_filter("/amd64")).is_err()
+    assert (try parse_platform_filter("linux//v7")).is_err()
+    assert (try parse_platform_filter("linux/arm/v7/extra")).is_err()
+
+    // platform_matches
+    let empty_filters: Vec<Platform> = Vec.new<Platform>()
+    assert platform_matches(empty_filters, p1)
+
+    let filters: Vec<Platform> = Vec.new<Platform>()
+    filters.push(Platform { os: "linux", arch: "arm", variant: "", os_version: "" })
+    // Empty os & "unknown" os always match (attestations)
+    assert platform_matches(filters, Platform.empty())
+    assert platform_matches(filters, unk)
+    // 2-part filter matches any variant
+    assert platform_matches(filters, p2)
+    assert !platform_matches(filters, p1)
+
+    let var_filters: Vec<Platform> = Vec.new<Platform>()
+    var_filters.push(Platform { os: "linux", arch: "arm", variant: "v7", os_version: "" })
+    assert platform_matches(var_filters, p2)
+    assert !platform_matches(var_filters, Platform { os: "linux", arch: "arm", variant: "v6", os_version: "" })
+    assert !platform_matches(var_filters, Platform { os: "linux", arch: "arm", variant: "", os_version: "" })
+}
+
+test "media type classifiers match Go container rules" {
+    // Exact 9 layer media types
+    assert is_layer_media_type("application/vnd.docker.image.rootfs.diff.tar.gzip")
+    assert is_layer_media_type("application/vnd.docker.image.rootfs.diff.tar")
+    assert is_layer_media_type("application/vnd.docker.image.rootfs.foreign.diff.tar.gzip")
+    assert is_layer_media_type("application/vnd.oci.image.layer.v1.tar+gzip")
+    assert is_layer_media_type("application/vnd.oci.image.layer.v1.tar+zstd")
+    assert is_layer_media_type("application/vnd.oci.image.layer.v1.tar")
+    assert is_layer_media_type("application/vnd.oci.image.layer.nondistributable.v1.tar+gzip")
+    assert is_layer_media_type("application/vnd.oci.image.layer.nondistributable.v1.tar")
+    assert is_layer_media_type("application/vnd.oci.image.layer.nondistributable.v1.tar+zstd")
+
+    assert !is_layer_media_type("application/vnd.in-toto+json")
+    assert !is_layer_media_type("application/vnd.oci.image.layer.v1.tar+gzip+encrypted")
+    assert is_encrypted_media_type("application/vnd.oci.image.layer.v1.tar+gzip+encrypted")
+    assert !is_encrypted_media_type("application/vnd.oci.image.layer.v1.tar+gzip")
+    assert is_json_media_type("application/json")
+    assert is_json_media_type("application/vnd.in-toto+json")
+    assert !is_json_media_type("application/octet-stream")
+}
+
+// --- OCI / Docker JSON Parsing & Attribution Tests ---
+
+test "validate_oci_layout accepts 1.0.0 and rejects invalid" {
+    assert (try validate_oci_layout(b"{\"imageLayoutVersion\":\"1.0.0\"}")).is_ok()
+    assert (try validate_oci_layout(b"  { \"extra\": 1, \"imageLayoutVersion\": \"1.0.0\" }  ")).is_ok()
+    assert (try validate_oci_layout(b"{\"imageLayoutVersion\":\"2.0.0\"}")).is_err()
+    assert (try validate_oci_layout(b"{}")).is_err()
+    assert (try validate_oci_layout(b"[]")).is_err()
+    assert (try validate_oci_layout(b"{\"imageLayoutVersion\":\"1.0.0\"} trailing")).is_err()
+}
+
+test "parse_manifest_or_index index manifest inline data and schema v1 rejection" {
+    let index_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000001\",\"size\":123,\"platform\":{\"os\":\"linux\",\"architecture\":\"arm\",\"variant\":\"v7\"},\"annotations\":{\"k\":\"v\"},\"data\":\"aGVsbG8=\"}]}"
+    let doc = (try parse_manifest_or_index(index_json)).ok()
+    assert doc is .Some(_)
+    if doc is .Some(m) {
+        match m {
+            .Index { descriptors } => {
+                assert descriptors.len() == 1u64
+                assert descriptors[0].size == 123i64
+                assert descriptors[0].has_size
+                assert descriptors[0].has_platform
+                assert descriptors[0].platform.format() == "linux/arm/v7"
+                assert descriptors[0].annotations.get_view("k") is .Some("v")
+                assert descriptors[0].inline_data is .Some(_)
+                if descriptors[0].inline_data is .Some(bs) {
+                    assert std.text.from_utf8_lossy(bs.view_of()) == "hello"
+                }
+            },
+            .Image { .. } => assert false,
+        }
+    }
+
+    let img_json = "{\"schemaVersion\":2,\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"sha256:aaa\",\"size\":42},\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"sha256:bbb\",\"size\":99}],\"annotations\":{\"org.opencontainers.image.source\":\"https://example.test/repo\"}}"
+    let img_doc = (try parse_manifest_or_index(img_json)).ok()
+    assert img_doc is .Some(_)
+    if img_doc is .Some(m) {
+        match m {
+            .Image { config, layers, annotations } => {
+                assert config.digest == "sha256:aaa"
+                assert config.size == 42i64
+                assert layers.len() == 1u64
+                assert layers[0].digest == "sha256:bbb"
+                assert annotations.get_view("org.opencontainers.image.source") is .Some("https://example.test/repo")
+            },
+            .Index { .. } => assert false,
+        }
+    }
+
+    // Schema v1 rejected
+    assert (try parse_manifest_or_index(b"{\"schemaVersion\":1,\"fsLayers\":[]}")).is_err()
+    // Invalid base64 in descriptor data rejected
+    assert (try parse_manifest_or_index(b"{\"schemaVersion\":2,\"manifests\":[{\"data\":\"!!!not-b64!!!\"}]}")).is_err()
+}
+
+test "parse_image_config strips history preserves fields and extracts diff_ids" {
+    let raw = "{\"os\":\"linux\",\"architecture\":\"amd64\",\"variant\":\"v1\",\"author\":\"Jane\",\"config\":{\"Env\":[\"A=1\"],\"Labels\":{\"org.opencontainers.image.revision\":\"rev123\"}},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:111\",\"sha256:222\"]},\"history\":[{\"created_by\":\"RUN echo secret\"},{\"created_by\":\"ENV X=1\",\"empty_layer\":true}],\"custom\":{\"z\":1}}"
+    let res = (try parse_image_config(raw)).ok()
+    assert res is .Some(_)
+    if res is .Some(cfg) {
+        assert cfg.os == "linux"
+        assert cfg.arch == "amd64"
+        assert cfg.variant == "v1"
+        assert cfg.author == "Jane"
+        assert cfg.labels.get_view("org.opencontainers.image.revision") is .Some("rev123")
+        assert cfg.diff_ids.len() == 2u64
+        assert cfg.diff_ids[0] == "sha256:111"
+        assert cfg.diff_ids[1] == "sha256:222"
+        assert cfg.history.len() == 2u64
+        assert !cfg.history[0].empty_layer
+        assert std.text.from_utf8_lossy(cfg.history[0].raw_json.view_of()) == "{\"created_by\":\"RUN echo secret\"}"
+        assert cfg.history[1].empty_layer
+        assert std.text.from_utf8_lossy(cfg.history[1].raw_json.view_of()) == "{\"created_by\":\"ENV X=1\",\"empty_layer\":true}"
+
+        let stripped_s = std.text.from_utf8_lossy(cfg.stripped_config_json.view_of())
+        assert is_valid_json(cfg.stripped_config_json.view_of())
+        assert !stripped_s.contains("\"history\"")
+        assert stripped_s.contains("\"custom\":{\"z\":1}")
+        // Sorted top-level keys: architecture, author, config, custom, os, rootfs, variant
+        assert stripped_s.starts_with("{\"architecture\":\"amd64\",\"author\":\"Jane\",\"config\":")
+    }
+}
+
+test "parse_docker_save_manifest and format_repo_tags_json" {
+    let raw = "[{\"Config\":\"cfg.json\",\"RepoTags\":[\"app:v1\",\"app:latest\"],\"Layers\":[\"l1/layer.tar\",\"l2/layer.tar\"]}]"
+    let entries = (try parse_docker_save_manifest(raw)).ok()
+    assert entries is .Some(_)
+    if entries is .Some(es) {
+        assert es.len() == 1u64
+        assert es[0].config == "cfg.json"
+        assert es[0].repo_tags.len() == 2u64
+        assert es[0].repo_tags[0] == "app:v1"
+        assert es[0].layers.len() == 2u64
+        assert es[0].layers[1] == "l2/layer.tar"
+        assert format_repo_tags_json(es[0].repo_tags) == "[\"app:v1\",\"app:latest\"]"
+    }
+    assert (try parse_docker_save_manifest(b"[]")).is_err()
+    assert (try parse_docker_save_manifest(b"{}")).is_err()
+}
+
+test "extract_attribution precedence trim and 4096 byte cap" {
+    // 1. Label overrides manifest annotation
+    let cfg1 = (try parse_image_config(b"{\"author\":\" Author \",\"config\":{\"Labels\":{\"org.opencontainers.image.authors\":\" LabelTeam \",\"org.opencontainers.image.source\":\" https://label.test \",\"org.opencontainers.image.revision\":\" rev-label \"}}}")).ok()
+    let ann1: Map<str, str> = Map.new<str, str>()
+    ann1.insert("org.opencontainers.image.authors", "AnnTeam")
+    ann1.insert("org.opencontainers.image.source", "https://ann.test")
+    ann1.insert("org.opencontainers.image.revision", "rev-ann")
+    if cfg1 is .Some(c) {
+        let a = extract_attribution(c, ann1)
+        assert a.authors == "LabelTeam"
+        assert a.source_url == "https://label.test"
+        assert a.revision == "rev-label"
+    }
+
+    // 2. Manifest annotation fallback
+    let cfg2 = (try parse_image_config(b"{\"author\":\"Author\",\"config\":{\"Labels\":{\"maintainer\":\"Legacy\"}}}")).ok()
+    let ann2: Map<str, str> = Map.new<str, str>()
+    ann2.insert("org.opencontainers.image.authors", "  ManifestTeam\t")
+    if cfg2 is .Some(c) {
+        let a = extract_attribution(c, ann2)
+        assert a.authors == "ManifestTeam"
+    }
+
+    // 3. Legacy maintainer label fallback
+    let empty_ann: Map<str, str> = Map.new<str, str>()
+    let cfg3 = (try parse_image_config(b"{\"author\":\"Author\",\"config\":{\"Labels\":{\"maintainer\":\" Legacy \"}}}")).ok()
+    if cfg3 is .Some(c) {
+        let a = extract_attribution(c, empty_ann)
+        assert a.authors == "Legacy"
+    }
+
+    // 4. Config author fallback
+    let cfg4 = (try parse_image_config(b"{\"author\":\" TopAuthor \"}")).ok()
+    if cfg4 is .Some(c) {
+        let a = extract_attribution(c, empty_ann)
+        assert a.authors == "TopAuthor"
+    }
+
+    // 5. 4096 byte cap (4096 allowed, 4097 dropped)
+    let ok_buf = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0u64..4096u64 { ok_buf.push_byte('a') }
+    let ok_str = std.bytes.Bytes.into_str(move ok_buf) ?? ""
+    let cfg_ok = ImageConfig {
+        os: "",
+        arch: "",
+        variant: "",
+        author: ok_str.clone(),
+        labels: Map.new<str, str>(),
+        diff_ids: Vec.new<str>(),
+        history: Vec.new<HistoryEntry>(),
+        stripped_config_json: Vec.new<u8>(),
+    }
+    assert extract_attribution(cfg_ok, empty_ann).authors.len() == 4096u64
+
+    let big_buf = std.bytes.Bytes.with_capacity(4097u64)
+    for _ in 0u64..4097u64 { big_buf.push_byte('a') }
+    let big_str = std.bytes.Bytes.into_str(move big_buf) ?? ""
+    let cfg_big = ImageConfig {
+        os: "",
+        arch: "",
+        variant: "",
+        author: move big_str,
+        labels: Map.new<str, str>(),
+        diff_ids: Vec.new<str>(),
+        history: Vec.new<HistoryEntry>(),
+        stripped_config_json: Vec.new<u8>(),
+    }
+    assert extract_attribution(cfg_big, empty_ann).authors == ""
+}
+
+// --- Metadata JSON Validator & RFC-6901 Pointer Decoder Tests ---
+
+test "is_valid_json and json_has_backslash" {
+    assert json_has_backslash(b"{\"a\":\"x\\ny\"}")
+    assert !json_has_backslash(b"{\"a\":\"xy\"}")
+
+    assert is_valid_json(b"{}")
+    assert is_valid_json(b"[]")
+    assert is_valid_json(b"\"\\uD83D\\uDE00\"")
+    assert is_valid_json(b"\"\\uD800\"")
+    assert is_valid_json(b"-0.123e+4")
+
+    assert !is_valid_json(b"")
+    assert !is_valid_json(b"   ")
+    assert !is_valid_json(b"{} trailing")
+    assert !is_valid_json(b"01")
+    assert !is_valid_json(b"-01")
+    assert !is_valid_json(b"1.")
+    assert !is_valid_json(b"1e")
+    assert !is_valid_json(b"{\"a\":1,}")
+    assert !is_valid_json(b"[1,]")
+    assert !is_valid_json(b"\"raw\nnewline\"")
+    assert !is_valid_json(b"\"\\u123\"")
+    assert !is_valid_json(b"\"\\x41\"")
+}
+
+test "decode_json_pointers matches Go metadata_test byte for byte" {
+    // Exact cases from Go sources/container/metadata_test.go
+    let r1 = (try decode_json_pointers(
+        b"{\"z\":\"first\\nline\",\"a/b~\":[true,null,1.23e+4,{\"\":\"\\u0074oken\"}]}",
+        MAX_METADATA_BYTES,
+    )).ok()
+    assert r1 is .Some(_)
+    if r1 is .Some(bs) {
+        assert std.text.from_utf8_lossy(bs.view_of())
+            == "/z=first\nline\n/a~1b~0/0=true\n/a~1b~0/1=\n/a~1b~0/2=1.23e+4\n/a~1b~0/3/=token\n"
+    }
+
+    // Duplicate keys preserved in document order
+    let r2 = (try decode_json_pointers(
+        b"{\"key\":\"first\\u002dsecret\",\"key\":\"second\\u002dsecret\"}",
+        MAX_METADATA_BYTES,
+    )).ok()
+    assert r2 is .Some(_)
+    if r2 is .Some(bs) {
+        assert std.text.from_utf8_lossy(bs.view_of())
+            == "/key=first-secret\n/key=second-secret\n"
+    }
+
+    // Empty object and array emit nothing
+    let r3 = (try decode_json_pointers(
+        b"{\"object\":{},\"array\":[],\"text\":\"\"}",
+        MAX_METADATA_BYTES,
+    )).ok()
+    assert r3 is .Some(_)
+    if r3 is .Some(bs) {
+        assert std.text.from_utf8_lossy(bs.view_of()) == "/text=\n"
+    }
+
+    // Top-level scalar
+    let r4 = (try decode_json_pointers(b"\"\\u0074oken\"", MAX_METADATA_BYTES)).ok()
+    assert r4 is .Some(_)
+    if r4 is .Some(bs) {
+        assert std.text.from_utf8_lossy(bs.view_of()) == "=token\n"
+    }
+
+    // Unicode surrogate pair (\uD83D\uDE00 -> U+1F600 F0 9F 98 80) and lone surrogates (-> U+FFFD EF BF BD)
+    let r5 = (try decode_json_pointers(
+        b"{\"emoji\":\"\\uD83D\\uDE00\",\"hi\":\"\\uD800x\",\"lo\":\"\\uDC00\"}",
+        MAX_METADATA_BYTES,
+    )).ok()
+    assert r5 is .Some(_)
+    if r5 is .Some(bs) {
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("/emoji=")
+        expected.push_bytes(b"\xf0\x9f\x98\x80\n")
+        expected.push_str("/hi=")
+        expected.push_bytes(b"\xef\xbf\xbdx\n")
+        expected.push_str("/lo=")
+        expected.push_bytes(b"\xef\xbf\xbd\n")
+        assert bs.view_of() == expected.view_of()
+    }
+
+    // Max output cap enforced strictly
+    assert (try decode_json_pointers(b"{\"a\":\"12345\"}", 9u64)).is_ok() // "/a=12345\n" is 9 bytes
+    assert (try decode_json_pointers(b"{\"a\":\"12345\"}", 8u64)).is_err()
+
+    // Invalid JSON rejected
+    assert (try decode_json_pointers(b"{\"a\":1} junk", MAX_METADATA_BYTES)).is_err()
+    assert (try decode_json_pointers(b"{\"a\":01}", MAX_METADATA_BYTES)).is_err()
+}
+
+test "encode_layer_entry_metadata_json omits empty fields and sorts keys" {
+    let empty_pax: Map<str, str> = Map.new<str, str>()
+    let minimal = encode_layer_entry_metadata_json("etc/app.env", "", "", "", empty_pax)
+    assert std.text.from_utf8_lossy(minimal.view_of()) == "{\"name\":\"etc/app.env\"}"
+
+    let pax: Map<str, str> = Map.new<str, str>()
+    pax.insert("z.key", "zval")
+    pax.insert("a.key", "aval")
+    pax.insert("SCHILY.xattr.user.token", "xattr-secret")
+    let full = encode_layer_entry_metadata_json("link", "target", "root", "wheel", pax)
+    assert std.text.from_utf8_lossy(full.view_of())
+        == "{\"gname\":\"wheel\",\"linkname\":\"target\",\"name\":\"link\",\"pax\":{\"SCHILY.xattr.user.token\":\"xattr-secret\",\"a.key\":\"aval\",\"z.key\":\"zval\"},\"uname\":\"root\"}"
+}
+
+// --- Path, Whiteout, Alias & Overlay Tests ---
+
+test "normalize_layer_path and normalize_outer_archive_path" {
+    assert (try normalize_layer_path("app.env")).ok() == .Some("/app.env")
+    assert (try normalize_layer_path("./")).ok() == .Some("/")
+    assert (try normalize_layer_path("")).ok() == .Some("/")
+    assert (try normalize_layer_path("a//b/")).ok() == .Some("/a/b")
+    assert (try normalize_layer_path("/etc/secret")).ok() == .Some("/etc/secret")
+    assert (try normalize_layer_path("a/../b")).is_err()
+    assert (try normalize_layer_path("..")).is_err()
+    assert (try normalize_layer_path("a\x00b")).is_err()
+
+    assert (try normalize_outer_archive_path("manifest.json")).ok() == .Some("manifest.json")
+    assert (try normalize_outer_archive_path("./blobs/sha256/abc")).ok() == .Some("blobs/sha256/abc")
+    assert (try normalize_outer_archive_path("a//b/")).ok() == .Some("a/b")
+    assert (try normalize_outer_archive_path("/etc/passwd")).is_err()
+    assert (try normalize_outer_archive_path("a\\b")).is_err()
+    assert (try normalize_outer_archive_path("C:/outside")).is_err()
+    assert (try normalize_outer_archive_path("../physical.tar")).is_err()
+    assert (try normalize_outer_archive_path("a/../b")).is_err()
+    assert (try normalize_outer_archive_path("a\x00b")).is_err()
+}
+
+test "parse_whiteout validates OCI rules" {
+    assert (try parse_whiteout("normal.txt", '0', 100u64)).ok() == .Some(WhiteoutKind.None)
+    assert (try parse_whiteout(".wh.token", '0', 0u64)).ok() == .Some(WhiteoutKind.Delete { target_name: "token" })
+    assert (try parse_whiteout(".wh.token", 0u8, 0u64)).ok() == .Some(WhiteoutKind.Delete { target_name: "token" })
+    assert (try parse_whiteout(".wh..wh..opq", '0', 0u64)).ok() == .Some(WhiteoutKind.Opaque)
+
+    // Invalid whiteouts
+    assert (try parse_whiteout(".wh.", '0', 0u64)).is_err()
+    assert (try parse_whiteout(".wh..", '0', 0u64)).is_err()
+    assert (try parse_whiteout(".wh...", '0', 0u64)).is_err()
+    assert (try parse_whiteout(".wh.token", '0', 1u64)).is_err()
+    assert (try parse_whiteout(".wh.token", '2', 0u64)).is_err()
+    assert (try parse_whiteout(".wh.token", '5', 0u64)).is_err()
+    assert (try parse_whiteout(".wh..wh..opq", '5', 0u64)).is_err()
+}
+
+test "resolve_layer_alias chains depth 32 limit and cycles" {
+    // Chain of exactly 32 hops succeeds; 33 fails.
+    let aliases32: Map<str, str> = Map.new<str, str>()
+    let target: str = "physical.tar"
+    for i in 0u64..32u64 {
+        let name = "${i}/layer.tar"
+        aliases32.insert(name.clone(), move target)
+        target = move name
+    }
+    assert (try resolve_layer_alias(aliases32, target)).ok() == .Some("physical.tar")
+
+    aliases32.insert("32/layer.tar", target.clone())
+    assert (try resolve_layer_alias(aliases32, "32/layer.tar")).is_err()
+
+    // Self-cycle and 2-cycle fail
+    let cyc: Map<str, str> = Map.new<str, str>()
+    cyc.insert("a/layer.tar", "b/layer.tar")
+    cyc.insert("b/layer.tar", "a/layer.tar")
+    assert (try resolve_layer_alias(cyc, "a/layer.tar")).is_err()
+
+    // Unaliased path returns unchanged
+    assert (try resolve_layer_alias(cyc, "direct.tar")).ok() == .Some("direct.tar")
+}
+
+test "OverlayState historical hiding opaque dir same-layer delete unknown and budget" {
+    // Reverse layer walk (layer 2 -> layer 1 -> layer 0) matching Go safety_test.go
+    let st = OverlayState.new(false)
+
+    // Layer 2: adds /token, deletes /dir, marks /opaque as opaque
+    let p2 = LayerPending.new("L2", 2u64)
+    p2.record("/token", '0', WhiteoutKind.None)
+    p2.record("/.wh.dir", '0', WhiteoutKind.Delete { target_name: "dir" })
+    p2.record("/opaque/.wh..wh..opq", '0', WhiteoutKind.Opaque)
+    p2.record("/opaque/new", '0', WhiteoutKind.None)
+    st.merge(p2)
+
+    // Layer 1 sees /dir/child deleted by L2, /opaque/old deleted by L2, /opaque itself visible!
+    let (s1, l1) = st.lookup("/dir/child")
+    assert s1 == "deleted" && l1 == "L2"
+    let (so, lo) = st.lookup("/opaque/old")
+    assert so == "deleted" && lo == "L2"
+    let (sd, ld) = st.lookup("/opaque")
+    assert sd == "visible" && ld == ""
+
+    // Layer 1 deletes /token and overwrites /dir/child
+    let p1 = LayerPending.new("L1", 1u64)
+    p1.record("/.wh.token", '0', WhiteoutKind.Delete { target_name: "token" })
+    p1.record("/dir/child", '0', WhiteoutKind.None)
+    st.merge(p1)
+
+    // Layer 0 sees earliest hiding layer (L1, NOT L2!)
+    let (st0, lt0) = st.lookup("/token")
+    assert st0 == "deleted" && lt0 == "L1"
+    let (sc0, lc0) = st.lookup("/dir/child")
+    assert sc0 == "overwritten" && lc0 == "L1"
+
+    // Same-layer delete beats same-layer overwrite regardless of order
+    let st_same = OverlayState.new(false)
+    let ps = LayerPending.new("LS", 1u64)
+    ps.record("/dup", '0', WhiteoutKind.None)
+    ps.record("/.wh.dup", '0', WhiteoutKind.Delete { target_name: "dup" })
+    ps.record("/.wh.dup2", '0', WhiteoutKind.Delete { target_name: "dup2" })
+    ps.record("/dup2", '0', WhiteoutKind.None)
+    st_same.merge(ps)
+    let (sd1, _) = st_same.lookup("/dup")
+    let (sd2, _) = st_same.lookup("/dup2")
+    assert sd1 == "deleted" && sd2 == "deleted"
+
+    // Unknown mode (Windows / layer failure)
+    st.mark_unknown()
+    let (su, lu) = st.lookup("/token")
+    assert su == "unknown" && lu == ""
+
+    // Entry count & 64 MiB path byte budget
+    let bud = OverlayState.new(false)
+    bud.entries_seen = MAX_ARCHIVE_ENTRIES - 1u64
+    assert (try bud.charge_entry("/ok")).is_ok()
+    assert (try bud.charge_entry("/overflow")).is_err()
+
+    let bud2 = OverlayState.new(false)
+    bud2.path_bytes_seen = MAX_LAYER_PATH_BYTES - 2u64
+    assert (try bud2.charge_entry("/a")).is_ok()
+    assert (try bud2.charge_entry("/b")).is_err()
+}
+
+// --- StreamTar Tests ---
+
+test "StreamTar arbitrary 17-byte chunks USTAR prefix GNU L/K PAX x and global g" {
+    let arc = std.bytes.Bytes.new()
+
+    // 1. Global PAX header 'g'
+    let gpax_body = format_pax_record("comment", "global-secret")
+    let ghdr = make_ustar_header("pax_global_header", "", "", "", "", 'g', gpax_body.len(), false, false)
+    append_tar_entry(mut arc, ghdr.view_of(), gpax_body)
+
+    // 2. USTAR prefix entry preserving leading "./" (NO stripping!)
+    let body1 = b"hello from prefix"
+    let h1 = make_ustar_header("secret.env", "./app/sub", "", "alice", "staff", 0u8, body1.len, false, false)
+    append_tar_entry(mut arc, h1.view_of(), body1)
+
+    // 3. GNU 'L' LongName + 'K' LongLink symlink
+    let long_name = "very/long/gnu/path/exceeding/standard/ustar/limit/secret_link.txt\x00"
+    let long_link = "target/secret/destination/path\x00"
+    let hl = make_ustar_header("././@LongLink", "", "", "", "", 'L', long_name.len(), true, false)
+    append_tar_entry(mut arc, hl.view_of(), long_name)
+    let hk = make_ustar_header("././@LongLink", "", "", "", "", 'K', long_link.len(), true, false)
+    append_tar_entry(mut arc, hk.view_of(), long_link)
+    let hsym = make_ustar_header("short", "", "shortlink", "bob", "wheel", '2', 0u64, true, false)
+    append_tar_entry(mut arc, hsym.view_of(), b"")
+
+    // 4. Local PAX 'x' overriding global comment + path + xattr
+    let lpax_b = std.bytes.Bytes.new()
+    lpax_b.push_str(format_pax_record("path", "./pax/overridden.txt"))
+    lpax_b.push_str(format_pax_record("comment", "local-override"))
+    lpax_b.push_str(format_pax_record("SCHILY.xattr.user.token", "xattr-val"))
+    let lpax = lpax_b.view_of()
+    let hx = make_ustar_header("PaxHeaders/file", "", "", "", "", 'x', lpax.len, false, false)
+    append_tar_entry(mut arc, hx.view_of(), lpax)
+    let body4 = b"pax-content"
+    let h4 = make_ustar_header("ignored", "", "", "", "", '0', body4.len, false, false)
+    append_tar_entry(mut arc, h4.view_of(), body4)
+
+    append_tar_eof(mut arc)
+
+    let entries = (try drain_tar_chunked(arc.view_of(), 17u64, MAX_LAYER_TAIL_BYTES)).ok()
+    assert entries is .Some(_)
+    if entries is .Some(es) {
+        assert es.len() == 4u64
+
+        // Entry 0: global PAX header emitted
+        assert es[0].header.typeflag == 'g'
+        assert es[0].header.name == "pax_global_header"
+        assert es[0].header.pax.get_view("comment") is .Some("global-secret")
+
+        // Entry 1: USTAR prefix + TypeRegA -> '0' + inherited global PAX
+        assert es[1].header.typeflag == '0'
+        assert es[1].header.name == "./app/sub/secret.env"
+        assert es[1].header.uname == "alice"
+        assert es[1].header.gname == "staff"
+        assert es[1].header.pax.get_view("comment") is .Some("global-secret")
+        assert std.text.from_utf8_lossy(es[1].body.view_of()) == "hello from prefix"
+
+        // Entry 2: GNU L/K symlink
+        assert es[2].header.typeflag == '2'
+        assert es[2].header.name == "very/long/gnu/path/exceeding/standard/ustar/limit/secret_link.txt"
+        assert es[2].header.linkname == "target/secret/destination/path"
+
+        // Entry 3: local PAX overrides global
+        assert es[3].header.name == "./pax/overridden.txt"
+        assert es[3].header.pax.get_view("comment") is .Some("local-override")
+        assert es[3].header.pax.get_view("SCHILY.xattr.user.token") is .Some("xattr-val")
+        assert std.text.from_utf8_lossy(es[3].body.view_of()) == "pax-content"
+    }
+}
+
+test "StreamTar GNU old sparse S and PAX 1.0 sparse" {
+    // 1. GNU old sparse 'S' matching Go safety_test.go: 32 zero hole + "SPARSE_SECRET"
+    let secret = b"SPARSE_SECRET"
+    let ghdr_v = make_ustar_header("sparse_gnu", "", "", "", "", 'S', secret.len, true, false)
+    let ghdr_m = ghdr_v.view_of_mut()
+    write_octal_field(mut ghdr_m, 386u64, 12u64, 32u64)
+    write_octal_field(mut ghdr_m, 398u64, 12u64, secret.len)
+    write_octal_field(mut ghdr_m, 483u64, 12u64, 32u64 + secret.len)
+    finalize_tar_checksum(mut ghdr_m)
+
+    let arc = std.bytes.Bytes.new()
+    append_tar_entry(mut arc, ghdr_v.view_of(), secret)
+
+    // 2. PAX 1.0 sparse: hole(10) + "AB" + hole(5) + "CD" + hole(3) = logical size 22
+    let pax10_map_b = std.bytes.Bytes.zeroed(512u64)
+    let pax10_map_v = std.bytes.Bytes.into_vec(move pax10_map_b)
+    let map_text = b"2\n10\n2\n17\n2\n"
+    let map_m = pax10_map_v.view_of_mut()
+    for i in 0u64..map_text.len {
+        map_m[i] = map_text[i]
+    }
+    let pax10_phys = std.bytes.Bytes.new()
+    pax10_phys.push_bytes(pax10_map_v.view_of())
+    pax10_phys.push_bytes(b"ABCD")
+
+    let px_b = std.bytes.Bytes.new()
+    px_b.push_str(format_pax_record("GNU.sparse.major", "1"))
+    px_b.push_str(format_pax_record("GNU.sparse.minor", "0"))
+    px_b.push_str(format_pax_record("GNU.sparse.name", "sparse_pax10"))
+    px_b.push_str(format_pax_record("GNU.sparse.realsize", "22"))
+    let hx = make_ustar_header("PaxHeaders/sp", "", "", "", "", 'x', px_b.len(), false, false)
+    append_tar_entry(mut arc, hx.view_of(), px_b.view_of())
+    let hsp = make_ustar_header("GNUSparseFile.0/sp", "", "", "", "", '0', pax10_phys.len(), false, false)
+    append_tar_entry(mut arc, hsp.view_of(), pax10_phys.view_of())
+
+    append_tar_eof(mut arc)
+
+    let entries = (try drain_tar_chunked(arc.view_of(), 13u64, MAX_LAYER_TAIL_BYTES)).ok()
+    assert entries is .Some(_)
+    if entries is .Some(es) {
+        assert es.len() == 2u64
+
+        // Verify GNU sparse 'S'
+        assert es[0].header.typeflag == 'S'
+        assert es[0].header.name == "sparse_gnu"
+        assert es[0].header.size == 32u64 + secret.len
+        assert es[0].body.len() == 32u64 + secret.len
+        for i in 0u64..32u64 {
+            assert es[0].body[i] == 0u8
+        }
+        assert std.text.from_utf8_lossy(es[0].body.view_of()[32u64..32u64 + secret.len]) == "SPARSE_SECRET"
+
+        // Verify PAX 1.0 sparse
+        assert es[1].header.name == "sparse_pax10"
+        assert es[1].header.size == 22u64
+        assert es[1].body.len() == 22u64
+        for i in 0u64..10u64 { assert es[1].body[i] == 0u8 }
+        assert es[1].body[10u64] == 'A' && es[1].body[11u64] == 'B'
+        for i in 12u64..17u64 { assert es[1].body[i] == 0u8 }
+        assert es[1].body[17u64] == 'C' && es[1].body[18u64] == 'D'
+        for i in 19u64..22u64 { assert es[1].body[i] == 0u8 }
+    }
+}
+
+test "StreamTar base-256 size over 8 GiB and strict zero-tail enforcement" {
+    // 1. Base-256 size > 8 GiB (10,000,000,000 bytes)
+    let huge_size: u64 = 10_000_000_000u64
+    let h_huge = make_ustar_header("huge.bin", "", "", "", "", '0', huge_size, true, true)
+    let r_huge = StreamTar.new()
+    r_huge.push(h_huge.view_of())
+    let step = (try r_huge.next()).ok()
+    assert step is .Some(_)
+    if step is .Some(st) {
+        match st {
+            .Entry(hdr) => {
+                assert hdr.name == "huge.bin"
+                assert hdr.size == huge_size
+                assert r_huge.bytes_consumed() == 512u64
+            },
+            _ => assert false,
+        }
+    }
+
+    // 2. Nonzero tail after two zero EOF blocks MUST fail
+    let bad_tail = std.bytes.Bytes.new()
+    let h_ok = make_ustar_header("f.txt", "", "", "", "", '0', 2u64, false, false)
+    append_tar_entry(mut bad_tail, h_ok.view_of(), b"ok")
+    append_tar_eof(mut bad_tail)
+    bad_tail.push_str("{\"error\":\"export failed\"}")
+    assert (try drain_tar_chunked(bad_tail.view_of(), 19u64, MAX_LAYER_TAIL_BYTES)).is_err()
+
+    // 3. Valid zero tail exactly == 16 MiB succeeds; 16 MiB + 1 byte fails!
+    let zero_chunk_b = std.bytes.Bytes.zeroed(65_536u64)
+    let zero_chunk = zero_chunk_b.view_of()
+
+    // Exact 16 MiB (256 * 64 KiB)
+    let r_ok = StreamTar.new()
+    r_ok.set_max_tail_bytes(MAX_LAYER_TAIL_BYTES)
+    let eof_pair = std.bytes.Bytes.zeroed(1024u64)
+    r_ok.push(eof_pair.view_of())
+    let s0 = (try r_ok.next()).ok()
+    assert s0 is .Some(.NeedMore)
+    for _ in 0u64..256u64 {
+        r_ok.push(zero_chunk)
+        let st_i = (try r_ok.next()).ok()
+        assert st_i is .Some(.NeedMore)
+    }
+    r_ok.finish()
+    let s_end = (try r_ok.next()).ok()
+    assert s_end is .Some(.End)
+    assert r_ok.bytes_consumed() == 1024u64 + MAX_LAYER_TAIL_BYTES
+
+    // 16 MiB + 1 byte fails!
+    let r_over = StreamTar.new()
+    r_over.set_max_tail_bytes(MAX_LAYER_TAIL_BYTES)
+    r_over.push(eof_pair.view_of())
+    assert (try r_over.next()).is_ok()
+    for _ in 0u64..256u64 {
+        r_over.push(zero_chunk)
+        assert (try r_over.next()).is_ok()
+    }
+    r_over.push(b"\x00")
+    assert (try r_over.next()).is_err()
+}
+
+test "is_allowed_layer_typeflag matches Go content.go" {
+    assert is_allowed_layer_typeflag('0')
+    assert is_allowed_layer_typeflag(0u8)
+    assert is_allowed_layer_typeflag('S')
+    assert is_allowed_layer_typeflag('5')
+    assert is_allowed_layer_typeflag('1')
+    assert is_allowed_layer_typeflag('2')
+    assert is_allowed_layer_typeflag('3')
+    assert is_allowed_layer_typeflag('4')
+    assert is_allowed_layer_typeflag('6')
+    assert is_allowed_layer_typeflag('g')
+    assert !is_allowed_layer_typeflag('Z')
+    assert !is_allowed_layer_typeflag('7')
+    assert !is_allowed_layer_typeflag('x')
+}
+
+test "inline descriptor base64 empty null and multiline" {
+    let raw = "{\"schemaVersion\":2,\"manifests\":[{\"digest\":\"sha256:1\",\"data\":\"\"},{\"digest\":\"sha256:2\",\"data\":null},{\"digest\":\"sha256:3\",\"data\":\"aGVs\\r\\nbG8=\"}]}"
+    let doc = (try parse_manifest_or_index(raw)).ok()
+    assert doc is .Some(_)
+    if doc is .Some(m) {
+        match m {
+            .Index { descriptors } => {
+                assert descriptors.len() == 3u64
+                if descriptors[0].inline_data is .Some(b0) {
+                    assert b0.is_empty()
+                } else {
+                    assert false
+                }
+                assert descriptors[1].inline_data is .None
+                if descriptors[2].inline_data is .Some(b2) {
+                    assert std.text.from_utf8_lossy(b2.view_of()) == "hello"
+                } else {
+                    assert false
+                }
+            },
+            .Image { .. } => assert false,
+        }
+    }
+}
+
+test "decode_json_pointers lone high surrogate before valid pair" {
+    let r = (try decode_json_pointers(b"\"\\uD800\\uD83D\\uDE00\"", MAX_METADATA_BYTES)).ok()
+    assert r is .Some(_)
+    if r is .Some(bs) {
+        let want = std.bytes.Bytes.new()
+        want.push_byte('=')
+        want.push_bytes(b"\xef\xbf\xbd\xf0\x9f\x98\x80\n")
+        assert bs.view_of() == want.view_of()
+    }
+}
+
+test "StreamTar GNU extended sparse block and PAX 0.0 sparse" {
+    let arc = std.bytes.Bytes.new()
+
+    // 1. GNU old sparse 'S' with 5 data extents (4 in header + 1 in extension block, isExtended=1)
+    let ghdr_v = make_ustar_header("gnu_ext_sparse", "", "", "", "", 'S', 5u64, true, false)
+    let gm = ghdr_v.view_of_mut()
+    // 4 extents at offsets 2, 6, 10, 14 each len 1
+    write_octal_field(mut gm, 386u64, 12u64, 2u64)
+    write_octal_field(mut gm, 398u64, 12u64, 1u64)
+    write_octal_field(mut gm, 410u64, 12u64, 6u64)
+    write_octal_field(mut gm, 422u64, 12u64, 1u64)
+    write_octal_field(mut gm, 434u64, 12u64, 10u64)
+    write_octal_field(mut gm, 446u64, 12u64, 1u64)
+    write_octal_field(mut gm, 458u64, 12u64, 14u64)
+    write_octal_field(mut gm, 470u64, 12u64, 1u64)
+    gm[482u64] = 1u8 // isExtended = true
+    write_octal_field(mut gm, 483u64, 12u64, 20u64) // realSize = 20
+    finalize_tar_checksum(mut gm)
+
+    let ext_b = std.bytes.Bytes.zeroed(512u64)
+    let ext_v = std.bytes.Bytes.into_vec(move ext_b)
+    let em = ext_v.view_of_mut()
+    write_octal_field(mut em, 0u64, 12u64, 18u64)
+    write_octal_field(mut em, 12u64, 12u64, 1u64)
+
+    arc.push_bytes(ghdr_v.view_of())
+    arc.push_bytes(ext_v.view_of())
+    arc.push_bytes(b"ABCDE")
+    for _ in 0u64..507u64 { arc.push_byte(0u8) }
+
+    // 2. PAX 0.0 sparse (offset/numbytes pairs converted to GNU.sparse.map)
+    let px00 = std.bytes.Bytes.new()
+    px00.push_str(format_pax_record("GNU.sparse.major", "0"))
+    px00.push_str(format_pax_record("GNU.sparse.minor", "0"))
+    px00.push_str(format_pax_record("GNU.sparse.name", "pax00_sparse"))
+    px00.push_str(format_pax_record("GNU.sparse.size", "10"))
+    px00.push_str(format_pax_record("GNU.sparse.numblocks", "2"))
+    px00.push_str(format_pax_record("GNU.sparse.offset", "1"))
+    px00.push_str(format_pax_record("GNU.sparse.numbytes", "2"))
+    px00.push_str(format_pax_record("GNU.sparse.offset", "7"))
+    px00.push_str(format_pax_record("GNU.sparse.numbytes", "2"))
+    let hx00 = make_ustar_header("PaxHeaders/p00", "", "", "", "", 'x', px00.len(), false, false)
+    append_tar_entry(mut arc, hx00.view_of(), px00.view_of())
+    let h00 = make_ustar_header("placeholder", "", "", "", "", '0', 4u64, false, false)
+    append_tar_entry(mut arc, h00.view_of(), b"WXYZ")
+
+    append_tar_eof(mut arc)
+
+    let entries = (try drain_tar_chunked(arc.view_of(), 11u64, MAX_LAYER_TAIL_BYTES)).ok()
+    assert entries is .Some(_)
+    if entries is .Some(es) {
+        assert es.len() == 2u64
+        // GNU extended sparse
+        assert es[0].header.name == "gnu_ext_sparse"
+        assert es[0].header.size == 20u64
+        assert es[0].body.len() == 20u64
+        assert es[0].body[2u64] == 'A'
+        assert es[0].body[6u64] == 'B'
+        assert es[0].body[10u64] == 'C'
+        assert es[0].body[14u64] == 'D'
+        assert es[0].body[18u64] == 'E'
+        assert es[0].body[19u64] == 0u8
+
+        // PAX 0.0 sparse
+        assert es[1].header.name == "pax00_sparse"
+        assert es[1].header.size == 10u64
+        assert es[1].body.len() == 10u64
+        assert es[1].body[0u64] == 0u8
+        assert es[1].body[1u64] == 'W' && es[1].body[2u64] == 'X'
+        assert es[1].body[6u64] == 0u8
+        assert es[1].body[7u64] == 'Y' && es[1].body[8u64] == 'Z'
+        assert es[1].body[9u64] == 0u8
+    }
+}
+
+test "OverlayState global PAX header does not hide lower file" {
+    let st = OverlayState.new(false)
+    let p1 = LayerPending.new("L1", 1u64)
+    p1.record("/file", 'g', WhiteoutKind.None)
+    st.merge(p1)
+    let (s, l) = st.lookup("/file")
+    assert s == "visible" && l == ""
+}
+
+test "Go encoding/json HTML-escaping and compaction in config and layer metadata" {
+    let cfg_raw = b"{ \"author\": \"Team <a&b>\", \"history\": [{\"created_by\": \"RUN echo\"}], \"os\": \"linux\" }"
+    let parsed = (try parse_image_config(cfg_raw)).ok()
+    assert parsed is .Some(_)
+    if parsed is .Some(c) {
+        let stripped_s = (try std.text.from_utf8_slice(c.stripped_config_json.view_of())).ok() ?? ""
+        assert stripped_s == "{\"author\":\"Team \\u003ca\\u0026b\\u003e\",\"os\":\"linux\"}"
+        assert json_has_backslash(c.stripped_config_json.view_of())
+    }
+
+    let pax: Map<str, str> = Map.new<str, str>()
+    pax.insert("k", "x<y>&z")
+    let meta = encode_layer_entry_metadata_json("a<b>&c", "", "", "", pax)
+    let meta_s = (try std.text.from_utf8_slice(meta.view_of())).ok() ?? ""
+    assert meta_s == "{\"name\":\"a\\u003cb\\u003e\\u0026c\",\"pax\":{\"k\":\"x\\u003cy\\u003e\\u0026z\"}}"
+}

@@ -1,0 +1,7 @@
+namespace bloodleaks
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_with_args(std.os.args())
+    }
+}

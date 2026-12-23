@@ -1,0 +1,702 @@
+namespace bl_expr
+
+priv const CL100K_EXPECTED_RANKS: u64 = 100256u64
+priv const CL100K_TABLE_CAP: u64 = 262144u64
+priv const CL100K_TABLE_MASK: u64 = 262143u64
+priv const RANK_NONE: u32 = 4294967295u32
+
+priv const WORD_TABLE_CAP: u64 = 131072u64
+priv const WORD_TABLE_MASK: u64 = 131071u64
+
+priv const FNV_OFFSET_64: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const FNV_PRIME_64: u64 = 0x0000_0100_0000_01b3u64
+
+@derive(Copy)
+priv struct RankSlot {
+    priv off: u32,
+    priv len: u16,
+    priv hash16: u16,
+    priv rank: u32,
+}
+
+/// Exact OpenAI `cl100k_base` BPE token counter backed by a flat byte slab and
+/// open-addressed hash table (zero heap allocations per lookup).
+pub struct TokenCounter {
+    priv slab: buf<u8>,
+    priv slots: buf<RankSlot>,
+    priv mask: u64,
+    priv l_ranges: buf<regex.Chars>,
+    priv n_ranges: buf<regex.Chars>,
+    priv s_ranges: buf<regex.Chars>,
+}
+
+@derive(Copy)
+priv struct WordSlot {
+    priv off: u32,
+    priv len: u16,
+    priv hash16: u16,
+}
+
+/// Embedded English word dictionary matching Go Betterleaks' `internal/words`.
+pub struct WordDict {
+    priv slab: buf<u8>,
+    priv slots: buf<WordSlot>,
+    priv mask: u64,
+    priv min_word_len: u64,
+    priv max_word_len: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_hash64(h_in: u64) -> u64 {
+    let h: u64 = h_in
+    h = h ^ (h >> 33u64)
+    h = h * 0xff51_afd7_ed55_8ccdu64
+    h = h ^ (h >> 33u64)
+    h
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_slice_range(d: [u8], lo: u64, hi: u64) -> u64 {
+    let h: u64 = FNV_OFFSET_64
+    let i: u64 = lo
+    while i < hi {
+        h = (h ^ d[i].to_u64()) * FNV_PRIME_64
+        i = i + 1u64
+    }
+    mix_hash64(h)
+}
+
+@inline
+@overflow(wrap)
+priv fn slice_eq_range(a: [u8], a_lo: u64, b: [u8], b_lo: u64, n: u64) -> bool {
+    let i: u64 = 0u64
+    while i < n {
+        if a[a_lo + i] != b[b_lo + i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn slice_eq_folded(slab: [u8], s_lo: u64, hay: [u8], h_lo: u64, n: u64) -> bool {
+    let i: u64 = 0u64
+    while i < n {
+        if slab[s_lo + i] != std.text.ascii_lower(hay[h_lo + i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline
+priv fn b64_digit(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b - 65u8 }
+    if b >= 97u8 && b <= 122u8 { return (b - 97u8) + 26u8 }
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8) + 52u8 }
+    if b == 43u8 { return 62u8 }
+    if b == 47u8 { return 63u8 }
+    255u8
+}
+
+/// Decodes standard Base64 `src[lo..hi]` directly into `dst`, returning the number of bytes written.
+@overflow(wrap)
+priv fn decode_b64_into(src: [u8], lo: u64, hi: u64, mut dst: buf<u8>) -> u64 fails { ExprError } {
+    let n: u64 = hi - lo
+    if n == 0u64 || (n & 3u64) != 0u64 {
+        fail ExprError { msg: "invalid cl100k_base base64 length" }
+    }
+    let start_len: u64 = dst.len()
+    let i: u64 = lo
+    while i < hi {
+        let a: u8 = b64_digit(src[i])
+        let b: u8 = b64_digit(src[i + 1u64])
+        if a >= 64u8 || b >= 64u8 {
+            fail ExprError { msg: "invalid cl100k_base base64 character" }
+        }
+        dst.push((a << 2u8) | (b >> 4u8))
+        let c_raw: u8 = src[i + 2u64]
+        let d_raw: u8 = src[i + 3u64]
+        if c_raw == 61u8 {
+            if d_raw != 61u8 || i + 4u64 != hi {
+                fail ExprError { msg: "invalid cl100k_base base64 padding" }
+            }
+            break
+        }
+        let c: u8 = b64_digit(c_raw)
+        if c >= 64u8 {
+            fail ExprError { msg: "invalid cl100k_base base64 character" }
+        }
+        dst.push(((b & 15u8) << 4u8) | (c >> 2u8))
+        if d_raw == 61u8 {
+            if i + 4u64 != hi {
+                fail ExprError { msg: "invalid cl100k_base base64 padding" }
+            }
+            break
+        }
+        let d: u8 = b64_digit(d_raw)
+        if d >= 64u8 {
+            fail ExprError { msg: "invalid cl100k_base base64 character" }
+        }
+        dst.push(((c & 3u8) << 6u8) | d)
+        i = i + 4u64
+    }
+    dst.len() - start_len
+}
+
+priv fn parse_rank_u32(src: [u8], lo: u64, hi: u64) -> u32 fails { ExprError } {
+    if lo >= hi {
+        fail ExprError { msg: "empty cl100k_base rank" }
+    }
+    let val: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = src[i]
+        if b < 48u8 || b > 57u8 {
+            fail ExprError { msg: "invalid cl100k_base rank digit" }
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        if val > 4294967294u64 {
+            fail ExprError { msg: "cl100k_base rank overflow" }
+        }
+        i = i + 1u64
+    }
+    val.to_u32()
+}
+
+/// Loads the embedded OpenAI `cl100k_base` BPE rank table.
+@overflow(wrap)
+pub fn TokenCounter.load_embedded() -> TokenCounter fails { ExprError } {
+    let raw: Vec<u8> = try {
+        bl_assets.cl100k_tiktoken_bytes()?
+    } catch {
+        std.Malformed { .. } => fail ExprError { msg: "malformed embedded cl100k_base asset" },
+        _ => fail ExprError { msg: "failed to decompress cl100k_base asset" },
+    }
+    let data: [u8] = raw.view_of()
+    let slab: buf<u8> = std.buf.new<u8>()
+    slab.reserve(700000u64)
+    let empty_slot: RankSlot = RankSlot { off: 0u32, len: 0u16, hash16: 0u16, rank: RANK_NONE }
+    let slots: buf<RankSlot> = std.buf.filled<RankSlot>(CL100K_TABLE_CAP, empty_slot)
+    let mask: u64 = CL100K_TABLE_MASK
+
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let total: u64 = data.len
+    while pos < total {
+        let nl: u64 = std.bytes.find_byte(data, pos, total, 10u8)
+        let line_end: u64 = nl
+        if line_end > pos && data[line_end - 1u64] == 13u8 {
+            line_end = line_end - 1u64
+        }
+        let next_pos: u64 = if nl < total { nl + 1u64 } else { total }
+        if line_end == pos {
+            pos = next_pos
+            continue
+        }
+        let sep: u64 = std.bytes.find_byte(data, pos, line_end, 32u8)
+        if sep <= pos || sep >= line_end - 1u64 {
+            fail ExprError { msg: "malformed cl100k_base line" }
+        }
+        let tok_off: u64 = slab.len()
+        let tok_len: u64 = decode_b64_into(data, pos, sep, mut slab)?
+        if tok_len == 0u64 || tok_len > 65535u64 {
+            fail ExprError { msg: "invalid cl100k_base token length" }
+        }
+        let rank: u32 = parse_rank_u32(data, sep + 1u64, line_end)?
+        let slab_view: [u8] = slab.slice(0u64, slab.len())
+        let h: u64 = hash_slice_range(slab_view, tok_off, tok_off + tok_len)
+        let h16: u16 = ((h >> 48u64) & 65535u64).to_u16()
+        let idx: u64 = h & mask
+        loop {
+            let cur: RankSlot = slots.get(idx)
+            if cur.len == 0u16 {
+                slots.set(idx, RankSlot {
+                    off: tok_off.to_u32(),
+                    len: tok_len.to_u16(),
+                    hash16: h16,
+                    rank,
+                })
+                count = count + 1u64
+                break
+            }
+            if cur.len.to_u64() == tok_len && cur.hash16 == h16
+                && slice_eq_range(slab_view, cur.off.to_u64(), slab_view, tok_off, tok_len)
+            {
+                slots.set(idx, RankSlot { off: cur.off, len: cur.len, hash16: cur.hash16, rank })
+                break
+            }
+            idx = (idx + 1u64) & mask
+        }
+        pos = next_pos
+    }
+    if count != CL100K_EXPECTED_RANKS {
+        fail ExprError { msg: "unexpected cl100k_base rank count" }
+    }
+    let gc_table: buf<u64> = regex.ucd.decode_gc()
+    let gc_view: [u64] = gc_table.slice(0u64, gc_table.len())
+    let l_ranges: buf<regex.Chars> = regex.ucd.general_ranges_from(gc_view, regex.ucd.gc_mask("L"))
+    let n_ranges: buf<regex.Chars> = regex.ucd.general_ranges_from(gc_view, regex.ucd.gc_mask("N"))
+    let s_ranges: buf<regex.Chars> = regex.ucd.space_ranges()
+    TokenCounter { slab, slots, mask, l_ranges, n_ranges, s_ranges }
+}
+
+@inline
+@overflow(wrap)
+priv fn lookup_rank(c: TokenCounter, d: [u8], lo: u64, hi: u64) -> u32 {
+    let n: u64 = hi - lo
+    if n == 0u64 || n > 65535u64 { return RANK_NONE }
+    let h: u64 = hash_slice_range(d, lo, hi)
+    let h16: u16 = ((h >> 48u64) & 65535u64).to_u16()
+    let mask: u64 = c.mask
+    let slab_view: [u8] = c.slab.slice(0u64, c.slab.len())
+    let idx: u64 = h & mask
+    loop {
+        let cur: RankSlot = c.slots.get(idx)
+        if cur.len == 0u16 { return RANK_NONE }
+        if cur.len.to_u64() == n && cur.hash16 == h16
+            && slice_eq_range(slab_view, cur.off.to_u64(), d, lo, n)
+        {
+            return cur.rank
+        }
+        idx = (idx + 1u64) & mask
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn decode_utf8_at(d: [u8], pos: u64) -> (u64, u64) {
+    let b0: u64 = d[pos].to_u64()
+    if b0 < 128u64 { return (b0, 1u64) }
+    if (b0 & 0xE0u64) == 0xC0u64 && pos + 1u64 < d.len {
+        let cp: u64 = ((b0 & 0x1Fu64) << 6u64) | (d[pos + 1u64].to_u64() & 0x3Fu64)
+        return (cp, 2u64)
+    }
+    if (b0 & 0xF0u64) == 0xE0u64 && pos + 2u64 < d.len {
+        let cp: u64 = ((b0 & 0x0Fu64) << 12u64)
+            | ((d[pos + 1u64].to_u64() & 0x3Fu64) << 6u64)
+            | (d[pos + 2u64].to_u64() & 0x3Fu64)
+        return (cp, 3u64)
+    }
+    if (b0 & 0xF8u64) == 0xF0u64 && pos + 3u64 < d.len {
+        let cp: u64 = ((b0 & 0x07u64) << 18u64)
+            | ((d[pos + 1u64].to_u64() & 0x3Fu64) << 12u64)
+            | ((d[pos + 2u64].to_u64() & 0x3Fu64) << 6u64)
+            | (d[pos + 3u64].to_u64() & 0x3Fu64)
+        return (cp, 4u64)
+    }
+    (0xFFFDu64, 1u64)
+}
+
+@inline
+priv fn in_char_ranges(ranges: buf<regex.Chars>, cp: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = ranges.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let r: regex.Chars = ranges.get(mid)
+        if cp < r.lo {
+            hi = mid
+        } else if cp >= r.hi {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+priv fn tok_is_letter(c: TokenCounter, cp: u64) -> bool {
+    if cp < 128u64 {
+        return (cp >= 65u64 && cp <= 90u64) || (cp >= 97u64 && cp <= 122u64)
+    }
+    in_char_ranges(c.l_ranges, cp)
+}
+
+@inline
+priv fn tok_is_number(c: TokenCounter, cp: u64) -> bool {
+    if cp < 128u64 {
+        return cp >= 48u64 && cp <= 57u64
+    }
+    in_char_ranges(c.n_ranges, cp)
+}
+
+@inline
+priv fn tok_is_space(c: TokenCounter, cp: u64) -> bool {
+    if cp < 128u64 {
+        return cp == 32u64 || (cp >= 9u64 && cp <= 13u64)
+    }
+    in_char_ranges(c.s_ranges, cp)
+}
+
+@inline
+priv fn tok_is_other(c: TokenCounter, cp: u64) -> bool {
+    !tok_is_space(c, cp) && !tok_is_letter(c, cp) && !tok_is_number(c, cp)
+}
+
+/// Deterministic exact scanner for OpenAI `cl100k_base` pre-tokenization pattern:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// Returns the exclusive byte end of the next piece starting at `pos` (`pos < d.len`).
+priv fn cl100k_next_piece(c: TokenCounter, d: [u8], pos: u64) -> u64 {
+    let n: u64 = d.len
+    let b0: u8 = d[pos]
+
+    // Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if b0 == 39u8 && pos + 1u64 < n {
+        let b1_raw: u8 = d[pos + 1u64]
+        if b1_raw < 128u8 {
+            let b1: u8 = std.text.ascii_lower(b1_raw)
+            if b1 == 115u8 || b1 == 116u8 || b1 == 109u8 || b1 == 100u8 {
+                return pos + 2u64
+            }
+            if pos + 2u64 < n {
+                let b2_raw: u8 = d[pos + 2u64]
+                if b2_raw < 128u8 {
+                    let b2: u8 = std.text.ascii_lower(b2_raw)
+                    if (b1 == 114u8 && b2 == 101u8)
+                        || (b1 == 118u8 && b2 == 101u8)
+                        || (b1 == 108u8 && b2 == 108u8)
+                    {
+                        return pos + 3u64
+                    }
+                }
+            }
+        } else {
+            let (c1, w1) = decode_utf8_at(d, pos + 1u64)
+            if c1 == 0x017Fu64 {
+                return pos + 1u64 + w1
+            }
+        }
+    }
+
+    let (cp0, w0) = decode_utf8_at(d, pos)
+
+    // Alt 2: [^\r\n\p{L}\p{N}]?\p{L}+
+    if tok_is_letter(c, cp0) {
+        let end: u64 = pos + w0
+        while end < n {
+            let (cp, w) = decode_utf8_at(d, end)
+            if !tok_is_letter(c, cp) { break }
+            end = end + w
+        }
+        return end
+    }
+    if cp0 != 13u64 && cp0 != 10u64 && !tok_is_number(c, cp0) && pos + w0 < n {
+        let p1: u64 = pos + w0
+        let (cp1, w1) = decode_utf8_at(d, p1)
+        if tok_is_letter(c, cp1) {
+            let end: u64 = p1 + w1
+            while end < n {
+                let (cp, w) = decode_utf8_at(d, end)
+                if !tok_is_letter(c, cp) { break }
+                end = end + w
+            }
+            return end
+        }
+    }
+
+    // Alt 3: \p{N}{1,3}
+    if tok_is_number(c, cp0) {
+        let end: u64 = pos + w0
+        let digits: u64 = 1u64
+        while digits < 3u64 && end < n {
+            let (cp, w) = decode_utf8_at(d, end)
+            if !tok_is_number(c, cp) { break }
+            end = end + w
+            digits = digits + 1u64
+        }
+        return end
+    }
+
+    // Alt 4: ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+    if cp0 == 32u64 && pos + 1u64 < n {
+        let (cp1, w1) = decode_utf8_at(d, pos + 1u64)
+        if tok_is_other(c, cp1) {
+            let end: u64 = pos + 1u64 + w1
+            while end < n {
+                let (cp, w) = decode_utf8_at(d, end)
+                if !tok_is_other(c, cp) { break }
+                end = end + w
+            }
+            while end < n && (d[end] == 13u8 || d[end] == 10u8) {
+                end = end + 1u64
+            }
+            return end
+        }
+    } else if tok_is_other(c, cp0) {
+        let end: u64 = pos + w0
+        while end < n {
+            let (cp, w) = decode_utf8_at(d, end)
+            if !tok_is_other(c, cp) { break }
+            end = end + w
+        }
+        while end < n && (d[end] == 13u8 || d[end] == 10u8) {
+            end = end + 1u64
+        }
+        return end
+    }
+
+    // Alts 5, 6, 7: `\s*[\r\n]+|\s+(?!\S)|\s+`
+    let cur: u64 = pos
+    let last_crlf_end: u64 = 0u64
+    let prev_ws_start: u64 = pos
+    let ws_count: u64 = 0u64
+    while cur < n {
+        let (cp, w) = decode_utf8_at(d, cur)
+        if !tok_is_space(c, cp) { break }
+        prev_ws_start = cur
+        cur = cur + w
+        ws_count = ws_count + 1u64
+        if cp == 13u64 || cp == 10u64 {
+            last_crlf_end = cur
+        }
+    }
+    if last_crlf_end > 0u64 {
+        return last_crlf_end
+    }
+    if cur == n {
+        return cur
+    }
+    if ws_count >= 2u64 {
+        return prev_ws_start
+    }
+    if cur > pos {
+        return cur
+    }
+    pos + w0
+}
+
+priv fn bpe_count_piece(c: TokenCounter, d: [u8], lo: u64, hi: u64, mut bounds: buf<u64>) -> u64 {
+    let plen: u64 = hi - lo
+    if plen < 2u64 { return plen }
+    bounds.clear()
+    let p: u64 = lo
+    while p <= hi {
+        bounds.push(p)
+        p = p + 1u64
+    }
+    while bounds.len() > 2u64 {
+        let blen: u64 = bounds.len()
+        let min_rank: u32 = RANK_NONE
+        let min_idx: u64 = blen
+        let i: u64 = 0u64
+        while i + 2u64 < blen {
+            let r: u32 = lookup_rank(c, d, bounds.get(i), bounds.get(i + 2u64))
+            if r < min_rank {
+                min_rank = r
+                min_idx = i
+            }
+            i = i + 1u64
+        }
+        if min_idx == blen { break }
+        let j: u64 = min_idx + 1u64
+        while j + 1u64 < blen {
+            bounds.set(j, bounds.get(j + 1u64))
+            j = j + 1u64
+        }
+        let _ = bounds.pop()
+    }
+    bounds.len() - 1u64
+}
+
+/// Counts the number of ordinary `cl100k_base` tokens in `text`.
+pub fn TokenCounter.count(c: TokenCounter, text: str) -> u64 {
+    let d: [u8] = text
+    let n: u64 = d.len
+    if n == 0u64 { return 0u64 }
+    let total: u64 = 0u64
+    let pos: u64 = 0u64
+    let bounds: buf<u64> = std.buf.new<u64>()
+    while pos < n {
+        let end: u64 = cl100k_next_piece(c, d, pos)
+        if lookup_rank(c, d, pos, end) != RANK_NONE {
+            total = total + 1u64
+        } else {
+            total = total + bpe_count_piece(c, d, pos, end, mut bounds)
+        }
+        pos = end
+    }
+    total
+}
+
+priv fn strip_newlines_if_short(secret: str) -> str {
+    let d: [u8] = secret
+    let n: u64 = d.len
+    if n >= 20u64 { return secret.clone() }
+    let has_nl: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if d[i] == 10u8 || d[i] == 13u8 {
+            has_nl = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !has_nl { return secret.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let b: u8 = d[j]
+        if b != 10u8 && b != 13u8 {
+            out.push_byte(b)
+        }
+        j = j + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+}
+
+/// Computes Betterleaks' `tokenRatio(secret)` = `len(analyzed) / count(analyzed)`
+/// (stripping `\n` and `\r` first when `len(secret) < 20`).
+pub fn token_ratio(c: TokenCounter, secret: str) -> f64 {
+    let analyzed: str = strip_newlines_if_short(secret)
+    let alen: u64 = analyzed.len()
+    if alen == 0u64 { return 0.0 }
+    let n: u64 = c.count(analyzed)
+    if n == 0u64 { return 0.0 }
+    alen.to_f64() / n.to_f64()
+}
+
+/// Loads the embedded English word dictionary used by `failsTokenEfficiency`.
+@overflow(wrap)
+pub fn WordDict.load_embedded() -> WordDict fails { ExprError } {
+    let raw: Vec<u8> = try {
+        bl_assets.words_bytes()?
+    } catch {
+        std.Malformed { .. } => fail ExprError { msg: "malformed embedded words asset" },
+        _ => fail ExprError { msg: "failed to decompress words asset" },
+    }
+    let data: [u8] = raw.view_of()
+    let slab: buf<u8> = std.buf.new<u8>()
+    slab.reserve(data.len)
+    let empty_slot: WordSlot = WordSlot { off: 0u32, len: 0u16, hash16: 0u16 }
+    let slots: buf<WordSlot> = std.buf.filled<WordSlot>(WORD_TABLE_CAP, empty_slot)
+    let mask: u64 = WORD_TABLE_MASK
+    let min_word_len: u64 = 1000000u64
+    let max_word_len: u64 = 0u64
+
+    let pos: u64 = 0u64
+    let total: u64 = data.len
+    while pos < total {
+        let nl: u64 = std.bytes.find_byte(data, pos, total, 10u8)
+        let line_end: u64 = nl
+        if line_end > pos && data[line_end - 1u64] == 13u8 {
+            line_end = line_end - 1u64
+        }
+        let next_pos: u64 = if nl < total { nl + 1u64 } else { total }
+        let wlen: u64 = line_end - pos
+        if wlen == 0u64 || wlen > 65535u64 {
+            pos = next_pos
+            continue
+        }
+        if wlen < min_word_len { min_word_len = wlen }
+        if wlen > max_word_len { max_word_len = wlen }
+        let woff: u64 = slab.len()
+        let h: u64 = FNV_OFFSET_64
+        let k: u64 = pos
+        while k < line_end {
+            let b: u8 = std.text.ascii_lower(data[k])
+            slab.push(b)
+            h = (h ^ b.to_u64()) * FNV_PRIME_64
+            k = k + 1u64
+        }
+        let mh: u64 = mix_hash64(h)
+        let h16: u16 = ((mh >> 48u64) & 65535u64).to_u16()
+        let slab_view: [u8] = slab.slice(0u64, slab.len())
+        let idx: u64 = mh & mask
+        loop {
+            let cur: WordSlot = slots.get(idx)
+            if cur.len == 0u16 {
+                slots.set(idx, WordSlot {
+                    off: woff.to_u32(),
+                    len: wlen.to_u16(),
+                    hash16: h16,
+                })
+                break
+            }
+            if cur.len.to_u64() == wlen && cur.hash16 == h16
+                && slice_eq_range(slab_view, cur.off.to_u64(), slab_view, woff, wlen)
+            {
+                break
+            }
+            idx = (idx + 1u64) & mask
+        }
+        pos = next_pos
+    }
+    if max_word_len == 0u64 {
+        min_word_len = 0u64
+    }
+    WordDict { slab, slots, mask, min_word_len, max_word_len }
+}
+
+@inline
+@overflow(wrap)
+priv fn word_lookup_folded(w: WordDict, hay: [u8], lo: u64, hi: u64, raw_fnv: u64) -> bool {
+    let n: u64 = hi - lo
+    let mh: u64 = mix_hash64(raw_fnv)
+    let h16: u16 = ((mh >> 48u64) & 65535u64).to_u16()
+    let mask: u64 = w.mask
+    let slab_view: [u8] = w.slab.slice(0u64, w.slab.len())
+    let idx: u64 = mh & mask
+    loop {
+        let cur: WordSlot = w.slots.get(idx)
+        if cur.len == 0u16 { return false }
+        if cur.len.to_u64() == n && cur.hash16 == h16
+            && slice_eq_folded(slab_view, cur.off.to_u64(), hay, lo, n)
+        {
+            return true
+        }
+        idx = (idx + 1u64) & mask
+    }
+}
+
+/// Reports whether `text` contains a dictionary word of at least `min_len` bytes,
+/// ignoring ASCII case. Matches need not fall on word boundaries.
+@overflow(wrap)
+pub fn WordDict.contains_word(w: WordDict, text: str, min_len: u64) -> bool {
+    if w.max_word_len == 0u64 { return false }
+    let lo_len: u64 = if min_len < w.min_word_len { w.min_word_len } else { min_len }
+    if lo_len == 0u64 { return false }
+    let d: [u8] = text
+    let n: u64 = d.len
+    if n < lo_len { return false }
+    let last_start: u64 = n - lo_len
+    let start: u64 = 0u64
+    while start <= last_start {
+        let max_end: u64 = if start + w.max_word_len < n { start + w.max_word_len } else { n }
+        let h: u64 = FNV_OFFSET_64
+        let pos: u64 = start
+        while pos < max_end {
+            let b: u8 = std.text.ascii_lower(d[pos])
+            h = (h ^ b.to_u64()) * FNV_PRIME_64
+            let cur_len: u64 = pos - start + 1u64
+            if cur_len >= lo_len {
+                if word_lookup_folded(w, d, start, pos + 1u64, h) {
+                    return true
+                }
+            }
+            pos = pos + 1u64
+        }
+        start = start + 1u64
+    }
+    false
+}
+
+/// Evaluates Betterleaks' `failsTokenEfficiency(secret)` heuristic.
+pub fn fails_token_efficiency(c: TokenCounter, w: WordDict, secret: str) -> bool {
+    let analyzed: str = strip_newlines_if_short(secret)
+    let alen: u64 = analyzed.len()
+    if alen == 0u64 { return false }
+    let n: u64 = c.count(analyzed)
+    if n == 0u64 { return false }
+    let ratio: f64 = alen.to_f64() / n.to_f64()
+    if w.contains_word(analyzed, 5u64) {
+        return true
+    }
+    let threshold: f64 = 2.5
+    if alen < 12u64 && w.contains_word(analyzed, 4u64) {
+        threshold = 2.1
+    }
+    ratio >= threshold
+}

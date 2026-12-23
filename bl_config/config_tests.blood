@@ -1,0 +1,593 @@
+namespace bl_config
+
+test "default config loads 519 rules and matches Go SHA-256 hashes" {
+    let cfg = default_config()?
+    assert cfg.rules.len() == 519u64
+    assert cfg.title == "betterleaks config"
+    assert !cfg.prefilter_expr.is_empty()
+    assert !cfg.filter_expr.is_empty()
+
+    validate_config(cfg)?
+
+    // Exact 64-char hex digest from `go run . config hash`
+    let h = config_hash(cfg)
+    assert h == "eb63d38b52a4e0d504638da0f30993cced5124ebe7f00cc0f885946332073c24"
+
+    // Exact rule hashes from `go run . config hash --rule ...`
+    let aws_idx: Option<u64> = .None
+    let algolia_idx: Option<u64> = .None
+    let generic_idx: Option<u64> = .None
+    for i in 0..cfg.rules.len() {
+        let id = cfg.rules[i].id
+        if id == "aws-access-token" {
+            aws_idx = .Some(i)
+        } else if id == "algolia-api-key" {
+            algolia_idx = .Some(i)
+        } else if id == "generic-api-key" {
+            generic_idx = .Some(i)
+        }
+    }
+    let .Some(i_aws) = aws_idx else {
+        assert false
+        return
+    }
+    let .Some(i_alg) = algolia_idx else {
+        assert false
+        return
+    }
+    let .Some(i_gen) = generic_idx else {
+        assert false
+        return
+    }
+    assert rule_hash(cfg, i_aws) == "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250"
+    assert rule_hash(cfg, i_alg) == "cb84c7153460aeb228c643b780996c615838ae9f92e3204538fe3a7f9a5dcb26"
+    assert rule_hash(cfg, i_gen) == "fa4aef7e304109ea1b15c87945aa8314731ab2a3f63ff2ec966bc66ad7b153ea"
+    assert rule_hash(cfg, 999999u64) == ""
+
+    // Validate all 519 default rule regexes parse cleanly and valueGroups are in bounds.
+    validate_regexes(cfg)?
+}
+
+test "config and rule hash match Go test vectors" {
+    // Matches Go TestHashes in config/config_test.go
+    let primary_comps: Vec<bl_types.Component> = Vec.new()
+    primary_comps.push(bl_types.Component { rule_id: "required", optional: false, within: "5L" })
+    primary_comps.push(bl_types.Component { rule_id: "optional", optional: true, within: "" })
+
+    let rules: Vec<bl_types.Rule> = Vec.new()
+    rules.push(bl_types.Rule {
+        id: "primary",
+        regex: "(TOKEN)(OTHER)?",
+        value_group: 1u64,
+        keywords: Vec.new(),
+        tags: Vec.new(),
+        specificity: 100i64,
+        components: move primary_comps,
+        validate_expr: "{\"result\":\"valid\"}",
+        analyze_expr: "{}",
+    })
+    rules.push(bl_types.Rule {
+        id: "required",
+        regex: "REQUIRED",
+        keywords: Vec.new(),
+        tags: Vec.new(),
+        skip_report: true,
+        components: Vec.new(),
+    })
+    rules.push(bl_types.Rule {
+        id: "optional",
+        regex: "OPTIONAL",
+        keywords: Vec.new(),
+        tags: Vec.new(),
+        skip_report: true,
+        components: Vec.new(),
+    })
+    rules.push(bl_types.Rule {
+        id: "other",
+        regex: "OTHER",
+        keywords: Vec.new(),
+        tags: Vec.new(),
+        components: Vec.new(),
+    })
+
+    let cfg = bl_types.Config {
+        prefilter_expr: "false",
+        filter_expr: "false",
+        rules: move rules,
+    }
+    assert config_hash(cfg) == "7eea25c39bea00e213445c60c29ac2fe5872e078d95695d5a55df155baae1fd9"
+    assert rule_hash(cfg, 0u64) == "036fb0e0df4b98ce6847d8ca567f32b60e5366734f1ab8149c4d29a1e03dea0d"
+
+    // Matches Go TestHashesResolvedConfig
+    let plain = "filter = 'false'\n[[rules]]\nid = 'test'\nregex = '(TOKEN)'\nvalueGroup = 1\n"
+    let parsed = parse_toml(plain, "first.toml")?
+    assert config_hash(parsed) == "197ca9603a9ead967aacc97abf38c6cb52d9fa577ed8e872f402a43137c44847"
+    assert rule_hash(parsed, 0u64) == "b569afe0d69937ac5a4b4f2080faa01ff96c63a8bb60518795b4595f51cac4fd"
+}
+
+test "extend useDefault with disabledRules, rule override, sorting, and global filters" {
+    let toml_text = r#"
+title = "custom extended"
+prefilter = '''attributes["path"] == "local.ignore"'''
+filter = '''finding["secret"] == "local-secret"'''
+
+[extend]
+useDefault = true
+disabledRules = ["1password-secret-key", "nonexistent-rule-ignored"]
+
+[[rules]]
+id = "github-pat"
+regex = "CUSTOM_GH_PAT"
+keywords = ["CUSTOM_KW"]
+tags = ["custom"]
+
+[[rules]]
+id = "1password-secret-key"
+regex = "OWN_REPLACEMENT"
+"#
+    let cfg = parse_toml(toml_text, "ext.toml")?
+    assert cfg.title == "custom extended"
+    assert cfg.path == "ext.toml"
+    // 1password-secret-key was disabled from base, but child defines its own, so total stays 519.
+    assert cfg.rules.len() == 519u64
+
+    // Rules must be sorted lexicographically by id after extend merge.
+    for i in 1..cfg.rules.len() {
+        assert std.text.cmp(cfg.rules[i - 1u64].id, cfg.rules[i].id) == .Less
+    }
+
+    // Check github-pat was completely replaced and keywords lowercased.
+    let found_gh = false
+    let found_1p = false
+    for r in cfg.rules {
+        if r.id == "github-pat" {
+            found_gh = true
+            assert r.regex == "CUSTOM_GH_PAT"
+            assert r.keywords.len() == 1u64
+            assert r.keywords[0] == "custom_kw"
+            assert r.description == ""
+            assert r.validate_expr == ""
+        }
+        if r.id == "1password-secret-key" {
+            found_1p = true
+            assert r.regex == "OWN_REPLACEMENT"
+        }
+    }
+    assert found_gh
+    assert found_1p
+
+    // Check additive global prefilter & filter composition.
+    assert cfg.prefilter_expr.contains(") || (\nattributes[\"path\"] == \"local.ignore\"\n)")
+    assert cfg.filter_expr.contains(") || (\nfinding[\"secret\"] == \"local-secret\"\n)")
+}
+
+test "extend with custom loader, depth limit, and mutual exclusion" {
+    // 2 levels of extension succeed (depth 0 -> 1 -> 2).
+    let root_toml = "[extend]\npath = \"mid.toml\"\n[[rules]]\nid = \"z-rule\"\nregex = \"Z\"\n"
+    let mid_toml = "[extend]\npath = \"base.toml\"\n[[rules]]\nid = \"m-rule\"\nregex = \"M\"\n"
+    let base_toml = "[[rules]]\nid = \"a-rule\"\nregex = \"A\"\n"
+
+    let cfg = parse_toml_with_loader(root_toml, "root.toml", 0u64, { (p: str) -> str =>
+        if p == "mid.toml" { mid_toml.clone() }
+        else if p == "base.toml" { base_toml.clone() }
+        else { fail ConfigError { msg: "not found: $p" } }
+    })?
+    assert cfg.rules.len() == 3u64
+    assert cfg.rules[0].id == "a-rule"
+    assert cfg.rules[1].id == "m-rule"
+    assert cfg.rules[2].id == "z-rule"
+
+    // 3 levels of extension fail with max depth error.
+    let too_deep_base = "[extend]\nuseDefault = true\n"
+    let deep_res = try {
+        let _ = parse_toml_with_loader(root_toml, "root.toml", 0u64, { (p: str) -> str =>
+            if p == "mid.toml" { mid_toml.clone() }
+            else if p == "base.toml" { too_deep_base.clone() }
+            else { fail ConfigError { msg: "not found: $p" } }
+        })?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("maximum depth of 2"),
+    }
+    assert deep_res
+
+    // Mutual exclusion of extend.path and extend.useDefault.
+    let both_res = try {
+        let _ = parse_toml("[extend]\npath = \"base.toml\"\nuseDefault = true\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("extend.path and extend.useDefault"),
+    }
+    assert both_res
+}
+
+test "strict TOML schema rejects unknown fields and bad types" {
+    let cases: Vec<str> = Vec.new()
+    cases.push("minVerison = 'v2.0.0'\n")
+    cases.push("path = 'other.toml'\n")
+    cases.push("[extend]\nuseDefaut = true\n")
+    cases.push("[extend]\nurl = 'https://example.invalid'\n")
+    cases.push("[[rules]]\nid = 'a'\nregex = 'A'\nsecretGroup = 1\n")
+    cases.push("[[rules]]\nid = 'a'\nregex = 'A'\nFilterExpr = 'true'\n")
+    cases.push("[[rules]]\nid = 'a'\nregex = 'A'\ncomponents = [{ id = 'b', optonal = true }]\n")
+    cases.push("[[rules]]\nid = 'a'\nregex = 'A'\ncomponents = [{ id = 'b', optional = 'yes' }]\n[[rules]]\nid = 'b'\nregex = 'B'\n")
+    cases.push("[[rules]]\nid = 'a'\nregex = 'A'\nvalueGroup = -1\n")
+    cases.push("minVersion = 'not-a-version'\n[[rules]]\nid = 'a'\nregex = 'A'\n")
+
+    for src in cases {
+        let failed = try {
+            let _ = parse_toml(src, "custom.toml")?
+            false
+        } catch {
+            ConfigError { msg } => !msg.is_empty(),
+        }
+        assert failed
+    }
+}
+
+test "validation enforces rule and component invariants" {
+    // Non-extended config preserves TOML rule order.
+    let ordered = parse_toml("[[rules]]\nid = 'z'\nregex = 'Z'\n[[rules]]\nid = 'a'\nregex = 'A'\n", "")?
+    assert ordered.rules[0].id == "z"
+    assert ordered.rules[1].id == "a"
+
+    // Bad confidence
+    let bad_conf = try {
+        let _ = parse_toml("[[rules]]\nid = 'a'\nregex = 'A'\nconfidence = 'certain'\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("invalid confidence"),
+    }
+    assert bad_conf
+
+    // Path-only rule with valueGroup
+    let path_vg = try {
+        let _ = parse_toml("[[rules]]\nid = 'a'\npath = '.*\\.env'\nvalueGroup = 1\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("requires a regex"),
+    }
+    assert path_vg
+
+    // Path-only rule with components
+    let path_comp = try {
+        let _ = parse_toml("[[rules]]\nid = 'a'\npath = '.*'\ncomponents = [{ id = 'b' }]\n[[rules]]\nid = 'b'\nregex = 'B'\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("path-only rules cannot"),
+    }
+    assert path_comp
+
+    // Self-component reference
+    let self_comp = try {
+        let _ = parse_toml("[[rules]]\nid = 'a'\nregex = 'A'\ncomponents = [{ id = 'a' }]\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("cannot reference itself"),
+    }
+    assert self_comp
+
+    // Nested component
+    let nested_comp = try {
+        let _ = parse_toml("[[rules]]\nid = 'a'\nregex = 'A'\ncomponents = [{ id = 'b' }]\n[[rules]]\nid = 'b'\nregex = 'B'\ncomponents = [{ id = 'c' }]\n[[rules]]\nid = 'c'\nregex = 'C'\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("must not itself have components"),
+    }
+    assert nested_comp
+
+    // Path-only component target
+    let path_target = try {
+        let _ = parse_toml("[[rules]]\nid = 'a'\nregex = 'A'\ncomponents = [{ id = 'b' }]\n[[rules]]\nid = 'b'\npath = '.*'\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("cannot be a credential component"),
+    }
+    assert path_target
+
+    // Duplicate component ID
+    let dup_comp = try {
+        let _ = parse_toml("[[rules]]\nid = 'a'\nregex = 'A'\ncomponents = [{ id = 'b' }, { id = 'b', optional = true }]\n[[rules]]\nid = 'b'\nregex = 'B'\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("duplicate component rule ID"),
+    }
+    assert dup_comp
+
+    // Missing component target
+    let miss_comp = try {
+        let _ = parse_toml("[[rules]]\nid = 'a'\nregex = 'A'\ncomponents = [{ id = 'nope' }]\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("does not exist"),
+    }
+    assert miss_comp
+
+    // Invalid regex checked by validate_regexes
+    let bad_re_cfg = parse_toml("[[rules]]\nid = 'a'\nregex = '('\n", "")?
+    let re_failed = try {
+        validate_regexes(bad_re_cfg)?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("invalid regex"),
+    }
+    assert re_failed
+
+    // valueGroup exceeding capture count caught by validate_regexes
+    let bad_vg_cfg = parse_toml("[[rules]]\nid = 'a'\nregex = '(one)(?:two)'\nvalueGroup = 2\n", "")?
+    let vg_failed = try {
+        validate_regexes(bad_vg_cfg)?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("max regex value group 1"),
+    }
+    assert vg_failed
+}
+
+test "select_rules handles disable, isolate, component pulling, and errors" {
+    let cfg = parse_toml(r#"
+[[rules]]
+id = "aws"
+regex = "AWS"
+
+[[rules]]
+id = "github"
+regex = "GH"
+components = [{ id = "github-client-id", within = "5L" }]
+
+[[rules]]
+id = "github-client-id"
+regex = "CLIENT"
+
+[[rules]]
+id = "slack"
+regex = "SLACK"
+"#, "")?
+
+    // Isolate primary pulls in component with skip_report = true
+    let empty_d: Vec<str> = Vec.new()
+    let iso_gh: Vec<str> = Vec.new()
+    iso_gh.push("github")
+    let res1 = select_rules(cfg, empty_d, iso_gh)?
+    assert res1.rules.len() == 2u64
+    assert res1.rules[0].id == "github"
+    assert !res1.rules[0].skip_report
+    assert res1.rules[1].id == "github-client-id"
+    assert res1.rules[1].skip_report
+
+    // Explicitly isolating both keeps component skip_report = false
+    let empty_d2: Vec<str> = Vec.new()
+    let iso_both: Vec<str> = Vec.new()
+    iso_both.push("github")
+    iso_both.push("github-client-id")
+    let res2 = select_rules(cfg, empty_d2, iso_both)?
+    assert res2.rules.len() == 2u64
+    assert !res2.rules[1].skip_report
+
+    // Disable independent rules works
+    let dis_aws_slack: Vec<str> = Vec.new()
+    dis_aws_slack.push("aws")
+    dis_aws_slack.push("slack")
+    let empty_i: Vec<str> = Vec.new()
+    let res3 = select_rules(cfg, dis_aws_slack, empty_i)?
+    assert res3.rules.len() == 2u64
+    assert res3.rules[0].id == "github"
+    assert res3.rules[1].id == "github-client-id"
+
+    // Disabling a component needed by a remaining rule fails
+    let dis_comp: Vec<str> = Vec.new()
+    dis_comp.push("github-client-id")
+    let empty_i2: Vec<str> = Vec.new()
+    let failed_dep = try {
+        let _ = select_rules(cfg, dis_comp, empty_i2)?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("github-client-id"),
+    }
+    assert failed_dep
+
+    // Disabling a component needed by an isolated rule fails
+    let dis_comp2: Vec<str> = Vec.new()
+    dis_comp2.push("github-client-id")
+    let iso_gh2: Vec<str> = Vec.new()
+    iso_gh2.push("github")
+    let failed_iso_dep = try {
+        let _ = select_rules(cfg, dis_comp2, iso_gh2)?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("github-client-id"),
+    }
+    assert failed_iso_dep
+
+    // Unknown rule in disable or isolate fails
+    let dis_unk: Vec<str> = Vec.new()
+    dis_unk.push("missing")
+    let empty_i3: Vec<str> = Vec.new()
+    let failed_unk_d = try {
+        let _ = select_rules(cfg, dis_unk, empty_i3)?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("not found in rules"),
+    }
+    assert failed_unk_d
+
+    let empty_d3: Vec<str> = Vec.new()
+    let iso_unk: Vec<str> = Vec.new()
+    iso_unk.push("missing")
+    let failed_unk_i = try {
+        let _ = select_rules(cfg, empty_d3, iso_unk)?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("not found in rules"),
+    }
+    assert failed_unk_i
+}
+
+test "parse_window covers all directional L/C cases and errors" {
+    assert parse_window("")? == ContextWindow.empty()
+    assert parse_window("   ")? == ContextWindow.empty()
+    assert parse_window("0")? == ContextWindow.empty()
+
+    let w_5l = parse_window("5L")?
+    assert w_5l.mode == WindowMode.Box
+    assert w_5l.lines_before == 4u64
+    assert w_5l.lines_after == 4u64
+    assert w_5l.cols_before == 0u64
+    assert w_5l.cols_after == 0u64
+    assert !w_5l.has_cols
+
+    let w_1l = parse_window("1L")?
+    assert w_1l.mode == WindowMode.Box
+    assert w_1l.lines_before == 0u64
+    assert w_1l.lines_after == 0u64
+
+    // -7L,3L: before = max(6, 2) = 6, after = max(0, 2) = 2
+    let w_dir_l = parse_window("-7L,3L")?
+    assert w_dir_l.mode == WindowMode.Box
+    assert w_dir_l.lines_before == 6u64
+    assert w_dir_l.lines_after == 2u64
+
+    // -2L, +3L: before = 1, after = 2
+    let w_dir_l2 = parse_window("-2L, +3L")?
+    assert w_dir_l2.mode == WindowMode.Box
+    assert w_dir_l2.lines_before == 1u64
+    assert w_dir_l2.lines_after == 2u64
+
+    // 7L,200C: Box mode with 6 lines each side and 200 cols each side
+    let w_mixed = parse_window("7L,200C")?
+    assert w_mixed.mode == WindowMode.Box
+    assert w_mixed.lines_before == 6u64
+    assert w_mixed.lines_after == 6u64
+    assert w_mixed.cols_before == 200u64
+    assert w_mixed.cols_after == 200u64
+    assert w_mixed.has_cols
+
+    // Implicit cols and overriding cols
+    let w_100 = parse_window("100")?
+    assert w_100.mode == WindowMode.Cols
+    assert w_100.cols_before == 100u64
+    assert w_100.cols_after == 100u64
+    assert w_100.has_cols
+
+    let w_ov = parse_window("10C, -50c")?
+    assert w_ov.mode == WindowMode.Cols
+    assert w_ov.cols_before == 50u64
+    assert w_ov.cols_after == 10u64
+
+    // Invalid specs
+    let bad_specs: Vec<str> = Vec.new()
+    bad_specs.push("10X")
+    bad_specs.push("10L-")
+    bad_specs.push("5L,")
+    bad_specs.push(",5L")
+    bad_specs.push("999999999999999999999999999999999999999999C")
+    for spec in bad_specs {
+        let failed = try {
+            let _ = parse_window(spec)?
+            false
+        } catch {
+            ConfigError { .. } => true,
+        }
+        assert failed
+    }
+}
+
+test "within_proximity and extract_match_context match Go" {
+    // Character offsets: "COMP PRIMARY" (len 12), PRIMARY bytes 5..12, COMP bytes 0..4
+    let w_m5c = parse_window("-5C")?
+    let w_m4c = parse_window("-4C")?
+    assert within_proximity(w_m5c, 12u64, 5u64, 12u64, 1u64, 1u64, 6u64, 12u64, 0u64, 1u64, 1u64)
+    assert !within_proximity(w_m4c, 12u64, 5u64, 12u64, 1u64, 1u64, 6u64, 12u64, 0u64, 1u64, 1u64)
+
+    // Mixed line & col window
+    let w_box_ok = parse_window("-2L,-3C")?
+    let w_box_no = parse_window("-2L,-2C")?
+    assert within_proximity(w_box_ok, 1000u64, 100u64, 106u64, 10u64, 10u64, 10u64, 16u64, 80u64, 9u64, 7u64)
+    assert !within_proximity(w_box_no, 1000u64, 100u64, 106u64, 10u64, 10u64, 10u64, 16u64, 80u64, 9u64, 7u64)
+
+    // Extract context: Cols, Box, Box with col clipping, multiline match skipping col clip
+    let raw_s = "L0|aa\nL1|bbbbbbbbbb\nL2|ccccSECRETdddd\nL3|e\nL4|ffffffffff"
+    let raw: [u8] = raw_s
+    let offsets: Vec<u64> = Vec.new()
+    // "SECRET" starts at byte 27 ("L0|aa\n" = 6, "L1|bbbbbbbbbb\n" = 14, "L2|cccc" = 7 -> 27..33)
+    let w_cols = parse_window("-4C,+4C")?
+    assert extract_match_context(w_cols, raw, offsets.view_of(), 27u64, 33u64, 3u64, 3u64, 8u64, 13u64) == "ccccSECRETdddd"
+
+    let w_box1 = parse_window("1L")?
+    assert extract_match_context(w_box1, raw, offsets.view_of(), 27u64, 33u64, 3u64, 3u64, 8u64, 13u64) == "L2|ccccSECRETdddd"
+
+    let w_box2 = parse_window("2L,2C")?
+    // match_col = 7, match_len = 6 -> clip_start = 5, clip_end = 15
+    // L1|bbbbbbbbbb (len 13): [5..13] = "bbbbbbbb"
+    // L2|ccccSECRETdddd (len 17): [5..15] = "ccSECRETdd"
+    // L3|e (len 4 <= 5): short line shown in full = "L3|e"
+    assert extract_match_context(w_box2, raw, offsets.view_of(), 27u64, 33u64, 3u64, 3u64, 8u64, 13u64) == "bbbbbbbb\nccSECRETdd\nL3|e"
+
+    // Multi-line match skips col clipping
+    let ml_s = "aaa\nbbbSECRET_START\nSECRET_ENDccc\nddd"
+    let ml: [u8] = ml_s
+    let w_ml = parse_window("2L,2C")?
+    assert extract_match_context(w_ml, ml, offsets.view_of(), 7u64, 30u64, 2u64, 3u64, 4u64, 10u64) == ml_s
+
+    // WindowMode.None returns empty context and always satisfies within_proximity
+    assert extract_match_context(ContextWindow.empty(), raw, offsets.view_of(), 27u64, 33u64, 3u64, 3u64, 8u64, 13u64) == ""
+    assert within_proximity(ContextWindow.empty(), 10u64, 0u64, 5u64, 1u64, 1u64, 1u64, 5u64, 999u64, 999u64, 999u64)
+
+    // Box mode multiline primary skips col restriction in within_proximity
+    let w_ml_prox = parse_window("2L,2C")?
+    assert within_proximity(w_ml_prox, 1000u64, 10u64, 50u64, 5u64, 6u64, 10u64, 12u64, 100u64, 7u64, 500u64)
+
+    // Out-of-bounds Cols mode clamps safely to full raw slice
+    let w_huge = parse_window("10000C")?
+    assert extract_match_context(w_huge, raw, offsets.view_of(), 27u64, 33u64, 3u64, 3u64, 8u64, 13u64) == raw_s
+}
+
+test "parse_toml accepts tests fixture field, rejects path extend without loader, and checks analyze without validate" {
+    // tests array is accepted and ignored during scan config load
+    let with_tests = r#"
+[[rules]]
+id = "tok"
+regex = "(TOK)"
+valueGroup = 1
+validate = "true"
+analyze = "true"
+revoke = "true"
+[[rules.tests]]
+name = "positive"
+input = "TOK"
+expect = [{ secret = "TOK" }]
+"#
+    let cfg = parse_toml(with_tests, "")?
+    assert cfg.rules.len() == 1u64
+    assert cfg.rules[0].validate_expr == "true"
+    assert cfg.rules[0].analyze_expr == "true"
+    assert cfg.rules[0].revoke_expr == "true"
+    validate_regexes(cfg)?
+
+    // parse_toml without loader rejects file extend
+    let no_loader = try {
+        let _ = parse_toml("[extend]\npath = \"other.toml\"\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("requires a file loader"),
+    }
+    assert no_loader
+
+    // analyze without validate fails validation
+    let no_val = try {
+        let _ = parse_toml("[[rules]]\nid = 'a'\nregex = 'A'\nanalyze = '{}'\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("analyze expression requires a validate expression"),
+    }
+    assert no_val
+
+    // duplicate IDs in single config fail even before extend
+    let dup_id = try {
+        let _ = parse_toml("[[rules]]\nid = 'dup'\nregex = 'A'\n[[rules]]\nid = 'dup'\nregex = 'B'\n", "")?
+        false
+    } catch {
+        ConfigError { msg } => msg.contains("duplicate rule ID"),
+    }
+    assert dup_id
+}

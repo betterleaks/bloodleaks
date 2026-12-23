@@ -1,0 +1,868 @@
+namespace bl_aho
+
+priv fn make_patterns(items: [str]) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < items.len {
+        v.push(items[i].clone())
+        i = i + 1u64
+    }
+    v
+}
+
+priv fn repeat_bytes(pat: [u8], times: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(pat.len * times)
+    let i: u64 = 0u64
+    while i < times {
+        b.push_bytes(pat)
+        i = i + 1u64
+    }
+    b.into_vec()
+}
+
+priv fn repeat_str(s: str, times: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() * times)
+    let i: u64 = 0u64
+    while i < times {
+        b.push_str(s)
+        i = i + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn ref_fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Independent brute-force ground-truth matcher matching Go's `regexpMatches`
+/// ordering: ascending `end`, then ascending `start` (longest/earliest first),
+/// then ascending `pattern_id` (registration order).
+priv fn reference_matches(text: [u8], patterns: Vec<str>, fold_ascii: bool) -> Vec<Match> {
+    let out: Vec<Match> = Vec.new<Match>()
+    let n: u64 = text.len
+    let pid: u64 = 0u64
+    while pid < patterns.len() {
+        let pat: [u8] = patterns[pid]
+        let plen: u64 = pat.len
+        if plen > 0u64 {
+            let ascii_ok: bool = true
+            if fold_ascii {
+                let k: u64 = 0u64
+                while k < plen {
+                    if pat[k] >= 128u8 {
+                        ascii_ok = false
+                        break
+                    }
+                    k = k + 1u64
+                }
+            }
+            if ascii_ok {
+                let start: u64 = 0u64
+                while start < n {
+                    if !fold_ascii {
+                        if start + plen <= n {
+                            let ok: bool = true
+                            let j: u64 = 0u64
+                            while j < plen {
+                                if text[start + j] != pat[j] {
+                                    ok = false
+                                    break
+                                }
+                                j = j + 1u64
+                            }
+                            if ok {
+                                out.push(Match { pattern_id: pid, start, end: start + plen })
+                            }
+                        }
+                    } else {
+                        let pos: u64 = start
+                        let j: u64 = 0u64
+                        let ok: bool = true
+                        while j < plen {
+                            if pos >= n {
+                                ok = false
+                                break
+                            }
+                            let want: u8 = ref_fold(pat[j])
+                            let tb: u8 = text[pos]
+                            if tb < 128u8 {
+                                if ref_fold(tb) != want {
+                                    ok = false
+                                    break
+                                }
+                                pos = pos + 1u64
+                            } else if want == 115u8 && tb == 0xC5u8 && pos + 1u64 < n && text[pos + 1u64] == 0xBFu8 {
+                                pos = pos + 2u64
+                            } else if want == 107u8 && tb == 0xE2u8 && pos + 2u64 < n && text[pos + 1u64] == 0x84u8 && text[pos + 2u64] == 0xAAu8 {
+                                pos = pos + 3u64
+                            } else {
+                                ok = false
+                                break
+                            }
+                            j = j + 1u64
+                        }
+                        if ok {
+                            out.push(Match { pattern_id: pid, start, end: pos })
+                        }
+                    }
+                    start = start + 1u64
+                }
+            }
+        }
+        pid = pid + 1u64
+    }
+    out.sort_by(|a, b| {
+        if a.end != b.end {
+            if a.end < b.end { std.Ordering.Less } else { std.Ordering.Greater }
+        } else if a.start != b.start {
+            if a.start < b.start { std.Ordering.Less } else { std.Ordering.Greater }
+        } else if a.pattern_id != b.pattern_id {
+            if a.pattern_id < b.pattern_id { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    out
+}
+
+priv fn assert_matches_eq(got: Vec<Match>, want: Vec<Match>) needs { std.test.Asserts } {
+    assert got.len() == want.len()
+    let i: u64 = 0u64
+    while i < got.len() {
+        assert got[i] == want[i]
+        i = i + 1u64
+    }
+}
+
+test "basic overlapping patterns with ascii folding" {
+    let pats = make_patterns(["he", "she", "hers", "his"])
+    let m = Matcher.compile(pats, true)
+    assert m.pattern_count() == 4u64
+    assert !m.is_empty()
+
+    let got: Vec<Match> = Vec.new<Match>()
+    m.find_all_into("aHiS uSHers", mut got)
+    assert got.len() == 4u64
+    assert got[0] == Match { pattern_id: 3u64, start: 1u64, end: 4u64 }
+    assert got[1] == Match { pattern_id: 1u64, start: 6u64, end: 9u64 }
+    assert got[2] == Match { pattern_id: 0u64, start: 7u64, end: 9u64 }
+    assert got[3] == Match { pattern_id: 2u64, start: 7u64, end: 11u64 }
+}
+
+test "case sensitive versus case insensitive matching" {
+    let pats = make_patterns(["Secret", "token"])
+    let exact = Matcher.compile(pats, false)
+    let folded = Matcher.compile(pats, true)
+
+    let text: [u8] = "secret SECRET Secret TOKEN token"
+    let got_exact: Vec<Match> = Vec.new<Match>()
+    exact.find_all_into(text, mut got_exact)
+    assert got_exact.len() == 2u64
+    assert got_exact[0] == Match { pattern_id: 0u64, start: 14u64, end: 20u64 }
+    assert got_exact[1] == Match { pattern_id: 1u64, start: 27u64, end: 32u64 }
+
+    let got_folded: Vec<Match> = Vec.new<Match>()
+    folded.find_all_into(text, mut got_folded)
+    assert got_folded.len() == 5u64
+    assert got_folded[0] == Match { pattern_id: 0u64, start: 0u64, end: 6u64 }
+    assert got_folded[1] == Match { pattern_id: 0u64, start: 7u64, end: 13u64 }
+    assert got_folded[2] == Match { pattern_id: 0u64, start: 14u64, end: 20u64 }
+    assert got_folded[3] == Match { pattern_id: 1u64, start: 21u64, end: 26u64 }
+    assert got_folded[4] == Match { pattern_id: 1u64, start: 27u64, end: 32u64 }
+}
+
+test "unicode simple fold long s and kelvin offsets" {
+    let pats = make_patterns(["key", "secret"])
+    let m = Matcher.compile(pats, true)
+
+    // "KEY ſecret" = [E2 84 AA] 'E' 'Y' ' ' [C5 BF] 'e' 'c' 'r' 'e' 't'
+    // lengths: "KEY" = 5, "KEY " = 6, "KEY ſecret" = 13
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0xE2u8)
+    raw.push_byte(0x84u8)
+    raw.push_byte(0xAAu8)
+    raw.push_str("EY ")
+    raw.push_byte(0xC5u8)
+    raw.push_byte(0xBFu8)
+    raw.push_str("ecret")
+
+    let got: Vec<Match> = Vec.new<Match>()
+    m.find_all_into(raw.view_of(), mut got)
+    assert got.len() == 2u64
+    assert got[0] == Match { pattern_id: 0u64, start: 0u64, end: 5u64 }
+    assert got[1] == Match { pattern_id: 1u64, start: 6u64, end: 13u64 }
+
+    // Exact mode must NOT fold K or ſ.
+    let exact = Matcher.compile(pats, false)
+    assert !exact.contains_any(raw.view_of())
+}
+
+test "duplicate patterns preserve registration order and early stop" {
+    let pats = make_patterns(["x", "x"])
+    let m = Matcher.compile(pats, false)
+    let ids: Vec<u64> = Vec.new<u64>()
+    m.visit("xx", |id, _, _| {
+        ids.push(id)
+        ids.len() < 2u64
+    })
+    assert ids.len() == 2u64
+    assert ids[0] == 0u64
+    assert ids[1] == 1u64
+
+    // Longer terminals precede inherited suffixes, duplicates keep order.
+    let pats2 = make_patterns(["abc", "bc", "abc", "c", "bc"])
+    let m2 = Matcher.compile(pats2, false)
+    let got: Vec<Match> = Vec.new<Match>()
+    m2.find_all_into("abc", mut got)
+    let want = reference_matches("abc", pats2, false)
+    assert_matches_eq(got, want)
+    assert got.len() == 5u64
+    assert got[0].pattern_id == 0u64
+    assert got[1].pattern_id == 2u64
+    assert got[2].pattern_id == 1u64
+    assert got[3].pattern_id == 4u64
+    assert got[4].pattern_id == 3u64
+}
+
+test "empty pattern list and empty text edge cases" {
+    let empty_pats: Vec<str> = Vec.new<str>()
+    let m0 = Matcher.compile(empty_pats, false)
+    let m1 = Matcher.compile(empty_pats, true)
+    assert m0.is_empty()
+    assert m1.is_empty()
+    assert m0.pattern_count() == 0u64
+    assert m1.pattern_count() == 0u64
+    assert !m0.contains_any("anything")
+    assert !m1.contains_any("anything")
+
+    let calls: u64 = 0u64
+    m0.visit("hello", |_, _, _| {
+        calls = calls + 1u64
+        true
+    })
+    assert calls == 0u64
+
+    let pats = make_patterns(["abc", "def"])
+    let m2 = Matcher.compile(pats, true)
+    assert !m2.is_empty()
+    assert m2.pattern_count() == 2u64
+    assert !m2.contains_any("")
+    let out: Vec<Match> = Vec.new<Match>()
+    m2.find_all_into("", mut out)
+    assert out.len() == 0u64
+}
+
+test "empty string pattern edge cases" {
+    let pats = make_patterns(["", "he", ""])
+    let m_exact = Matcher.compile(pats, false)
+    assert !m_exact.is_empty()
+    assert m_exact.pattern_count() == 3u64
+    assert !m_exact.contains_any("")
+    assert m_exact.contains_any("a")
+
+    let got: Vec<Match> = Vec.new<Match>()
+    m_exact.find_all_into("ahe", mut got)
+    // After 'a' (end=1): (0,1,1), (2,1,1)
+    // After 'h' (end=2): (0,2,2), (2,2,2)
+    // After 'e' (end=3): (1,1,3), (0,3,3), (2,3,3)
+    assert got.len() == 7u64
+    assert got[0] == Match { pattern_id: 0u64, start: 1u64, end: 1u64 }
+    assert got[1] == Match { pattern_id: 2u64, start: 1u64, end: 1u64 }
+    assert got[2] == Match { pattern_id: 0u64, start: 2u64, end: 2u64 }
+    assert got[3] == Match { pattern_id: 2u64, start: 2u64, end: 2u64 }
+    assert got[4] == Match { pattern_id: 1u64, start: 1u64, end: 3u64 }
+    assert got[5] == Match { pattern_id: 0u64, start: 3u64, end: 3u64 }
+    assert got[6] == Match { pattern_id: 2u64, start: 3u64, end: 3u64 }
+
+    // Folded empty pattern with ſ rune.
+    let pats_fold = make_patterns(["", "s"])
+    let m_fold = Matcher.compile(pats_fold, true)
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0xC5u8)
+    raw.push_byte(0xBFu8)
+    let got_f: Vec<Match> = Vec.new<Match>()
+    m_fold.find_all_into(raw.view_of(), mut got_f)
+    assert got_f.len() == 2u64
+    assert got_f[0] == Match { pattern_id: 1u64, start: 0u64, end: 2u64 }
+    assert got_f[1] == Match { pattern_id: 0u64, start: 2u64, end: 2u64 }
+}
+
+test "single byte and two byte patterns disable prefix pairs cleanly" {
+    let p1 = make_patterns(["a", "z", "xyz"])
+    let m1 = Matcher.compile(p1, true)
+    let buf1 = repeat_bytes(".", 5000u64)
+    buf1[0] = 65u8 // 'A'
+    buf1[2500] = 90u8 // 'Z'
+    buf1[4999] = 97u8 // 'a'
+    let got1: Vec<Match> = Vec.new<Match>()
+    m1.find_all_into(buf1, mut got1)
+    assert got1.len() == 3u64
+    assert got1[0] == Match { pattern_id: 0u64, start: 0u64, end: 1u64 }
+    assert got1[1] == Match { pattern_id: 1u64, start: 2500u64, end: 2501u64 }
+    assert got1[2] == Match { pattern_id: 0u64, start: 4999u64, end: 5000u64 }
+
+    let p2 = make_patterns(["ab", "cd", "efgh"])
+    let m2 = Matcher.compile(p2, false)
+    let text2: [u8] = "xxabxxcdxxefghxx"
+    let got2: Vec<Match> = Vec.new<Match>()
+    m2.find_all_into(text2, mut got2)
+    assert_matches_eq(got2, reference_matches(text2, p2, false))
+}
+
+test "prefix pairs and folded offsets across all alignments and long pattern" {
+    let long_a = repeat_str("a", 150u64)
+    let k_long_s_b = std.bytes.Bytes.new()
+    k_long_s_b.push_str("k")
+    k_long_s_b.push_str(long_a)
+    k_long_s_b.push_str("s")
+    let k_long_s = k_long_s_b.to_str() ?? ""
+
+    // Build raw = "\xffxſKey!xSKey!Keſk!K" + long_a + "ſ!\xc5\xe2key"
+    let raw_b = std.bytes.Bytes.new()
+    raw_b.push_byte(0xFFu8)
+    raw_b.push_str("x")
+    raw_b.push_byte(0xC5u8)
+    raw_b.push_byte(0xBFu8)
+    raw_b.push_byte(0xE2u8)
+    raw_b.push_byte(0x84u8)
+    raw_b.push_byte(0xAAu8)
+    raw_b.push_str("ey!xSKey!")
+    raw_b.push_byte(0xE2u8)
+    raw_b.push_byte(0x84u8)
+    raw_b.push_byte(0xAAu8)
+    raw_b.push_str("e")
+    raw_b.push_byte(0xC5u8)
+    raw_b.push_byte(0xBFu8)
+    raw_b.push_str("k!")
+    raw_b.push_byte(0xE2u8)
+    raw_b.push_byte(0x84u8)
+    raw_b.push_byte(0xAAu8)
+    raw_b.push_str(long_a)
+    raw_b.push_byte(0xC5u8)
+    raw_b.push_byte(0xBFu8)
+    raw_b.push_str("!")
+    raw_b.push_byte(0xC5u8)
+    raw_b.push_byte(0xE2u8)
+    raw_b.push_str("key")
+    let raw = raw_b.view_of()
+
+    let pset0: Vec<str> = Vec.new<str>()
+    pset0.push("xskey")
+    pset0.push("skey")
+    pset0.push("key")
+    pset0.push("kesk")
+    pset0.push(long_a.clone())
+    pset0.push(k_long_s.clone())
+    pset0.push("key")
+
+    let pset1 = make_patterns(["xskey", "sk", "k"])
+
+    let set_idx: u64 = 0u64
+    while set_idx < 2u64 {
+        let folded_idx: u64 = 0u64
+        while folded_idx < 2u64 {
+            let folded: bool = folded_idx == 1u64
+            let m = if set_idx == 0u64 { Matcher.compile(pset0, folded) } else { Matcher.compile(pset1, folded) }
+            let want = if set_idx == 0u64 { reference_matches(raw, pset0, folded) } else { reference_matches(raw, pset1, folded) }
+
+            let offset: u64 = 0u64
+            while offset < 24u64 {
+                let plen: u64 = 32u64 + offset
+                let input = std.bytes.Bytes.with_capacity(plen + raw.len)
+                let j: u64 = 0u64
+                while j < plen {
+                    input.push_byte(33u8) // '!'
+                    j = j + 1u64
+                }
+                input.push_bytes(raw)
+
+                // Full visit.
+                let got: Vec<Match> = Vec.new<Match>()
+                m.visit(input.view_of(), |id, start, end| {
+                    got.push(Match { pattern_id: id, start: start - plen, end: end - plen })
+                    true
+                })
+                assert_matches_eq(got, want)
+
+                // Early stop after 1 match.
+                if want.len() > 0u64 {
+                    let first_only: Vec<Match> = Vec.new<Match>()
+                    m.visit(input.view_of(), |id, start, end| {
+                        first_only.push(Match { pattern_id: id, start: start - plen, end: end - plen })
+                        false
+                    })
+                    assert first_only.len() == 1u64
+                    assert first_only[0] == want[0]
+                }
+                offset = offset + 1u64
+            }
+            folded_idx = folded_idx + 1u64
+        }
+        set_idx = set_idx + 1u64
+    }
+}
+
+test "prefix pair skipping across 10kb sparse buffer and tail offsets" {
+    let pats = make_patterns(["ghp_token", "sk_live_", "secret_key", "aws_access"])
+    let m = Matcher.compile(pats, true)
+
+    // 10 KiB buffer with no matches -> fast sparse skip across entire buffer.
+    let clean = repeat_bytes(".", 10240u64)
+    assert !m.contains_any(clean)
+    let empty_out: Vec<Match> = Vec.new<Match>()
+    m.find_all_into(clean, mut empty_out)
+    assert empty_out.len() == 0u64
+
+    // Sparse 12 KiB buffer with matches at varied odd/even offsets including near the end,
+    // plus a Unicode-folded match ("ſecret_Key") deep in the sparse stretch.
+    let buf = std.bytes.Bytes.with_capacity(13000u64)
+    buf.push_bytes(repeat_bytes("z", 123u64))
+    let p0: u64 = buf.len()
+    buf.push_str("GHP_TOKEN")
+    buf.push_bytes(repeat_bytes("q", 5100u64))
+    let p1: u64 = buf.len()
+    buf.push_byte(0xC5u8) // ſ
+    buf.push_byte(0xBFu8)
+    buf.push_str("ecret_")
+    buf.push_byte(0xE2u8) // K
+    buf.push_byte(0x84u8)
+    buf.push_byte(0xAAu8)
+    buf.push_str("ey")
+    let p1_end: u64 = buf.len()
+    buf.push_bytes(repeat_bytes("m", 6001u64))
+    let p2: u64 = buf.len()
+    buf.push_str("sk_live_")
+    let p2_end: u64 = buf.len()
+
+    assert m.contains_any(buf.view_of())
+    let got: Vec<Match> = Vec.new<Match>()
+    m.find_all_into(buf.view_of(), mut got)
+    assert got.len() == 3u64
+    assert got[0] == Match { pattern_id: 0u64, start: p0, end: p0 + 9u64 }
+    assert got[1] == Match { pattern_id: 2u64, start: p1, end: p1_end }
+    assert got[2] == Match { pattern_id: 1u64, start: p2, end: p2_end }
+
+    // Test matches landing at the very last bytes of a 10 KiB buffer (0..12 trailing bytes).
+    let tail: u64 = 0u64
+    while tail <= 12u64 {
+        let b = std.bytes.Bytes.with_capacity(10300u64)
+        b.push_bytes(repeat_bytes("x", 10240u64 + (tail % 7u64)))
+        let pos: u64 = b.len()
+        b.push_str("aws_access")
+        b.push_bytes(repeat_bytes("x", tail))
+        let res: Vec<Match> = Vec.new<Match>()
+        m.find_all_into(b.view_of(), mut res)
+        assert res.len() == 1u64
+        assert res[0] == Match { pattern_id: 3u64, start: pos, end: pos + 10u64 }
+        tail = tail + 1u64
+    }
+}
+
+test "adaptive dense to sparse to dense probe intervals" {
+    let pats = make_patterns(["needle"])
+    let m = Matcher.compile(pats, true)
+    let dense = repeat_bytes("ne", 2048u64) // 4096 bytes of dense prefix pairs
+    let sparse_gap = repeat_bytes("!", 4096u64)
+
+    let offset: u64 = 0u64
+    while offset < 8u64 {
+        let first_len: u64 = dense.len() - offset
+        let b = std.bytes.Bytes.with_capacity(14000u64)
+        b.push_bytes(dense.view_of()[0u64..first_len])
+        let s0: u64 = b.len()
+        b.push_str("needle")
+        b.push_bytes(sparse_gap)
+        let s1: u64 = b.len()
+        b.push_str("NEEDLE")
+        b.push_bytes(dense)
+
+        let got: Vec<Match> = Vec.new<Match>()
+        m.find_all_into(b.view_of(), mut got)
+        assert got.len() == 2u64
+        assert got[0] == Match { pattern_id: 0u64, start: s0, end: s0 + 6u64 }
+        assert got[1] == Match { pattern_id: 0u64, start: s1, end: s1 + 6u64 }
+        offset = offset + 1u64
+    }
+}
+
+test "dense 4-lane boundaries unicode and lane hit overflow fallback" {
+    let pats = make_patterns(["secret_token", "token", "key", "skey", "ksks"])
+    let filler = repeat_bytes("ke", 2048u64) // 4096 bytes -> forces dense mode + visit_dense4
+
+    // Build injection payloads including Unicode fold runes, non-fold 0xE2 smart punctuation,
+    // and >128 hits in a single lane to trigger overflow fallback cleanly.
+    let inj0 = std.bytes.of_str("secret_token")
+    let inj1_b = std.bytes.Bytes.new()
+    inj1_b.push_byte(0xC5u8)
+    inj1_b.push_byte(0xBFu8)
+    inj1_b.push_str("ecret_token")
+    let inj1 = inj1_b.into_vec()
+
+    let inj2_b = std.bytes.Bytes.new()
+    inj2_b.push_byte(0xE2u8)
+    inj2_b.push_byte(0x84u8)
+    inj2_b.push_byte(0xAAu8)
+    inj2_b.push_str("ey")
+    let inj2 = inj2_b.into_vec()
+
+    let inj3_b = std.bytes.Bytes.new()
+    inj3_b.push_byte(0xE2u8)
+    inj3_b.push_byte(0x84u8)
+    inj3_b.push_byte(0xAAu8)
+    inj3_b.push_byte(0xC5u8)
+    inj3_b.push_byte(0xBFu8)
+    inj3_b.push_byte(0xE2u8)
+    inj3_b.push_byte(0x84u8)
+    inj3_b.push_byte(0xAAu8)
+    inj3_b.push_byte(0xC5u8)
+    inj3_b.push_byte(0xBFu8)
+    let inj3 = inj3_b.into_vec()
+
+    // "smart—quote’token" (contains 0xE2 0x80 0x94 and 0xE2 0x80 0x99 — non-fold 0xE2!)
+    let inj4_b = std.bytes.Bytes.new()
+    inj4_b.push_str("smart")
+    inj4_b.push_byte(0xE2u8)
+    inj4_b.push_byte(0x80u8)
+    inj4_b.push_byte(0x94u8)
+    inj4_b.push_str("quote")
+    inj4_b.push_byte(0xE2u8)
+    inj4_b.push_byte(0x80u8)
+    inj4_b.push_byte(0x99u8)
+    inj4_b.push_str("token")
+    let inj4 = inj4_b.into_vec()
+
+    // 140 repeated "key" -> exceeds 128 hits in a single lane, forcing fallback!
+    let inj5 = repeat_bytes("key", 140u64)
+
+    let positions: [u64; 10] = [0u64, 1020u64, 1023u64, 1024u64, 1025u64, 2044u64, 2048u64, 3068u64, 3072u64, 4090u64]
+
+    let folded_i: u64 = 0u64
+    while folded_i < 2u64 {
+        let folded: bool = folded_i == 1u64
+        let m = Matcher.compile(pats, folded)
+        let inj_i: u64 = 0u64
+        while inj_i < 6u64 {
+            let pi: u64 = 0u64
+            while pi < 10u64 {
+                let pos: u64 = positions[pi]
+                let raw_b = std.bytes.Bytes.with_capacity(5000u64)
+                raw_b.push_bytes(filler.view_of()[0u64..pos])
+                if inj_i == 0u64 { raw_b.push_bytes(inj0) }
+                else if inj_i == 1u64 { raw_b.push_bytes(inj1) }
+                else if inj_i == 2u64 { raw_b.push_bytes(inj2) }
+                else if inj_i == 3u64 { raw_b.push_bytes(inj3) }
+                else if inj_i == 4u64 { raw_b.push_bytes(inj4) }
+                else { raw_b.push_bytes(inj5) }
+                raw_b.push_bytes(filler.view_of()[pos..filler.len()])
+                let raw = raw_b.view_of()
+
+                let want = reference_matches(raw, pats, folded)
+                let got: Vec<Match> = Vec.new<Match>()
+                m.find_all_into(raw, mut got)
+                assert_matches_eq(got, want)
+
+                if want.len() > 2u64 {
+                    let early: Vec<Match> = Vec.new<Match>()
+                    m.visit(raw, |id, start, end| {
+                        early.push(Match { pattern_id: id, start, end })
+                        early.len() < 2u64
+                    })
+                    assert early.len() == 2u64
+                    assert early[0] == want[0]
+                    assert early[1] == want[1]
+                }
+                pi = pi + 1u64
+            }
+            inj_i = inj_i + 1u64
+        }
+        folded_i = folded_i + 1u64
+    }
+}
+
+test "raw binary non-utf8 haystacks and patterns" {
+    let pats = make_patterns(["key", "sks", "\x00\x1b\x7f"])
+    let m_exact = Matcher.compile(pats, false)
+    let m_fold = Matcher.compile(pats, true)
+
+    // Haystack with every raw byte 0x00..0xFF, invalid UTF-8 lead bytes, and embedded matches.
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    let x: u64 = 0u64
+    while x < 256u64 {
+        b.push_byte(x.to_u8())
+        x = x + 1u64
+    }
+    b.push_byte(0xFFu8)
+    b.push_byte(0xC5u8)
+    b.push_byte(0xE2u8)
+    b.push_byte(0x84u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x1Bu8)
+    b.push_byte(0x7Fu8)
+    b.push_byte(0xFEu8)
+    b.push_byte(0xC5u8)
+    b.push_byte(0xBFu8)
+    b.push_byte(0xE2u8)
+    b.push_byte(0x84u8)
+    b.push_byte(0xAAu8)
+    b.push_byte(0xC5u8)
+    b.push_byte(0xBFu8)
+    b.push_str("KEY")
+    b.push_byte(0xC5u8) // dangling 0xC5 at EOF
+    let raw = b.view_of()
+
+    let got_exact: Vec<Match> = Vec.new<Match>()
+    m_exact.find_all_into(raw, mut got_exact)
+    assert_matches_eq(got_exact, reference_matches(raw, pats, false))
+
+    let got_fold: Vec<Match> = Vec.new<Match>()
+    m_fold.find_all_into(raw, mut got_fold)
+    assert_matches_eq(got_fold, reference_matches(raw, pats, true))
+    assert m_fold.contains_any(raw)
+}
+
+test "all 256 byte values used in patterns exact mode" {
+    // Build 128 valid 2-byte UTF-8 / ASCII patterns? Wait: in Blood `str` is UTF-8,
+    // so test all 128 ASCII bytes + multi-byte UTF-8 bytes covering high byte classes
+    // (0x80..0xBF, 0xC2..0xF4), exercising large shift values up to shift=8.
+    let pats: Vec<str> = Vec.new<str>()
+    let c: u64 = 0u64
+    while c < 128u64 {
+        let sb = std.bytes.Bytes.new()
+        sb.push_byte(c.to_u8())
+        pats.push(sb.to_str() ?? "")
+        c = c + 1u64
+    }
+    // Add UTF-8 characters covering many lead/continuation bytes so rep_count > 128 (shift = 8).
+    let cp: u32 = 0x0080u32
+    while cp < 0x0180u32 {
+        let sb = std.bytes.Bytes.new()
+        let _ = sb.push_scalar(cp)
+        pats.push(sb.to_str() ?? "")
+        cp = cp + 1u32
+    }
+    let m = Matcher.compile(pats, false)
+    assert m.pattern_count() == pats.len()
+
+    let text_b = std.bytes.Bytes.new()
+    text_b.push_str("Az0!")
+    let _ = text_b.push_scalar(0x00E9u32) // é
+    let _ = text_b.push_scalar(0x017Fu32) // ſ
+    let got: Vec<Match> = Vec.new<Match>()
+    m.find_all_into(text_b.view_of(), mut got)
+    assert_matches_eq(got, reference_matches(text_b.view_of(), pats, false))
+    assert got.len() == 6u64
+}
+
+test "unreachable non-ascii pattern with fold_ascii true" {
+    let pats = make_patterns(["café", "secret"])
+    let m = Matcher.compile(pats, true)
+    assert m.pattern_count() == 2u64
+    assert !m.is_empty()
+
+    let got: Vec<Match> = Vec.new<Match>()
+    m.find_all_into("café SECRET café", mut got)
+    assert got.len() == 1u64
+    assert got[0] == Match { pattern_id: 1u64, start: 6u64, end: 12u64 }
+
+    // All patterns unreachable.
+    let only_non_ascii = make_patterns(["café", "naïve"])
+    let m2 = Matcher.compile(only_non_ascii, true)
+    assert !m2.contains_any("café naïve CAFÉ")
+}
+
+test "find_all_into appends to existing output vector" {
+    let pats = make_patterns(["foo", "bar"])
+    let m = Matcher.compile(pats, false)
+    let out: Vec<Match> = Vec.new<Match>()
+    out.push(Match { pattern_id: 99u64, start: 0u64, end: 0u64 })
+    m.find_all_into("xxfooyybarzz", mut out)
+    assert out.len() == 3u64
+    assert out[0] == Match { pattern_id: 99u64, start: 0u64, end: 0u64 }
+    assert out[1] == Match { pattern_id: 0u64, start: 2u64, end: 5u64 }
+    assert out[2] == Match { pattern_id: 1u64, start: 7u64, end: 10u64 }
+}
+
+test "pseudo-random differential parity against reference" {
+    let pats = make_patterns(["sks", "ksk", "sks", "key", "secret", "kes"])
+    let m_exact = Matcher.compile(pats, false)
+    let m_fold = Matcher.compile(pats, true)
+
+    // Deterministic xorshift64 stream mixing ASCII, ſ, K, and raw non-UTF-8 bytes.
+    let state: u64 = 0x9E3779B97F4A7C15u64
+    let b = std.bytes.Bytes.with_capacity(6000u64)
+    let n: u64 = 0u64
+    while n < 4800u64 {
+        state = state ^ (state << 13u64)
+        state = state ^ (state >> 7u64)
+        state = state ^ (state << 17u64)
+        let r: u64 = state % 20u64
+        if r == 0u64 { b.push_byte(115u8) } // 's'
+        else if r == 1u64 { b.push_byte(83u8) } // 'S'
+        else if r == 2u64 { b.push_byte(107u8) } // 'k'
+        else if r == 3u64 { b.push_byte(75u8) } // 'K'
+        else if r == 4u64 { b.push_byte(101u8) } // 'e'
+        else if r == 5u64 { b.push_byte(69u8) } // 'E'
+        else if r == 6u64 { b.push_byte(121u8) } // 'y'
+        else if r == 7u64 { b.push_byte(0xC5u8); b.push_byte(0xBFu8) } // ſ
+        else if r == 8u64 { b.push_byte(0xE2u8); b.push_byte(0x84u8); b.push_byte(0xAAu8) } // K
+        else if r == 9u64 { b.push_byte(0xC5u8) } // invalid lone 0xC5
+        else if r == 10u64 { b.push_byte(0xE2u8); b.push_byte(0x80u8) } // non-fold 0xE2
+        else if r == 11u64 { b.push_byte(0xFFu8) }
+        else { b.push_str("c") }
+        n = n + 1u64
+    }
+    let raw = b.view_of()
+
+    let got_exact: Vec<Match> = Vec.new<Match>()
+    m_exact.find_all_into(raw, mut got_exact)
+    assert_matches_eq(got_exact, reference_matches(raw, pats, false))
+
+    let got_fold: Vec<Match> = Vec.new<Match>()
+    m_fold.find_all_into(raw, mut got_fold)
+    assert_matches_eq(got_fold, reference_matches(raw, pats, true))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_helper(m: Matcher, text: [u8]) -> u64 {
+    let count: u64 = 0u64
+    m.visit(text, |_, _, _| {
+        count = count + 1u64
+        true
+    })
+    count
+}
+
+test "zero heap allocations during ASCII sparse and dense scans" {
+    let pats = make_patterns(["needle", "secret", "token"])
+    let m = Matcher.compile(pats, true)
+
+    // Sparse 8 KiB ASCII buffer.
+    let sparse_b = std.bytes.Bytes.with_capacity(8200u64)
+    sparse_b.push_bytes(repeat_bytes(".", 4000u64))
+    sparse_b.push_str("NEEDLE")
+    sparse_b.push_bytes(repeat_bytes(".", 4000u64))
+    sparse_b.push_str("token")
+    let sparse_hits = zero_alloc_scan_helper(m, sparse_b.view_of())
+    assert sparse_hits == 2u64
+
+    // Dense 8 KiB ASCII buffer (exercises visit_dense4!).
+    let dense_b = std.bytes.Bytes.with_capacity(8300u64)
+    dense_b.push_bytes(repeat_bytes("ne", 2048u64))
+    dense_b.push_str("secret")
+    dense_b.push_bytes(repeat_bytes("ne", 2048u64))
+    let dense_hits = zero_alloc_scan_helper(m, dense_b.view_of())
+    assert dense_hits == 1u64
+}
+
+test "unicode sentinel selective activation for s and k combinations" {
+    // 1. Neither 's' nor 'k' in patterns.
+    let p_none = make_patterns(["alpha", "beta"])
+    let m_none = Matcher.compile(p_none, true)
+    let b0 = std.bytes.Bytes.new()
+    b0.push_byte(0xC5u8); b0.push_byte(0xBFu8)
+    b0.push_byte(0xE2u8); b0.push_byte(0x84u8); b0.push_byte(0xAAu8)
+    b0.push_str("ALPHA")
+    b0.push_byte(0xE2u8); b0.push_byte(0x80u8); b0.push_byte(0x94u8) // —
+    b0.push_str("beta")
+    let g0: Vec<Match> = Vec.new<Match>()
+    m_none.find_all_into(b0.view_of(), mut g0)
+    assert_matches_eq(g0, reference_matches(b0.view_of(), p_none, true))
+    assert g0.len() == 2u64
+
+    // 2. Only 's' (no 'k').
+    let p_s = make_patterns(["secret", "pass"])
+    let m_s = Matcher.compile(p_s, true)
+    let b1 = std.bytes.Bytes.new()
+    b1.push_byte(0xE2u8); b1.push_byte(0x84u8); b1.push_byte(0xAAu8) // K
+    b1.push_byte(0xC5u8); b1.push_byte(0xBFu8); b1.push_str("ecret") // ſecret
+    b1.push_str("pa"); b1.push_byte(0xC5u8); b1.push_byte(0xBFu8); b1.push_byte(0xC5u8); b1.push_byte(0xBFu8) // paſſ
+    b1.push_byte(0xC5u8); b1.push_byte(0xBFu8); b1.push_byte(0xE2u8); b1.push_byte(0x84u8); b1.push_byte(0xAAu8); b1.push_str("ecret") // ſKecret (no match)
+    let g1: Vec<Match> = Vec.new<Match>()
+    m_s.find_all_into(b1.view_of(), mut g1)
+    assert_matches_eq(g1, reference_matches(b1.view_of(), p_s, true))
+    assert g1.len() == 2u64
+
+    // 3. Only 'k' (no 's').
+    let p_k = make_patterns(["token", "api_key"])
+    let m_k = Matcher.compile(p_k, true)
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("api_"); b2.push_byte(0xC5u8); b2.push_byte(0xBFu8); b2.push_byte(0xE2u8); b2.push_byte(0x84u8); b2.push_byte(0xAAu8); b2.push_str("ey") // api_ſKey (no match)
+    b2.push_str("api_"); b2.push_byte(0xE2u8); b2.push_byte(0x84u8); b2.push_byte(0xAAu8); b2.push_str("ey") // api_Key
+    b2.push_str("to"); b2.push_byte(0xE2u8); b2.push_byte(0x84u8); b2.push_byte(0xAAu8); b2.push_str("en") // toKen
+    let g2: Vec<Match> = Vec.new<Match>()
+    m_k.find_all_into(b2.view_of(), mut g2)
+    assert_matches_eq(g2, reference_matches(b2.view_of(), p_k, true))
+    assert g2.len() == 2u64
+}
+
+test "unicode fold prefix pairs all 3-byte positions and 4096 chunk straddle" {
+    let pats = make_patterns(["abs", "abk", "asb", "akb", "sab", "kab", "sks", "ksk"])
+    let m = Matcher.compile(pats, true)
+
+    // Test every placement of ſ/K in bytes 0, 1, 2 at both even and odd offsets inside sparse 10 KiB buffer.
+    let parity: u64 = 0u64
+    while parity < 2u64 {
+        let b = std.bytes.Bytes.with_capacity(12000u64)
+        b.push_bytes(repeat_bytes("z", 5000u64 + parity))
+        b.push_str("ab"); b.push_byte(0xC5u8); b.push_byte(0xBFu8); b.push_str("zzz")
+        b.push_str("ab"); b.push_byte(0xE2u8); b.push_byte(0x84u8); b.push_byte(0xAAu8); b.push_str("zzz")
+        b.push_str("a"); b.push_byte(0xC5u8); b.push_byte(0xBFu8); b.push_str("bzzz")
+        b.push_str("a"); b.push_byte(0xE2u8); b.push_byte(0x84u8); b.push_byte(0xAAu8); b.push_str("bzzz")
+        b.push_byte(0xC5u8); b.push_byte(0xBFu8); b.push_str("abzzz")
+        b.push_byte(0xE2u8); b.push_byte(0x84u8); b.push_byte(0xAAu8); b.push_str("abzzz")
+        b.push_byte(0xC5u8); b.push_byte(0xBFu8); b.push_byte(0xE2u8); b.push_byte(0x84u8); b.push_byte(0xAAu8); b.push_byte(0xC5u8); b.push_byte(0xBFu8); b.push_str("zzz")
+        b.push_byte(0xE2u8); b.push_byte(0x84u8); b.push_byte(0xAAu8); b.push_byte(0xC5u8); b.push_byte(0xBFu8); b.push_byte(0xE2u8); b.push_byte(0x84u8); b.push_byte(0xAAu8)
+        b.push_bytes(repeat_bytes("z", 5000u64))
+
+        let got: Vec<Match> = Vec.new<Match>()
+        m.find_all_into(b.view_of(), mut got)
+        assert_matches_eq(got, reference_matches(b.view_of(), pats, true))
+        assert got.len() == 8u64
+        parity = parity + 1u64
+    }
+
+    // Straddle 4096-byte chunk boundary with ſ (at 4095) and K (at 4094 and 4095) in dense mode.
+    let straddle_pats = make_patterns(["secret", "key"])
+    let ms = Matcher.compile(straddle_pats, true)
+    let dense_fill = repeat_bytes("ke", 2048u64) // 4096 bytes
+    let cuts: [u64; 3] = [4094u64, 4095u64, 4096u64]
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let cut: u64 = cuts[ci]
+        // Straddle with ſecret
+        let b1 = std.bytes.Bytes.with_capacity(5000u64)
+        b1.push_bytes(dense_fill.view_of()[0u64..cut])
+        b1.push_byte(0xC5u8); b1.push_byte(0xBFu8); b1.push_str("ecret")
+        b1.push_bytes(repeat_bytes("z", 200u64))
+        let g1: Vec<Match> = Vec.new<Match>()
+        ms.find_all_into(b1.view_of(), mut g1)
+        assert_matches_eq(g1, reference_matches(b1.view_of(), straddle_pats, true))
+
+        // Straddle with Key
+        let b2 = std.bytes.Bytes.with_capacity(5000u64)
+        b2.push_bytes(dense_fill.view_of()[0u64..cut])
+        b2.push_byte(0xE2u8); b2.push_byte(0x84u8); b2.push_byte(0xAAu8); b2.push_str("ey")
+        b2.push_bytes(repeat_bytes("z", 200u64))
+        let g2: Vec<Match> = Vec.new<Match>()
+        ms.find_all_into(b2.view_of(), mut g2)
+        assert_matches_eq(g2, reference_matches(b2.view_of(), straddle_pats, true))
+        ci = ci + 1u64
+    }
+
+    // Truncated Unicode fold lead bytes at EOF must never read out of bounds.
+    let eof1 = std.bytes.Bytes.new()
+    eof1.push_bytes(repeat_bytes("z", 200u64))
+    eof1.push_byte(0xC5u8)
+    assert !ms.contains_any(eof1.view_of())
+
+    let eof2 = std.bytes.Bytes.new()
+    eof2.push_bytes(repeat_bytes("z", 200u64))
+    eof2.push_byte(0xE2u8)
+    eof2.push_byte(0x84u8)
+    assert !ms.contains_any(eof2.view_of())
+
+    let eof3 = std.bytes.Bytes.new()
+    eof3.push_bytes(dense_fill)
+    eof3.push_byte(0xE2u8)
+    assert !ms.contains_any(eof3.view_of())
+}

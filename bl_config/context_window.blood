@@ -1,0 +1,322 @@
+namespace bl_config
+
+@derive(Copy, std.Eq)
+pub enum WindowMode {
+    None,
+    Cols,
+    Box,
+}
+
+@derive(Copy, std.Eq)
+pub struct ContextWindow {
+    pub mode: WindowMode,
+    pub cols_before: u64,
+    pub cols_after: u64,
+    pub lines_before: u64,
+    pub lines_after: u64,
+    pub has_cols: bool,
+}
+
+pub fn ContextWindow.empty() -> ContextWindow {
+    ContextWindow {
+        mode: WindowMode.None,
+        cols_before: 0u64,
+        cols_after: 0u64,
+        lines_before: 0u64,
+        lines_after: 0u64,
+        has_cols: false,
+    }
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+/// Parse the directional line/column window grammar shared by `--match-context`
+/// and rule component `within` fields.
+pub fn parse_window(spec: str) -> ContextWindow fails { ConfigError } {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() || trimmed == "0" {
+        return ContextWindow.empty()
+    }
+
+    let cols_before: u64 = 0u64
+    let cols_after: u64 = 0u64
+    let cols_bidir: u64 = 0u64
+    let lines_before: u64 = 0u64
+    let lines_after: u64 = 0u64
+    let lines_bidir: u64 = 0u64
+    let has_lines: bool = false
+    let has_cols: bool = false
+
+    let tokens = trimmed.split(",")
+    for raw_tok in tokens {
+        let tok = raw_tok.trim()
+        if tok.is_empty() {
+            fail ConfigError { msg: "empty token in context window \"$trimmed\"" }
+        }
+        let b: [u8] = tok
+        let pos: u64 = 0u64
+        // 0 = bidirectional, 1 = before ('-'), 2 = after ('+')
+        let dir: u8 = 0u8
+        if b[0] == '-' {
+            dir = 1u8
+            pos = 1u64
+        } else if b[0] == '+' {
+            dir = 2u8
+            pos = 1u64
+        }
+
+        if pos >= b.len || b[pos] < '0' || b[pos] > '9' {
+            fail ConfigError { msg: "invalid context window token \"$tok\"" }
+        }
+
+        // Match Go strconv.Atoi on 64-bit platforms (max signed 64-bit int).
+        let amount: u64 = 0u64
+        let max_div10: u64 = 922337203685477580u64
+        while pos < b.len && b[pos] >= '0' && b[pos] <= '9' {
+            let d: u64 = (b[pos] - '0').to_u64()
+            if amount > max_div10 || (amount == max_div10 && d > 7u64) {
+                fail ConfigError { msg: "invalid context window amount in \"$tok\": value out of range" }
+            }
+            amount = amount * 10u64 + d
+            pos = pos + 1u64
+        }
+
+        let is_lines: bool = false
+        if pos == b.len {
+            is_lines = false
+        } else if pos + 1u64 == b.len {
+            let u = b[pos]
+            if u == 'C' || u == 'c' {
+                is_lines = false
+            } else if u == 'L' || u == 'l' {
+                is_lines = true
+            } else {
+                fail ConfigError { msg: "invalid context window token \"$tok\"" }
+            }
+        } else {
+            fail ConfigError { msg: "invalid context window token \"$tok\"" }
+        }
+
+        if is_lines {
+            has_lines = true
+            let adj = if amount > 0u64 { amount - 1u64 } else { 0u64 }
+            if dir == 1u8 {
+                lines_before = max_u64(lines_before, adj)
+            } else if dir == 2u8 {
+                lines_after = max_u64(lines_after, adj)
+            } else {
+                lines_bidir = max_u64(lines_bidir, adj)
+            }
+        } else {
+            has_cols = true
+            if dir == 1u8 {
+                cols_before = max_u64(cols_before, amount)
+            } else if dir == 2u8 {
+                cols_after = max_u64(cols_after, amount)
+            } else {
+                cols_bidir = max_u64(cols_bidir, amount)
+            }
+        }
+    }
+
+    let final_cols_before = max_u64(cols_before, cols_bidir)
+    let final_cols_after = max_u64(cols_after, cols_bidir)
+
+    if has_lines {
+        ContextWindow {
+            mode: WindowMode.Box,
+            cols_before: final_cols_before,
+            cols_after: final_cols_after,
+            lines_before: max_u64(lines_before, lines_bidir),
+            lines_after: max_u64(lines_after, lines_bidir),
+            has_cols: has_cols,
+        }
+    } else if has_cols {
+        ContextWindow {
+            mode: WindowMode.Cols,
+            cols_before: final_cols_before,
+            cols_after: final_cols_after,
+            lines_before: 0u64,
+            lines_after: 0u64,
+            has_cols: true,
+        }
+    } else {
+        fail ConfigError { msg: "invalid context window \"$trimmed\"" }
+    }
+}
+
+/// Check whether a component match lies within the proximity window of a primary match.
+/// Matches Go `scan.withinProximity` (`scan/scanner.go`).
+pub fn within_proximity(
+    w: ContextWindow,
+    raw_len: u64,
+    prim_start_byte: u64,
+    prim_end_byte: u64,
+    prim_start_line: u64,
+    prim_end_line: u64,
+    prim_start_col: u64,
+    prim_end_col: u64,
+    comp_start_byte: u64,
+    comp_start_line: u64,
+    comp_start_col: u64,
+) -> bool {
+    match w.mode {
+        WindowMode.None => true,
+        WindowMode.Cols => {
+            let lo = sat_sub_u64(prim_start_byte, w.cols_before)
+            let hi = min_u64(sat_add_u64(prim_end_byte, w.cols_after), raw_len)
+            comp_start_byte >= lo && comp_start_byte < hi
+        },
+        WindowMode.Box => {
+            let min_line = sat_sub_u64(prim_start_line, w.lines_before)
+            let max_line = sat_add_u64(prim_end_line, w.lines_after)
+            if comp_start_line < min_line || comp_start_line > max_line {
+                return false
+            }
+            if prim_start_line == prim_end_line && (w.cols_before > 0u64 || w.cols_after > 0u64) {
+                if comp_start_col == 0u64 {
+                    return false
+                }
+                let comp_col = comp_start_col - 1u64
+                let prim_col_start = sat_sub_u64(prim_start_col, 1u64)
+                let win_start = sat_sub_u64(prim_col_start, w.cols_before)
+                let win_end = sat_add_u64(prim_end_col, w.cols_after)
+                return comp_col >= win_start && comp_col < win_end
+            }
+            true
+        },
+    }
+}
+
+priv fn rfind_byte_before(raw: [u8], end_excl: u64, needle: u8) -> Option<u64> {
+    let i = end_excl
+    while i > 0u64 {
+        i = i - 1u64
+        if raw[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_byte_range(raw: [u8], start_incl: u64, end_excl: u64, needle: u8) -> Option<u64> {
+    let i = start_incl
+    while i < end_excl {
+        if raw[i] == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Extract the match context window around a match in `raw`.
+/// Matches Go `contextwindow.Extract` (`internal/contextwindow/contextwindow.go`).
+pub fn extract_match_context(
+    w: ContextWindow,
+    raw: [u8],
+    _line_offsets: [u64],
+    start_byte: u64,
+    end_byte: u64,
+    _start_line: u64,
+    _end_line: u64,
+    _start_col: u64,
+    _end_col: u64,
+) -> str {
+    if w.mode == WindowMode.None || raw.len == 0u64 {
+        return ""
+    }
+
+    let ms = min_u64(start_byte, raw.len)
+    let me = min_u64(end_byte, raw.len)
+    if me < ms {
+        me = ms
+    }
+
+    match w.mode {
+        WindowMode.None => "",
+        WindowMode.Cols => {
+            let s = sat_sub_u64(ms, w.cols_before)
+            let e = min_u64(sat_add_u64(me, w.cols_after), raw.len)
+            std.text.from_utf8_lossy(raw[s..e])
+        },
+        WindowMode.Box => {
+            let line_start: u64 = match rfind_byte_before(raw, ms, 10u8) {
+                .Some(idx) => idx + 1u64,
+                .None => 0u64,
+            }
+            let line_end: u64 = find_byte_range(raw, me, raw.len, 10u8) ?? raw.len
+
+            let ctx_start = line_start
+            let lb: u64 = 0u64
+            while lb < w.lines_before && ctx_start > 0u64 {
+                ctx_start = match rfind_byte_before(raw, ctx_start - 1u64, 10u8) {
+                    .Some(idx) => idx + 1u64,
+                    .None => 0u64,
+                }
+                lb = lb + 1u64
+            }
+
+            let ctx_end = line_end
+            let la: u64 = 0u64
+            while la < w.lines_after && ctx_end < raw.len {
+                match find_byte_range(raw, ctx_end + 1u64, raw.len, 10u8) {
+                    .Some(idx) => {
+                        ctx_end = idx
+                    },
+                    .None => {
+                        ctx_end = raw.len
+                        break
+                    },
+                }
+                la = la + 1u64
+            }
+
+            let match_has_nl = find_byte_range(raw, ms, me, 10u8).is_some()
+            if !match_has_nl && (w.cols_before > 0u64 || w.cols_after > 0u64) {
+                let match_col = ms - line_start
+                let match_len = me - ms
+                let clip_start = sat_sub_u64(match_col, w.cols_before)
+                let clip_end = sat_add_u64(sat_add_u64(match_col, match_len), w.cols_after)
+
+                let out = std.bytes.Bytes.with_capacity(ctx_end - ctx_start)
+                let pos = ctx_start
+                let first = true
+                loop {
+                    let seg_end = find_byte_range(raw, pos, ctx_end, 10u8) ?? ctx_end
+                    let seg_len = seg_end - pos
+                    let ls = if seg_len <= clip_start { 0u64 } else { clip_start }
+                    let le = min_u64(clip_end, seg_len)
+                    if !first {
+                        out.push_byte(10u8)
+                    }
+                    first = false
+                    if ls < le {
+                        out.push_bytes(raw[pos + ls..pos + le])
+                    }
+                    if seg_end >= ctx_end {
+                        break
+                    }
+                    pos = seg_end + 1u64
+                }
+                std.text.from_utf8_lossy(out.view_of())
+            } else {
+                std.text.from_utf8_lossy(raw[ctx_start..ctx_end])
+            }
+        },
+    }
+}

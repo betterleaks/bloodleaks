@@ -1,0 +1,3606 @@
+namespace bloodleaks
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_FINDINGS: u8 = 1u8
+pub const EXIT_ERROR: u8 = 2u8
+
+pub const LOG_TRACE: u64 = 0u64
+pub const LOG_DEBUG: u64 = 1u64
+pub const LOG_INFO: u64 = 2u64
+pub const LOG_WARN: u64 = 3u64
+pub const LOG_ERROR: u64 = 4u64
+pub const LOG_FATAL: u64 = 5u64
+
+priv const MAX_COMMIT_LIST_BYTES: u64 = 268_435_456u64
+priv const GIT_MAX_BLOB_MIB_LIMIT: u64 = 4096u64
+priv const GIT_MAX_WORKERS: u64 = 16u64
+priv const MAX_BYTE_SIZE: u64 = 9_223_372_036_854_775_807u64 // i64::MAX
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CommandKind {
+    Help,
+    Version,
+    Filesystem,
+    Git,
+    Container,
+    Auto,
+    Validate,
+    Analyze,
+    Redact,
+    ConfigCheck,
+    ConfigShowToml,
+    ConfigShowIds,
+    ConfigPath,
+    ConfigHash,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CliParseError {
+    pub msg: str,
+}
+
+pub struct CliArgs {
+    pub command: CommandKind = CommandKind.Help,
+    pub config_path: str = "",
+    pub log_level: str = "info",
+    pub no_color: bool = false,
+    pub regex_engine: str = "re2",
+    pub jobs: u64 = 0u64,
+    pub max_decode_depth: u64 = bl_types.DEFAULT_DECODE_DEPTH,
+    pub max_archive_depth: u64 = bl_types.DEFAULT_ARCHIVE_DEPTH,
+    pub max_target_megabytes: u64 = 0u64,
+    pub follow_symlinks: bool = false,
+    pub disable_rules: Vec<str>,
+    pub isolate_rules: Vec<str>,
+    pub ignore_file: str = "",
+    pub ignore_file_set: bool = false,
+    pub hmac_key: Option<str> = .None,
+    pub allow_signatures: Vec<str>,
+    pub no_allow_signatures: bool = false,
+    pub output: str = "",
+    pub jsonl: bool = false,
+    pub silent: bool = false,
+    pub no_banner: bool = false,
+    pub confidence: str = "",
+    pub redact: u64 = 0u64,
+    pub match_context: str = "",
+    pub exit_code: u8 = EXIT_FINDINGS,
+    pub validate: Option<bool> = .None,
+    pub analyze: Option<bool> = .None,
+    pub status_filter: str = "",
+    pub provider_workers: u64 = 10u64,
+    pub provider_debug: bool = false,
+    pub provider_timeout_ms: u64 = 10_000u64,
+    pub provider_max_requests: u64 = 0u64,
+    pub provider_rps: f64 = 0.0,
+    pub provider_rps_rules: Vec<str>,
+    pub provider_env_vars: Vec<str>,
+    pub cred_components: Vec<str>,
+    pub cred_captures: Vec<str>,
+    pub cred_simple: bool = false,
+    pub redact_whole: bool = false,
+    pub redact_line_buffered: bool = false,
+    pub redact_replacement: str = bl_redact.DEFAULT_REPLACEMENT,
+    pub redact_set_attrs: Vec<str>,
+    pub hash_rule: str = "",
+    pub git_max_blob_mib: u64 = 64u64,
+    pub git_revision: str = "",
+    pub git_commit_list_file: str = "",
+    pub git_max_commits: u64 = 0u64,
+    pub git_since: str = "",
+    pub git_until: str = "",
+    pub git_author: str = "",
+    pub git_committer: str = "",
+    pub git_platform: str = "",
+    pub git_allow_external_objects: bool = false,
+    pub git_include: Vec<str>,
+    pub git_exclude: Vec<str>,
+    pub container_archives: Vec<str>,
+    pub container_layouts: Vec<str>,
+    pub container_daemon: str = "",
+    pub container_daemon_set: bool = false,
+    pub container_daemon_host: str = "",
+    pub container_daemon_host_set: bool = false,
+    pub container_platforms: Vec<str>,
+    pub container_anonymous: bool = false,
+    pub container_credential_helpers: bool = false,
+    pub container_plain_http: bool = false,
+    pub container_max_file_size: u64 = 0u64,
+    pub container_max_archive_size: u64 = 0u64,
+    pub positionals: Vec<str>,
+}
+
+pub fn CliArgs.default() -> CliArgs {
+    CliArgs {
+        command: CommandKind.Help,
+        config_path: "",
+        log_level: "info",
+        no_color: false,
+        regex_engine: "re2",
+        jobs: 0u64,
+        max_decode_depth: bl_types.DEFAULT_DECODE_DEPTH,
+        max_archive_depth: bl_types.DEFAULT_ARCHIVE_DEPTH,
+        max_target_megabytes: 0u64,
+        follow_symlinks: false,
+        disable_rules: Vec.new(),
+        isolate_rules: Vec.new(),
+        ignore_file: "",
+        ignore_file_set: false,
+        hmac_key: .None,
+        allow_signatures: Vec.new(),
+        no_allow_signatures: false,
+        output: "",
+        jsonl: false,
+        silent: false,
+        no_banner: false,
+        confidence: "",
+        redact: 0u64,
+        match_context: "",
+        exit_code: EXIT_FINDINGS,
+        validate: .None,
+        analyze: .None,
+        status_filter: "",
+        provider_workers: 10u64,
+        provider_debug: false,
+        provider_timeout_ms: 10_000u64,
+        provider_max_requests: 0u64,
+        provider_rps: 0.0,
+        provider_rps_rules: Vec.new(),
+        provider_env_vars: Vec.new(),
+        cred_components: Vec.new(),
+        cred_captures: Vec.new(),
+        cred_simple: false,
+        redact_whole: false,
+        redact_line_buffered: false,
+        redact_replacement: bl_redact.DEFAULT_REPLACEMENT,
+        redact_set_attrs: Vec.new(),
+        hash_rule: "",
+        git_max_blob_mib: 64u64,
+        git_revision: "",
+        git_commit_list_file: "",
+        git_max_commits: 0u64,
+        git_since: "",
+        git_until: "",
+        git_author: "",
+        git_committer: "",
+        git_platform: "",
+        git_allow_external_objects: false,
+        git_include: Vec.new(),
+        git_exclude: Vec.new(),
+        container_archives: Vec.new(),
+        container_layouts: Vec.new(),
+        container_daemon: "",
+        container_daemon_set: false,
+        container_daemon_host: "",
+        container_daemon_host_set: false,
+        container_platforms: Vec.new(),
+        container_anonymous: false,
+        container_credential_helpers: false,
+        container_plain_http: false,
+        container_max_file_size: 0u64,
+        container_max_archive_size: 0u64,
+        positionals: Vec.new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logging & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+pub fn parse_log_level(level: str) -> Option<u64> {
+    let low = std.text.lower(level)
+    if low == "trace" { return .Some(LOG_TRACE) }
+    if low == "debug" { return .Some(LOG_DEBUG) }
+    if low == "info" { return .Some(LOG_INFO) }
+    if low == "warn" { return .Some(LOG_WARN) }
+    if low == "err" || low == "error" { return .Some(LOG_ERROR) }
+    if low == "fatal" { return .Some(LOG_FATAL) }
+    .None
+}
+
+/// Formats a `std.time.Timestamp` + local timezone offset (seconds) in Go `time.Kitchen` format
+/// (e.g. `"9:27AM"`, `"12:04PM"`).
+pub fn format_kitchen_time(wall: std.time.Timestamp, offset_s: i64) -> str {
+    let local_secs: i64 = std.i64.div_floor(wall.ns, 1_000_000_000i64) + offset_s
+    let rem_s: i64 = ((local_secs % 86_400i64) + 86_400i64) % 86_400i64
+    let hour24: u64 = (rem_s / 3_600i64).to_u64()
+    let minute: u64 = ((rem_s % 3_600i64) / 60i64).to_u64()
+    let ampm: str = if hour24 < 12u64 { "AM" } else { "PM" }
+    let hmod: u64 = hour24 % 12u64
+    let hour12: u64 = if hmod == 0u64 { 12u64 } else { hmod }
+    let min_str: str = if minute < 10u64 { "0$minute" } else { "$minute" }
+    "${hour12}:${min_str}${ampm}"
+}
+
+/// Quotes a structured log value using Go `logging.quoteValue` rules (only when spaces, quotes,
+/// backslashes, or non-printable ASCII bytes appear).
+pub fn quote_log_value(val: str) -> str {
+    let b: [u8] = val
+    let needs_quote: bool = for i in 0u64..b.len {
+        let ch = b[i]
+        if ch < 0x20u8 || ch > 0x7Eu8 || ch == 32u8 || ch == 92u8 || ch == 34u8 {
+            break true
+        }
+    } else { false }
+    if !needs_quote {
+        return val.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len + 4u64)
+    out.push_byte(34u8)
+    for i in 0u64..b.len {
+        let ch = b[i]
+        if ch == 7u8 { out.push_str("\\a") }
+        else if ch == 8u8 { out.push_str("\\b") }
+        else if ch == 12u8 { out.push_str("\\f") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else if ch == 9u8 { out.push_str("\\t") }
+        else if ch == 11u8 { out.push_str("\\v") }
+        else if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 92u8 { out.push_str("\\\\") }
+        else if ch < 0x20u8 || ch == 0x7Fu8 {
+            out.push_str("\\x")
+            out.push_hex(ch.to_u64(), 2u64, std.enc.Case.Lower)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte(34u8)
+    out.into_str_lossy()
+}
+
+priv fn push_ansi_colored(mut out: std.bytes.Bytes, text: str, ansi_code: u64, bold: bool, colors: bool) {
+    if !colors || (!bold && ansi_code == 0u64) {
+        out.push_str(text)
+        return
+    }
+    out.push_str("\x1b[")
+    if bold {
+        out.push_byte(49u8)
+        if ansi_code != 0u64 {
+            out.push_byte(59u8)
+            out.push_u64(ansi_code)
+        }
+    } else {
+        out.push_u64(ansi_code)
+    }
+    out.push_byte(109u8)
+    out.push_str(text)
+    out.push_str("\x1b[0m")
+}
+
+/// Formats one structured console log line matching Go `internal/logging/console.go` byte-for-byte.
+pub fn format_console_log_line(
+    kitchen_time: str,
+    level: u64,
+    msg: str,
+    attrs: Vec<(str, str)>,
+    colors: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + msg.len())
+    push_ansi_colored(mut out, kitchen_time, 90u64, false, colors)
+    out.push_byte(32u8)
+
+    let (tag, lvl_color): (str, u64) = if level == LOG_TRACE {
+        ("TRC", 34u64)
+    } else if level == LOG_DEBUG {
+        ("DBG", 0u64)
+    } else if level == LOG_INFO {
+        ("INF", 32u64)
+    } else if level == LOG_WARN {
+        ("WRN", 33u64)
+    } else if level == LOG_ERROR {
+        ("ERR", 31u64)
+    } else {
+        ("FTL", 31u64)
+    }
+    push_ansi_colored(mut out, tag, lvl_color, false, colors)
+
+    if !msg.is_empty() {
+        out.push_byte(32u8)
+        push_ansi_colored(mut out, msg, 0u64, level >= LOG_INFO, colors)
+    }
+
+    if !attrs.is_empty() {
+        let sorted: Vec<(str, str)> = Vec.with_capacity(attrs.len())
+        for i in 0u64..attrs.len() {
+            let (k, v) = attrs[i]
+            sorted.push((k.clone(), v.clone()))
+        }
+        // Sort alphabetically, placing "error" first (matching Go sortedAttrKeys)
+        let i: u64 = 1u64
+        while i < sorted.len() {
+            let j = i
+            while j > 0u64 {
+                let (kp, _) = sorted[j - 1u64]
+                let (kc, _) = sorted[j]
+                let prev_err = kp == "error"
+                let cur_err = kc == "error"
+                let in_order = if prev_err && !cur_err {
+                    true
+                } else if !prev_err && cur_err {
+                    false
+                } else {
+                    kp <= kc
+                }
+                if in_order { break }
+                sorted.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
+        }
+        for k_idx in 0u64..sorted.len() {
+            let (k, v) = sorted[k_idx]
+            out.push_byte(32u8)
+            push_ansi_colored(mut out, "${k}=", 36u64, false, colors)
+            let qv = quote_log_value(v)
+            if k == "error" {
+                push_ansi_colored(mut out, qv, 31u64, true, colors)
+            } else {
+                out.push_str(qv)
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn log_event_with_color(
+    configured_level: u64,
+    colors: bool,
+    level: u64,
+    msg: str,
+    attrs: Vec<(str, str)>,
+) needs { std.sys.Stdio, std.sys.Clock } {
+    if level < configured_level {
+        return
+    }
+    let wall = std.sys.Clock.wall()
+    let offset_s: i64 = try { std.sys.Clock.zone_offset(wall)? } catch { std.sys.IoError { .. } => 0i64 }
+    let line = format_console_log_line(format_kitchen_time(wall, offset_s), level, msg, attrs, colors)
+    std.sys.Stdio.eprintln(line)
+}
+
+pub fn log_msg_with_color(
+    configured_level: u64,
+    colors: bool,
+    level: u64,
+    msg: str,
+) needs { std.sys.Stdio, std.sys.Clock } {
+    log_event_with_color(configured_level, colors, level, msg, Vec.new())
+}
+
+pub fn log_event(
+    configured_level: u64,
+    no_color: bool,
+    level: u64,
+    msg: str,
+    attrs: Vec<(str, str)>,
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    if level < configured_level {
+        return
+    }
+    let colors = !no_color && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    log_event_with_color(configured_level, colors, level, msg, attrs)
+}
+
+pub fn log_msg(
+    configured_level: u64,
+    no_color: bool,
+    level: u64,
+    msg: str,
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    log_event(configured_level, no_color, level, msg, Vec.new())
+}
+
+priv fn write_stdout_checked(data: [u8]) -> u8 needs { std.sys.Stdio } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(data)
+    match res {
+        .Ok(_) => EXIT_OK,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: failed writing to stdout: ${format_io_error(err)}")
+            EXIT_ERROR
+        },
+    }
+}
+
+priv fn print_banner(no_color: bool) needs { std.sys.Stdio, std.sys.Env } {
+    let use_color = !no_color
+        && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+        && (std.sys.Env.var("TERM") ?? "") != "dumb"
+        && std.sys.Stdio.is_tty(2i32)
+    let logo = if use_color {
+        let tile = "\x1b[1;38;2;255;255;255;48;2;15;89;132m"
+        let rst = "\x1b[0m"
+        "  ${tile}        ${rst}\n  ${tile}  +  ○  ${rst}\n  ${tile}     ▾  ${rst}\n  ${tile}        ${rst}"
+    } else {
+        "  + ○\n    ▾"
+    }
+    std.sys.Stdio.eprintln("\n$logo\n\n  bloodleaks ${bl_types.VERSION}\n")
+}
+
+priv fn print_usage() -> u8 needs { std.sys.Stdio } {
+    let help = "Usage: bloodleaks [flags] <command> [args...]\n\nBloodleaks scans code, past or present, for secrets (Blood CLI)\n\nCommands:\n  filesystem, fs [paths...]     Scan files and directories\n  git [repo]                    Scan local Git repositories\n  container, docker [images...] Scan container images, archives, or OCI layouts\n  auto [targets...]             Detect and scan local paths (default)\n  validate --rule ID [secret]   Validate a single credential directly\n  analyze --rule ID [secret]    Validate and analyze a single credential directly\n  redact [file]                 Redact detected secrets in text or streams\n  config check [path]           Validate config and regexes\n  config show [toml|ids] [path] Print resolved config or rule IDs\n  config path                   Print resolved config source\n  config hash [--rule ID] [path] Print config or rule SHA-256 hash\n  version                       Display bloodleaks version\n\nGlobal Flags:\n  -c, --config=PATH             Config file path\n  -l, --log-level=LEVEL         trace, debug, info, warn, error, fatal (default: info)\n      --no-color                Disable ANSI colors\n      --regex-engine=ENGINE     re2 or stdlib (default: re2)\n  -V, --version                 Print version and quit\n  -h, --help                    Show help\n\nScanning & Output Flags:\n  -j, --jobs=N                  Worker concurrency (0 = automatic)\n      --max-decode-depth=N      Recursive decoding depth (default: 5)\n      --max-archive-depth=N     Recursive archive depth (default: 8)\n      --max-target-megabytes=N  Skip files larger than N MB (0 = unlimited)\n      --follow-symlinks         Follow symlinks to files and directories\n  -dr, --disable-rule=ID        Disable rule by ID (repeatable)\n  -ir, --isolate-rule=ID        Only enable rule by ID (repeatable)\n      --ignore-file=PATH        Value fingerprints ignore file\n      --hmac-key=KEY            HMAC fingerprint key\n      --allow-signature=MARKER  Literal inline allow marker (repeatable)\n      --no-allow-signatures     Disable all allow markers\n  -o, --output=PATH             Write report to PATH (.json, .jsonl, or '-')\n      --jsonl                   Emit findings as JSONL\n  -s, --silent                  Suppress terminal findings and banner\n      --no-banner               Suppress banner\n      --confidence=LEVEL        Minimum confidence: low, medium, high\n      --redact[=PERCENT]        Redact secrets (bare = 100, or 0..100)\n      --match-context=SPEC      Context around match (e.g. 2L, 100C)\n      --exit-code=N             Exit code when findings exist (default: 1)\n\nValidation & Analysis Flags:\n  -v, --validate                Validate detected credentials against provider APIs\n  -a, --analyze                 Analyze credential identity and permissions (implies --validate)\n      --status=LIST             Filter statuses: valid, needs_validation, invalid, revoked, error, unknown, none\n      --provider-workers=N      Concurrent provider workers (default: 10)\n      --provider-debug          Include sanitized HTTP debug metadata in output\n      --provider-timeout=DUR    Per-request timeout (e.g. 10s, 500ms, 1m; default: 10s)\n      --provider-max-requests=N Maximum requests per provider origin (0 = unlimited)\n      --provider-rps=RPS        Global provider requests per second (0 = unlimited)\n      --provider-rps-rule=R=RPS Per-rule request rate as RULE=RPS (repeatable)\n      --provider-env-vars=NAME  Allowlisted env var names for provider Expr (repeatable)\n\nDirect Credential Flags (validate / analyze):\n      --rule=RULE-ID            Credential rule ID (required)\n      --component=RULE=SECRET   Companion component secret (repeatable)\n      --capture=NAME=VALUE      Capture value or RULE:NAME=VALUE (repeatable)\n      --simple                  Print only the uppercase status\n\nRedaction Flags (redact):\n      --whole                   Buffer the whole input to match across fragment boundaries\n      --line-buffered           Scan each line independently and flush lines in input order\n      --replacement=TEXT        Replacement text; use {n} to number distinct values (default: [REDACTED])\n      --set-attr=KEY=VALUE      Set a source attribute for prefilter/rules (repeatable)\n\nGit Source Flags:\n      --revision=REV            Revision or range (A..B) to scan\n      --commit-list-file=PATH   File of full commit IDs (one per line, or '-')\n      --max-commits=N           Limit selected commits (0 = unlimited)\n      --since=DATE              Minimum committer date (RFC3339 or YYYY-MM-DD)\n      --until=DATE              Maximum committer date (RFC3339 or YYYY-MM-DD)\n      --author=REGEX            Regex matching author name and email\n      --committer=REGEX         Regex matching committer name and email\n      --platform=PLATFORM       github, gitlab, azuredevops, gitea, bitbucket, unknown, none\n      --git-max-blob-mib=N      Skip blobs larger than N MiB (default: 64, max: 4096)\n      --allow-external-objects  Allow Git storage outside the repository\n      --include=RESOURCES       Add Git resources (repeatable or comma-separated)\n      --exclude=RESOURCES       Remove Git resources (repeatable or comma-separated)\n\nContainer Source Flags:\n      --archive=PATH            Docker save or OCI image archive (repeatable)\n      --oci-layout=PATH         OCI image layout directory (repeatable)\n      --daemon=RUNTIME          Export local images via engine API: docker or podman\n      --daemon-host=URL         Override engine connection (unix://, npipe://, tcp://, http(s)://)\n      --platform=OS/ARCH[/VAR]  Select os/architecture[/variant] (repeatable; default: all)\n      --anonymous               Ignore all registry credentials, including credential helpers\n      --credential-helpers      Allow executing configured Docker credential helpers\n      --plain-http              Use unencrypted HTTP for registry access\n      --max-file-size=SIZE      Maximum layer file size (e.g. 250MiB; 0 = unlimited)\n      --max-archive-size=SIZE   Maximum expanded outer archive bytes (0 = 20 GiB)\n"
+    write_stdout_checked(help)
+}
+
+// ---------------------------------------------------------------------------
+// CLI Argument Parser (Flag-Before-Command Routing + Shorthands)
+// ---------------------------------------------------------------------------
+
+/// Translates `-dr` / `-dr=...` and `-ir` / `-ir=...` before `--` into their long forms,
+/// matching Go `expandRuleFlagShorthands`.
+pub fn expand_rule_shorthands(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(args.len())
+    let flags_ended = false
+    for arg in args {
+        if flags_ended {
+            out.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            flags_ended = true
+            out.push(arg.clone())
+            continue
+        }
+        if arg == "-dr" {
+            out.push("--disable-rule")
+        } else if arg.starts_with("-dr=") {
+            let tail: view str = arg[4u64..arg.len()]
+            out.push("--disable-rule=$tail")
+        } else if arg == "-ir" {
+            out.push("--isolate-rule")
+        } else if arg.starts_with("-ir=") {
+            let tail: view str = arg[4u64..arg.len()]
+            out.push("--isolate-rule=$tail")
+        } else {
+            out.push(arg.clone())
+        }
+    }
+    out
+}
+
+priv fn parse_bool_str(val: str, flag_name: str) -> bool fails { CliParseError } {
+    let low = std.text.lower(val)
+    if low == "true" || low == "1" || low == "yes" {
+        return true
+    }
+    if low == "false" || low == "0" || low == "no" {
+        return false
+    }
+    fail CliParseError { msg: "invalid boolean value \"$val\" for $flag_name" }
+}
+
+priv fn parse_f64_flag(val: str, flag_name: str) -> f64 fails { CliParseError } {
+    try {
+        std.num.parse_f64(val.trim())?
+    } catch {
+        std.Malformed { .. } => {
+            fail CliParseError { msg: "invalid number \"$val\" for $flag_name" }
+        },
+    }
+}
+
+/// Parses a Go-style duration string (e.g. `10s`, `500ms`, `1m30s`, `2m`, `1h`, `0`) into milliseconds.
+pub fn parse_duration_ms(raw: str) -> u64 fails { CliParseError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail CliParseError { msg: "invalid duration \"$raw\": empty" }
+    }
+    if s == "0" {
+        return 0u64
+    }
+    let b: [u8] = s
+    let n = b.len
+    if b[0] == 45u8 {
+        fail CliParseError { msg: "invalid duration \"$raw\": must be non-negative" }
+    }
+    let pos: u64 = 0u64
+    let total_ns: f64 = 0.0
+    while pos < n {
+        let num_start = pos
+        while pos < n && ((b[pos] >= 48u8 && b[pos] <= 57u8) || b[pos] == 46u8) {
+            pos += 1u64
+        }
+        if pos == num_start {
+            fail CliParseError { msg: "invalid duration \"$raw\"" }
+        }
+        let num_str: view str = s[num_start..pos]
+        let num_val = parse_f64_flag(num_str.to_owned(), "--provider-timeout")?
+        let unit_start = pos
+        while pos < n && !(b[pos] >= 48u8 && b[pos] <= 57u8) && b[pos] != 46u8 {
+            pos += 1u64
+        }
+        let unit: view str = s[unit_start..pos]
+        let mult_ns: f64 = if unit == "ns" {
+            1.0
+        } else if unit == "us" || unit == "µs" || unit == "μs" {
+            1_000.0
+        } else if unit == "ms" {
+            1_000_000.0
+        } else if unit == "s" {
+            1_000_000_000.0
+        } else if unit == "m" {
+            60_000_000_000.0
+        } else if unit == "h" {
+            3_600_000_000_000.0
+        } else {
+            fail CliParseError { msg: "invalid duration \"$raw\": unknown unit \"$unit\"" }
+        }
+        total_ns = total_ns + num_val * mult_ns
+    }
+    let ms_f = total_ns / 1_000_000.0
+    if ms_f > 0.0 && ms_f < 1.0 {
+        return 1u64
+    }
+    ms_f.to_u64()
+}
+
+pub fn parse_provider_rule_rps(values: Vec<str>) -> Map<str, f64> fails { CliParseError } {
+    let rates: Map<str, f64> = Map.new()
+    for val in values {
+        let b: [u8] = val
+        let eq = std.bytes.find_byte(b, 0u64, b.len, 61u8)
+        if eq >= b.len {
+            fail CliParseError { msg: "invalid --provider-rps-rule \"$val\": expected RULE=RPS" }
+        }
+        let rule_id: str = val[0u64..eq].trim().clone()
+        let raw_rps: str = val[(eq + 1u64)..b.len].trim().clone()
+        if rule_id.is_empty() {
+            fail CliParseError { msg: "invalid --provider-rps-rule \"$val\": rule ID cannot be empty" }
+        }
+        if rates.get_view(rule_id) is .Some {
+            fail CliParseError { msg: "duplicate --provider-rps-rule for rule \"$rule_id\"" }
+        }
+        let rps = parse_f64_flag(raw_rps, "--provider-rps-rule")?
+        if rps != rps || rps <= 0.0 || rps > 1.0e18 {
+            fail CliParseError { msg: "invalid rate for rule \"$rule_id\": must be greater than zero" }
+        }
+        rates.insert(rule_id, rps)
+    }
+    move rates
+}
+
+pub fn parse_status_filter(raw: str) -> Set<str> fails { CliParseError } {
+    let allowed: Set<str> = Set.new()
+    if raw.trim().is_empty() {
+        return move allowed
+    }
+    for part in raw.split(",") {
+        let tok = std.text.lower(part.trim())
+        if tok.is_empty() {
+            continue
+        }
+        if tok == "none" {
+            allowed.insert("")
+        } else if bl_types.is_valid_status(tok) {
+            allowed.insert(tok)
+        } else {
+            fail CliParseError { msg: "invalid --status \"$tok\" (valid values: valid, needs_validation, invalid, revoked, error, unknown, none)" }
+        }
+    }
+    move allowed
+}
+
+priv fn parse_u64_flag(val: str, flag_name: str) -> u64 fails { CliParseError } {
+    try {
+        std.num.parse_u64(val)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail CliParseError { msg: "invalid integer value \"$val\" for $flag_name" }
+        },
+    }
+}
+
+priv fn byte_size_unit_multiplier(unit: str) -> Option<u64> {
+    if unit.is_empty() || unit == "b" {
+        return .Some(1u64)
+    }
+    if unit == "k" || unit == "kb" {
+        return .Some(1_000u64)
+    }
+    if unit == "m" || unit == "mb" {
+        return .Some(1_000_000u64)
+    }
+    if unit == "g" || unit == "gb" {
+        return .Some(1_000_000_000u64)
+    }
+    if unit == "t" || unit == "tb" {
+        return .Some(1_000_000_000_000u64)
+    }
+    if unit == "p" || unit == "pb" {
+        return .Some(1_000_000_000_000_000u64)
+    }
+    if unit == "e" || unit == "eb" {
+        return .Some(1_000_000_000_000_000_000u64)
+    }
+    if unit == "ki" || unit == "kib" {
+        return .Some(1_024u64)
+    }
+    if unit == "mi" || unit == "mib" {
+        return .Some(1_048_576u64)
+    }
+    if unit == "gi" || unit == "gib" {
+        return .Some(1_073_741_824u64)
+    }
+    if unit == "ti" || unit == "tib" {
+        return .Some(1_099_511_627_776u64)
+    }
+    if unit == "pi" || unit == "pib" {
+        return .Some(1_125_899_906_842_624u64)
+    }
+    if unit == "ei" || unit == "eib" {
+        return .Some(1_152_921_504_606_846_976u64)
+    }
+    .None
+}
+
+/// Parses a human-readable byte size string (e.g. `250MiB`, `1.5GB`, `1024`) matching
+/// Go `cmd/size_flag.go` (`dustin/go-humanize.ParseBytes`), rejecting empty, negative,
+/// unknown suffixes, and values exceeding `i64::MAX` (`9_223_372_036_854_775_807`).
+pub fn parse_byte_size(raw: str) -> u64 fails { CliParseError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail CliParseError { msg: "invalid byte size \"$raw\": must not be empty" }
+    }
+    let b: [u8] = trimmed
+    let n = b.len
+    if b[0u64] == 45u8 {
+        fail CliParseError { msg: "invalid byte size \"$raw\": must be non-negative" }
+    }
+
+    let pos: u64 = 0u64
+    let int_part: u64 = 0u64
+    let has_digits = false
+    while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
+        has_digits = true
+        let d = (b[pos] - 48u8).to_u64()
+        if int_part > (MAX_BYTE_SIZE - d) / 10u64 {
+            fail CliParseError { msg: "size \"$raw\" overflows int64 (max $MAX_BYTE_SIZE bytes)" }
+        }
+        int_part = int_part * 10u64 + d
+        pos += 1u64
+    }
+
+    let frac_start: u64 = pos
+    let frac_end: u64 = pos
+    if pos < n && b[pos] == 46u8 {
+        pos += 1u64
+        frac_start = pos
+        while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
+            has_digits = true
+            pos += 1u64
+        }
+        frac_end = pos
+    }
+
+    if !has_digits {
+        fail CliParseError { msg: "invalid byte size \"$raw\"" }
+    }
+
+    let suffix_view: view str = trimmed[pos..n]
+    let unit = std.text.lower(suffix_view.trim())
+    let mult = match byte_size_unit_multiplier(unit) {
+        .Some(m) => m,
+        .None => fail CliParseError { msg: "invalid byte size \"$raw\": unknown unit \"$unit\"" },
+    }
+
+    if int_part > MAX_BYTE_SIZE / mult {
+        fail CliParseError { msg: "size \"$raw\" overflows int64 (max $MAX_BYTE_SIZE bytes)" }
+    }
+    let whole_bytes = int_part * mult
+
+    let frac_bytes: u64 = 0u64
+    if frac_end > frac_start {
+        let idx = frac_end
+        while idx > frac_start {
+            idx -= 1u64
+            let d = (b[idx] - 48u8).to_u64()
+            frac_bytes = (d * mult + frac_bytes) / 10u64
+        }
+    }
+
+    if frac_bytes > MAX_BYTE_SIZE - whole_bytes {
+        fail CliParseError { msg: "size \"$raw\" overflows int64 (max $MAX_BYTE_SIZE bytes)" }
+    }
+    whole_bytes + frac_bytes
+}
+
+priv fn container_options_from_args(
+    args: CliArgs,
+    prefilter_expr: str,
+    log_level: u64,
+) -> bl_container.ContainerScanOptions {
+    bl_container.ContainerScanOptions {
+        images: args.positionals.clone(),
+        archives: args.container_archives.clone(),
+        layouts: args.container_layouts.clone(),
+        daemon: args.container_daemon.clone(),
+        daemon_host: args.container_daemon_host.clone(),
+        platforms: args.container_platforms.clone(),
+        anonymous: args.container_anonymous,
+        credential_helpers: args.container_credential_helpers,
+        plain_http: args.container_plain_http,
+        max_file_size: args.container_max_file_size,
+        max_archive_size: args.container_max_archive_size,
+        max_archive_depth: args.max_archive_depth,
+        prefilter_expr: prefilter_expr.clone(),
+        jobs: args.jobs,
+        log_level,
+    }
+}
+
+priv fn push_csv_rule_ids(mut dst: Vec<str>, val: str) {
+    let parts = val.split(",")
+    for p in move parts {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() {
+            dst.push(move trimmed)
+        }
+    }
+}
+
+priv fn push_csv_git_resources(mut dst: Vec<str>, val: str) {
+    let parts = val.split(",")
+    for p in move parts {
+        dst.push(move p)
+    }
+}
+
+priv fn is_valid_git_platform(p: str) -> bool {
+    p.is_empty()
+        || p == "unknown"
+        || p == "none"
+        || p == "github"
+        || p == "gitlab"
+        || p == "azuredevops"
+        || p == "gitea"
+        || p == "bitbucket"
+}
+
+priv fn parse_ascii_digits(b: [u8], start: u64, count: u64) -> Option<u64> {
+    if start + count > b.len {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..(start + count) {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2u64 {
+        let leap = (year % 4u64 == 0u64 && year % 100u64 != 0u64) || (year % 400u64 == 0u64)
+        return if leap { 29u64 } else { 28u64 }
+    }
+    if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 {
+        return 30u64
+    }
+    31u64
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Parses a Git history timestamp flag (`--since` / `--until`).
+/// Matches Go `cmd/git.go`: accepts RFC3339 (e.g. `"2021-10-12T13:00:50Z"`,
+/// `"2021-10-12T15:00:50+02:00"`, fractional seconds) or `"YYYY-MM-DD"` (UTC midnight
+/// for `--since`; +86399s inclusive on whole-second committer timestamps for `--until`).
+pub fn parse_git_time_flag(s: str, is_until: bool) -> i64 fails { CliParseError } {
+    let b: [u8] = s
+    let n = b.len
+    if n < 10u64 || b[4u64] != 45u8 || b[7u64] != 45u8 {
+        fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+    }
+    let year_u = match parse_ascii_digits(b, 0u64, 4u64) {
+        .Some(v) => v,
+        .None => fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" },
+    }
+    let month_u = match parse_ascii_digits(b, 5u64, 2u64) {
+        .Some(v) => v,
+        .None => fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" },
+    }
+    let day_u = match parse_ascii_digits(b, 8u64, 2u64) {
+        .Some(v) => v,
+        .None => fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" },
+    }
+    if month_u < 1u64 || month_u > 12u64 {
+        fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+    }
+    let max_day = days_in_month(year_u, month_u)
+    if day_u < 1u64 || day_u > max_day {
+        fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+    }
+
+    let days = days_from_civil(year_u.to_i64(), month_u.to_i64(), day_u.to_i64())
+    let base_day_unix = days * 86400i64
+
+    if n == 10u64 {
+        return if is_until { base_day_unix + 86399i64 } else { base_day_unix }
+    }
+
+    if n < 20u64 || (b[10u64] != 84u8 && b[10u64] != 116u8) || b[13u64] != 58u8 || b[16u64] != 58u8 {
+        fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+    }
+    let hour_u = match parse_ascii_digits(b, 11u64, 2u64) {
+        .Some(v) => v,
+        .None => fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" },
+    }
+    let min_u = match parse_ascii_digits(b, 14u64, 2u64) {
+        .Some(v) => v,
+        .None => fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" },
+    }
+    let sec_u = match parse_ascii_digits(b, 17u64, 2u64) {
+        .Some(v) => v,
+        .None => fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" },
+    }
+    if hour_u > 23u64 || min_u > 59u64 || sec_u > 59u64 {
+        fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+    }
+
+    let pos: u64 = 19u64
+    if pos < n && b[pos] == 46u8 {
+        pos += 1u64
+        let frac_start = pos
+        while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 {
+            pos += 1u64
+        }
+        if pos == frac_start {
+            fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+        }
+    }
+
+    if pos >= n {
+        fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+    }
+    let tz_offset: i64 = if b[pos] == 90u8 || b[pos] == 122u8 {
+        if pos + 1u64 != n {
+            fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+        }
+        0i64
+    } else if b[pos] == 43u8 || b[pos] == 45u8 {
+        let sign: i64 = if b[pos] == 43u8 { 1i64 } else { -1i64 }
+        if pos + 6u64 != n || b[pos + 3u64] != 58u8 {
+            fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+        }
+        let tz_h = match parse_ascii_digits(b, pos + 1u64, 2u64) {
+            .Some(v) => v,
+            .None => fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" },
+        }
+        let tz_m = match parse_ascii_digits(b, pos + 4u64, 2u64) {
+            .Some(v) => v,
+            .None => fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" },
+        }
+        if tz_h > 23u64 || tz_m > 59u64 {
+            fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+        }
+        sign * (tz_h.to_i64() * 3600i64 + tz_m.to_i64() * 60i64)
+    } else {
+        fail CliParseError { msg: "invalid history date \"$s\"; use RFC3339 or YYYY-MM-DD" }
+    }
+
+    let local_secs = base_day_unix
+        + hour_u.to_i64() * 3600i64
+        + min_u.to_i64() * 60i64
+        + sec_u.to_i64()
+    local_secs - tz_offset
+}
+
+priv fn is_ascii_hex_byte(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8)
+        || (ch >= 97u8 && ch <= 102u8)
+        || (ch >= 65u8 && ch <= 70u8)
+}
+
+priv fn is_git_object_hash(s: str) -> bool {
+    let b: [u8] = s
+    if b.len != 40u64 && b.len != 64u64 {
+        return false
+    }
+    for i in 0u64..b.len {
+        if !is_ascii_hex_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a newline-separated commit list enforcing `max_bytes`, trimming each line,
+/// skipping blank lines, validating 40- or 64-hex commit IDs, and deduplicating case-insensitively.
+pub fn parse_commit_list_bytes(data: [u8], max_bytes: u64) -> Vec<str> fails { CliParseError } {
+    if data.len > max_bytes {
+        let mib = max_bytes / 1_048_576u64
+        if mib > 0u64 {
+            fail CliParseError { msg: "commit list exceeds $mib MiB" }
+        }
+        fail CliParseError { msg: "commit list exceeds $max_bytes bytes" }
+    }
+    let commits: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let n = data.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(data, pos, n, 10u8)
+        let line_slice: [u8] = data[pos..nl]
+        let line_str = try {
+            std.text.from_utf8_slice(line_slice)?
+        } catch {
+            std.Malformed { .. } => fail CliParseError { msg: "commit list contains invalid UTF-8" },
+        }
+        let trimmed = line_str.trim()
+        if !trimmed.is_empty() {
+            if !is_git_object_hash(trimmed) {
+                fail CliParseError { msg: "invalid commit ID \"$trimmed\"; use a full object ID" }
+            }
+            let norm = std.text.lower(trimmed)
+            if seen.insert(move norm) {
+                commits.push(move trimmed)
+            }
+        }
+        if nl >= n {
+            break
+        }
+        pos = nl + 1u64
+    }
+    commits
+}
+
+/// Reads `--commit-list-file` from `path` (or stdin when `path == "-"`), capped at 256 MiB.
+pub fn read_commit_list_file(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { CliParseError } {
+    let buf = std.bytes.Bytes.new()
+    if path == "-" {
+        loop {
+            if buf.len() > MAX_COMMIT_LIST_BYTES {
+                fail CliParseError { msg: "commit list exceeds 256 MiB" }
+            }
+            let rem = (MAX_COMMIT_LIST_BYTES + 1u64) - buf.len()
+            let got = try {
+                std.sys.Stdio.read_in_max(mut buf, rem)?
+            } catch {
+                err => fail CliParseError { msg: "read commit list: ${format_io_error(err)}" },
+            }
+            if got == 0u64 {
+                break
+            }
+        }
+    } else {
+        let fd = try {
+            std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        } catch {
+            err => fail CliParseError { msg: "open commit list \"$path\": ${format_io_error(err)}" },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        loop {
+            if buf.len() > MAX_COMMIT_LIST_BYTES {
+                fail CliParseError { msg: "commit list exceeds 256 MiB" }
+            }
+            let rem = (MAX_COMMIT_LIST_BYTES + 1u64) - buf.len()
+            let got = try {
+                std.sys.Fs.read_some_max(fd, mut buf, rem)?
+            } catch {
+                err => fail CliParseError { msg: "read commit list \"$path\": ${format_io_error(err)}" },
+            }
+            if got == 0u64 {
+                break
+            }
+        }
+    }
+    parse_commit_list_bytes(buf.view_of(), MAX_COMMIT_LIST_BYTES)?
+}
+
+priv fn split_flag_eq(arg: str) -> (str, Option<str>) {
+    let b: [u8] = arg
+    let eq = std.bytes.find_byte(b, 0u64, b.len, 61u8) // '='
+    if eq < b.len {
+        let k: view str = arg[0u64..eq]
+        let v: view str = arg[(eq + 1u64)..b.len]
+        (k.to_owned(), .Some(v.to_owned()))
+    } else {
+        (arg.clone(), .None)
+    }
+}
+
+priv fn take_flag_value(
+    flag_name: str,
+    move inline_val: Option<str>,
+    args: Vec<str>,
+    mut idx: u64,
+) -> str fails { CliParseError } {
+    match move inline_val {
+        .Some(v) => v,
+        .None => {
+            if idx + 1u64 >= args.len() {
+                fail CliParseError { msg: "flag $flag_name requires a value" }
+            }
+            idx += 1u64
+            args[idx].clone()
+        },
+    }
+}
+
+/// Parses Betterleaks v2 CLI arguments, supporting flags before or after subcommands,
+/// `--flag=val` and `--flag val`, `-dr`/`-ir` shorthands, `--redact` and `--redact=N`,
+/// `--` end-of-flags delimiter, and default `auto` routing.
+pub fn parse_cli_args(raw_args: Vec<str>) -> CliArgs fails { CliParseError } {
+    let out = CliArgs.default()
+    if raw_args.is_empty() {
+        out.command = CommandKind.Help
+        return out
+    }
+
+    let args = expand_rule_shorthands(raw_args)
+    let cmd_set = false
+    let in_config = false
+    let config_sub_set = false
+    let in_config_show = false
+    let show_mode_set = false
+    let flags_ended = false
+    let regex_engine_set = false
+    let regexp_engine_val = ""
+    let regexp_engine_set = false
+    let raw_platforms: Vec<str> = Vec.new()
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if flags_ended {
+            if !cmd_set {
+                out.command = CommandKind.Auto
+                cmd_set = true
+            }
+            out.positionals.push(arg.clone())
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            flags_ended = true
+            i += 1u64
+            continue
+        }
+
+        if arg.starts_with("-") && arg != "-" {
+            let (name, inline_val) = split_flag_eq(arg)
+
+            if name == "-h" || name == "--help" {
+                out.command = CommandKind.Help
+                return out
+            } else if name == "-V" || name == "--version" {
+                out.command = CommandKind.Version
+                return out
+            } else if name == "-c" || name == "--config" {
+                out.config_path = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "-l" || name == "--log-level" {
+                out.log_level = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--no-color" {
+                out.no_color = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--regex-engine" {
+                out.regex_engine = take_flag_value(name, move inline_val, args, mut i)?
+                regex_engine_set = true
+            } else if name == "--regexp-engine" {
+                regexp_engine_val = take_flag_value(name, move inline_val, args, mut i)?
+                regexp_engine_set = true
+            } else if name == "-j" || name == "--jobs" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.jobs = parse_u64_flag(raw_v, name)?
+            } else if name == "--max-decode-depth" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.max_decode_depth = parse_u64_flag(raw_v, name)?
+            } else if name == "--max-archive-depth" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.max_archive_depth = parse_u64_flag(raw_v, name)?
+            } else if name == "--max-target-megabytes" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.max_target_megabytes = parse_u64_flag(raw_v, name)?
+            } else if name == "--follow-symlinks" {
+                out.follow_symlinks = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--disable-rule" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                push_csv_rule_ids(mut out.disable_rules, raw_v)
+            } else if name == "--isolate-rule" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                push_csv_rule_ids(mut out.isolate_rules, raw_v)
+            } else if name == "--ignore-file" {
+                out.ignore_file = take_flag_value(name, move inline_val, args, mut i)?
+                out.ignore_file_set = true
+            } else if name == "--hmac-key" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.hmac_key = .Some(move raw_v)
+            } else if name == "--allow-signature" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                if raw_v.is_empty() {
+                    fail CliParseError { msg: "--allow-signature must not be empty" }
+                }
+                out.allow_signatures.push(move raw_v)
+            } else if name == "--no-allow-signatures" {
+                out.no_allow_signatures = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "-o" || name == "--output" {
+                out.output = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--jsonl" {
+                out.jsonl = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "-s" || name == "--silent" {
+                out.silent = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--no-banner" {
+                out.no_banner = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--confidence" {
+                out.confidence = std.text.lower(take_flag_value(name, move inline_val, args, mut i)?)
+            } else if name == "--redact" {
+                match move inline_val {
+                    .None => {
+                        out.redact = 100u64
+                    },
+                    .Some(v) => {
+                        let pct = parse_u64_flag(v, name)?
+                        if pct > 100u64 {
+                            fail CliParseError { msg: "invalid redaction percentage \"$v\": must be 0..100" }
+                        }
+                        out.redact = pct
+                    },
+                }
+            } else if name == "--match-context" {
+                out.match_context = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--exit-code" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                let code = parse_u64_flag(raw_v, name)?
+                if code > 255u64 {
+                    fail CliParseError { msg: "invalid exit code \"$raw_v\": must be 0..255" }
+                }
+                out.exit_code = code.to_u8()
+            } else if name == "-v" || name == "--validate" {
+                let bv = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+                out.validate = .Some(bv)
+            } else if name == "-a" || name == "--analyze" {
+                let bv = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+                out.analyze = .Some(bv)
+            } else if name == "--status" {
+                out.status_filter = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--provider-workers" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.provider_workers = parse_u64_flag(raw_v, name)?
+            } else if name == "--provider-debug" {
+                out.provider_debug = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--provider-timeout" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.provider_timeout_ms = parse_duration_ms(raw_v)?
+            } else if name == "--provider-max-requests" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.provider_max_requests = parse_u64_flag(raw_v, name)?
+            } else if name == "--provider-rps" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                let rps = parse_f64_flag(raw_v, name)?
+                if rps != rps || rps < 0.0 || rps > 1.0e18 {
+                    fail CliParseError { msg: "--provider-rps: must be a finite non-negative number" }
+                }
+                out.provider_rps = rps
+            } else if name == "--provider-rps-rule" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.provider_rps_rules.push(move raw_v)
+            } else if name == "--provider-env-vars" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                push_csv_rule_ids(mut out.provider_env_vars, raw_v)
+            } else if name == "--component" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.cred_components.push(move raw_v)
+            } else if name == "--capture" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.cred_captures.push(move raw_v)
+            } else if name == "--simple" {
+                out.cred_simple = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--whole" {
+                out.redact_whole = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--line-buffered" {
+                out.redact_line_buffered = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--replacement" {
+                out.redact_replacement = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--set-attr" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.redact_set_attrs.push(move raw_v)
+            } else if name == "--rule" {
+                out.hash_rule = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--git-max-blob-mib" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                let mib = parse_u64_flag(raw_v, name)?
+                if mib == 0u64 || mib > GIT_MAX_BLOB_MIB_LIMIT {
+                    fail CliParseError { msg: "invalid --git-max-blob-mib \"$raw_v\": must be between 1 and $GIT_MAX_BLOB_MIB_LIMIT" }
+                }
+                out.git_max_blob_mib = mib
+            } else if name == "--revision" {
+                out.git_revision = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--commit-list-file" {
+                out.git_commit_list_file = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--max-commits" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.git_max_commits = parse_u64_flag(raw_v, name)?
+            } else if name == "--since" {
+                out.git_since = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--until" {
+                out.git_until = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--author" {
+                out.git_author = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--committer" {
+                out.git_committer = take_flag_value(name, move inline_val, args, mut i)?
+            } else if name == "--platform" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                raw_platforms.push(move raw_v)
+            } else if name == "--allow-external-objects" {
+                out.git_allow_external_objects = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--include" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                push_csv_git_resources(mut out.git_include, raw_v)
+            } else if name == "--exclude" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                push_csv_git_resources(mut out.git_exclude, raw_v)
+            } else if name == "--archive" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.container_archives.push(move raw_v)
+            } else if name == "--oci-layout" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.container_layouts.push(move raw_v)
+            } else if name == "--daemon" {
+                out.container_daemon = take_flag_value(name, move inline_val, args, mut i)?
+                out.container_daemon_set = true
+            } else if name == "--daemon-host" {
+                out.container_daemon_host = take_flag_value(name, move inline_val, args, mut i)?
+                out.container_daemon_host_set = true
+            } else if name == "--anonymous" {
+                out.container_anonymous = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--credential-helpers" {
+                out.container_credential_helpers = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--plain-http" {
+                out.container_plain_http = match move inline_val {
+                    .Some(v) => parse_bool_str(v, name)?,
+                    .None => true,
+                }
+            } else if name == "--max-file-size" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.container_max_file_size = parse_byte_size(raw_v)?
+            } else if name == "--max-archive-size" {
+                let raw_v = take_flag_value(name, move inline_val, args, mut i)?
+                out.container_max_archive_size = parse_byte_size(raw_v)?
+            } else {
+                fail CliParseError { msg: "unknown flag \"$name\"" }
+            }
+
+            i += 1u64
+            continue
+        }
+
+        // Positional token: route subcommands first.
+        if !cmd_set {
+            if arg == "filesystem" || arg == "fs" {
+                out.command = CommandKind.Filesystem
+                cmd_set = true
+            } else if arg == "git" {
+                out.command = CommandKind.Git
+                cmd_set = true
+            } else if arg == "container" || arg == "docker" {
+                out.command = CommandKind.Container
+                cmd_set = true
+            } else if arg == "auto" {
+                out.command = CommandKind.Auto
+                cmd_set = true
+            } else if arg == "validate" {
+                out.command = CommandKind.Validate
+                cmd_set = true
+            } else if arg == "analyze" {
+                out.command = CommandKind.Analyze
+                cmd_set = true
+            } else if arg == "redact" {
+                out.command = CommandKind.Redact
+                cmd_set = true
+            } else if arg == "version" {
+                out.command = CommandKind.Version
+                cmd_set = true
+            } else if arg == "config" {
+                in_config = true
+                cmd_set = true
+            } else {
+                out.command = CommandKind.Auto
+                cmd_set = true
+                out.positionals.push(arg.clone())
+            }
+        } else if in_config && !config_sub_set {
+            if arg == "check" {
+                out.command = CommandKind.ConfigCheck
+                config_sub_set = true
+            } else if arg == "show" {
+                out.command = CommandKind.ConfigShowToml
+                config_sub_set = true
+                in_config_show = true
+            } else if arg == "path" {
+                out.command = CommandKind.ConfigPath
+                config_sub_set = true
+            } else if arg == "hash" {
+                out.command = CommandKind.ConfigHash
+                config_sub_set = true
+            } else {
+                fail CliParseError { msg: "unknown config subcommand \"$arg\" (expected check, show, path, or hash)" }
+            }
+        } else if in_config_show && !show_mode_set {
+            if arg == "toml" {
+                out.command = CommandKind.ConfigShowToml
+                show_mode_set = true
+            } else if arg == "ids" {
+                out.command = CommandKind.ConfigShowIds
+                show_mode_set = true
+            } else {
+                out.command = CommandKind.ConfigShowToml
+                show_mode_set = true
+                out.positionals.push(arg.clone())
+            }
+        } else {
+            out.positionals.push(arg.clone())
+        }
+
+        i += 1u64
+    }
+
+    if in_config && !config_sub_set {
+        fail CliParseError { msg: "config requires a subcommand: check, show, path, or hash" }
+    }
+    if !cmd_set {
+        out.command = CommandKind.Help
+    }
+
+    if out.command is CommandKind.Container {
+        out.container_platforms = move raw_platforms
+    } else if !raw_platforms.is_empty() {
+        out.git_platform = std.text.lower(raw_platforms[raw_platforms.len() - 1u64])
+    }
+
+    if !regex_engine_set && regexp_engine_set {
+        out.regex_engine = regexp_engine_val
+    }
+    if out.regex_engine != "re2" && out.regex_engine != "stdlib" {
+        fail CliParseError { msg: "unknown regex engine \"${out.regex_engine}\" (valid values: re2, stdlib)" }
+    }
+    if out.no_allow_signatures && !out.allow_signatures.is_empty() {
+        fail CliParseError { msg: "--allow-signature and --no-allow-signatures cannot be combined" }
+    }
+    if !out.confidence.is_empty() && !bl_types.confidence_valid(out.confidence) {
+        fail CliParseError { msg: "invalid confidence \"${out.confidence}\" (expected low, medium, or high)" }
+    }
+    if !out.match_context.is_empty() {
+        try {
+            let _ = bl_config.parse_window(out.match_context)?
+        } catch {
+            bl_config.ConfigError { msg } => {
+                fail CliParseError { msg: "invalid --match-context \"${out.match_context}\": $msg" }
+            },
+        }
+    }
+    if !is_valid_git_platform(out.git_platform) {
+        fail CliParseError { msg: "invalid --platform \"${out.git_platform}\" (valid values: github, gitlab, azuredevops, gitea, bitbucket, unknown, none)" }
+    }
+    if !out.git_commit_list_file.is_empty() && !out.git_revision.is_empty() {
+        fail CliParseError { msg: "--commit-list-file and --revision are mutually exclusive" }
+    }
+    if out.git_revision.contains("...") {
+        fail CliParseError { msg: "symmetric revision ranges (A...B) are not supported; use A..B" }
+    }
+    let parsed_since: Option<i64> = if !out.git_since.is_empty() {
+        .Some(parse_git_time_flag(out.git_since, false)?)
+    } else {
+        .None
+    }
+    let parsed_until: Option<i64> = if !out.git_until.is_empty() {
+        .Some(parse_git_time_flag(out.git_until, true)?)
+    } else {
+        .None
+    }
+    if parsed_since is .Some(sv) && parsed_until is .Some(uv) && uv < sv {
+        fail CliParseError { msg: "--until must not precede --since" }
+    }
+    if !out.git_author.is_empty() {
+        try {
+            let _ = regex.parse_runtime(out.git_author)?
+        } catch {
+            regex.Refused { from: _, to: _, why } => {
+                fail CliParseError { msg: "invalid --author regex \"${out.git_author}\": $why" }
+            },
+        }
+    }
+    if !out.git_committer.is_empty() {
+        try {
+            let _ = regex.parse_runtime(out.git_committer)?
+        } catch {
+            regex.Refused { from: _, to: _, why } => {
+                fail CliParseError { msg: "invalid --committer regex \"${out.git_committer}\": $why" }
+            },
+        }
+    }
+    if out.command is CommandKind.Git || !out.git_include.is_empty() || !out.git_exclude.is_empty() {
+        try {
+            let _ = bl_git.parse_git_resources(out.git_include, out.git_exclude, !out.git_commit_list_file.is_empty())?
+        } catch {
+            bl_git.GitError { msg } => {
+                fail CliParseError { msg }
+            },
+        }
+    }
+    if out.command is CommandKind.Container {
+        if out.container_daemon_set && out.container_daemon.is_empty() {
+            fail CliParseError { msg: "--daemon requires docker or podman" }
+        }
+        if out.container_daemon_host_set && out.container_daemon_host.is_empty() {
+            fail CliParseError { msg: "--daemon-host requires an engine endpoint" }
+        }
+        let c_opts = container_options_from_args(out, "", LOG_INFO)
+        try {
+            bl_container.validate_container_options(c_opts)?
+        } catch {
+            bl_container.ContainerError { msg } => {
+                fail CliParseError { msg }
+            },
+        }
+    }
+
+    if out.command is CommandKind.Redact {
+        if out.redact_whole && out.redact_line_buffered {
+            fail CliParseError { msg: "--whole and --line-buffered cannot be combined" }
+        }
+        if out.positionals.len() > 1u64 {
+            fail CliParseError { msg: "redact accepts at most one input file" }
+        }
+        let _ = parse_set_attr_values(out.redact_set_attrs)?
+    }
+
+    if !out.provider_rps_rules.is_empty() {
+        let _ = parse_provider_rule_rps(out.provider_rps_rules)?
+    }
+    if !out.status_filter.is_empty() {
+        let _ = parse_status_filter(out.status_filter)?
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Config Resolution & Validation
+// ---------------------------------------------------------------------------
+
+priv struct ResolvedConfig {
+    cfg: bl_types.Config,
+    source: str,
+}
+
+priv fn load_config_file(path: str) -> ResolvedConfig needs { std.sys.Fs } fails { bl_config.ConfigError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail bl_config.ConfigError { msg: "unable to read config file \"$path\"" },
+        std.Malformed { .. } => fail bl_config.ConfigError { msg: "config file \"$path\" is not valid UTF-8" },
+    }
+    let cfg = bl_config.parse_toml_with_loader(text, path, 0u64, { ext_path =>
+        try {
+            std.sys.Fs.read_text(ext_path)?
+        } catch {
+            std.sys.IoError { .. } => fail bl_config.ConfigError { msg: "unable to read extended config \"$ext_path\"" },
+            std.Malformed { .. } => fail bl_config.ConfigError { msg: "extended config \"$ext_path\" is not valid UTF-8" },
+        }
+    })?
+    ResolvedConfig { cfg: move cfg, source: path.clone() }
+}
+
+priv fn resolve_config(flag_path: str, arg_path: str) -> ResolvedConfig needs { std.sys.Fs, std.sys.Env } fails { bl_config.ConfigError } {
+    if !arg_path.is_empty() {
+        return load_config_file(arg_path)?
+    }
+    if !flag_path.is_empty() {
+        return load_config_file(flag_path)?
+    }
+    match std.sys.Env.var("BETTERLEAKS_CONFIG") {
+        .Some(env_path) if !env_path.is_empty() => {
+            let res = load_config_file(env_path)?
+            return ResolvedConfig { cfg: move res.cfg, source: "env:BETTERLEAKS_CONFIG:$env_path" }
+        },
+        _ => (),
+    }
+    match std.sys.Env.var("BETTERLEAKS_CONFIG_TOML") {
+        .Some(toml_str) if !toml_str.is_empty() => {
+            let cfg = bl_config.parse_toml_with_loader(toml_str, "", 0u64, { ext_path =>
+                try {
+                    std.sys.Fs.read_text(ext_path)?
+                } catch {
+                    std.sys.IoError { .. } => fail bl_config.ConfigError { msg: "unable to read extended config \"$ext_path\"" },
+                    std.Malformed { .. } => fail bl_config.ConfigError { msg: "extended config \"$ext_path\" is not valid UTF-8" },
+                }
+            })?
+            return ResolvedConfig { cfg: move cfg, source: "env:BETTERLEAKS_CONFIG_TOML" }
+        },
+        _ => (),
+    }
+    let cfg = bl_config.default_config()?
+    ResolvedConfig { cfg: move cfg, source: "default" }
+}
+
+priv fn validate_full_config(cfg: bl_types.Config) fails { bl_config.ConfigError } {
+    bl_config.validate_config(cfg)?
+    bl_config.validate_regexes(cfg)?
+    if !cfg.prefilter_expr.trim().is_empty() {
+        try {
+            let _ = bl_expr.compile_prefilter(cfg.prefilter_expr)?
+        } catch {
+            bl_expr.ExprError { msg } => fail bl_config.ConfigError { msg: "compiling global prefilter: $msg" },
+        }
+    }
+    if !cfg.filter_expr.trim().is_empty() {
+        try {
+            let _ = bl_expr.compile_filter(cfg.filter_expr)?
+        } catch {
+            bl_expr.ExprError { msg } => fail bl_config.ConfigError { msg: "compiling global filter: $msg" },
+        }
+    }
+    for rule in cfg.rules {
+        if !rule.filter_expr.trim().is_empty() {
+            try {
+                let _ = bl_expr.compile_filter(rule.filter_expr)?
+            } catch {
+                bl_expr.ExprError { msg } => fail bl_config.ConfigError { msg: "compiling rule ${rule.id} filter: $msg" },
+            }
+        }
+        if !rule.validate_expr.trim().is_empty() {
+            try {
+                let _ = bl_expr.compile_validation(rule.validate_expr)?
+            } catch {
+                bl_expr.ExprError { msg } => fail bl_config.ConfigError { msg: "compiling rule ${rule.id} validation: $msg" },
+            }
+        }
+        if !rule.analyze_expr.trim().is_empty() {
+            try {
+                let _ = bl_expr.compile_analysis(rule.analyze_expr)?
+            } catch {
+                bl_expr.ExprError { msg } => fail bl_config.ConfigError { msg: "compiling rule ${rule.id} analysis: $msg" },
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config Subcommand Handlers
+// ---------------------------------------------------------------------------
+
+priv fn run_config_check(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let target_path = if !args.positionals.is_empty() {
+        args.positionals[0].clone()
+    } else if !args.config_path.is_empty() {
+        args.config_path.clone()
+    } else {
+        std.sys.Env.var("BETTERLEAKS_CONFIG") ?? ""
+    }
+
+    let paths: Vec<str> = Vec.new()
+    let is_dir = false
+    if !target_path.is_empty() {
+        let st_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target_path))
+        match st_res {
+            .Ok(st) => {
+                if st.kind is std.sys.FileKind.Dir {
+                    is_dir = true
+                    let list_res = try std.sys.Fs.list(target_path)
+                    match move list_res {
+                        .Ok(entries) => {
+                            for e in move entries {
+                                if !(e.kind is std.sys.FileKind.Dir) && e.name.ends_with(".toml") {
+                                    paths.push(join_walk_path(target_path, e.name))
+                                }
+                            }
+                            if paths.is_empty() {
+                                std.sys.Stdio.eprintln("error: no TOML config files in \"$target_path\"")
+                                return EXIT_ERROR
+                            }
+                        },
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("error: ${format_io_error(err)}")
+                            return EXIT_ERROR
+                        },
+                    }
+                } else {
+                    paths.push(target_path.clone())
+                }
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${format_io_error(err)}")
+                return EXIT_ERROR
+            },
+        }
+    } else {
+        paths.push("")
+    }
+
+    let had_error = false
+    for p in paths {
+        let res = try {
+            let loaded = resolve_config(args.config_path, p)?
+            validate_full_config(loaded.cfg)?
+            loaded
+        } catch {
+            bl_config.ConfigError { msg } => {
+                std.sys.Stdio.eprintln("FAIL: config \"$p\": $msg")
+                had_error = true
+                continue
+            },
+        }
+        let with_val: u64 = 0u64
+        for r in res.cfg.rules {
+            if !r.validate_expr.is_empty() {
+                with_val += 1u64
+            }
+        }
+        let without_val = res.cfg.rules.len() - with_val
+        let prefix = if is_dir { "${res.source}: " } else { "" }
+        let line = "${prefix}OK: ${res.cfg.rules.len()} rules ($with_val with validation, $without_val without validation)\n"
+        if write_stdout_checked(line) != EXIT_OK {
+            return EXIT_ERROR
+        }
+    }
+
+    if had_error { EXIT_ERROR } else { EXIT_OK }
+}
+
+priv fn run_config_show(args: CliArgs, ids_only: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let arg_path = if !args.positionals.is_empty() { args.positionals[0].clone() } else { "" }
+    let loaded = try {
+        let r = resolve_config(args.config_path, arg_path)?
+        validate_full_config(r.cfg)?
+        r
+    } catch {
+        bl_config.ConfigError { msg } => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return EXIT_ERROR
+        },
+    }
+    if ids_only {
+        let filter_val = args.validate == .Some(true)
+        let filter_an = args.analyze == .Some(true)
+        let out = std.bytes.Bytes.with_capacity(loaded.cfg.rules.len() * 24u64)
+        for r in loaded.cfg.rules {
+            if filter_an {
+                if r.validate_expr.trim().is_empty() || r.analyze_expr.trim().is_empty() {
+                    continue
+                }
+            } else if filter_val {
+                if r.validate_expr.trim().is_empty() {
+                    continue
+                }
+            }
+            out.push_str(r.id)
+            out.push_byte(10u8)
+        }
+        return write_stdout_checked(out.view_of())
+    }
+    let rendered = format_config_toml(loaded.cfg)
+    write_stdout_checked(rendered)
+}
+
+priv fn run_config_path(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let loaded = try {
+        resolve_config(args.config_path, "")?
+    } catch {
+        bl_config.ConfigError { msg } => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return EXIT_ERROR
+        },
+    }
+    write_stdout_checked("${loaded.source}\n")
+}
+
+priv fn run_config_hash(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let arg_path = if !args.positionals.is_empty() { args.positionals[0].clone() } else { "" }
+    let loaded = try {
+        resolve_config(args.config_path, arg_path)?
+    } catch {
+        bl_config.ConfigError { msg } => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return EXIT_ERROR
+        },
+    }
+    if args.hash_rule.is_empty() {
+        let h = bl_config.config_hash(loaded.cfg)
+        return write_stdout_checked("$h\n")
+    }
+    let idx_opt: Option<u64> = for i in 0u64..loaded.cfg.rules.len() {
+        if loaded.cfg.rules[i].id == args.hash_rule {
+            break .Some(i)
+        }
+    } else { .None }
+    match idx_opt {
+        .Some(idx) => {
+            let h = bl_config.rule_hash(loaded.cfg, idx)
+            write_stdout_checked("$h\n")
+        },
+        .None => {
+            std.sys.Stdio.eprintln("error: rule \"${args.hash_rule}\" not found in config")
+            EXIT_ERROR
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem Scan Command Runner
+// ---------------------------------------------------------------------------
+
+priv fn env_bool_true(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let low = std.text.lower(v.trim())
+            low == "true" || low == "1" || low == "yes"
+        },
+        .None => false,
+    }
+}
+
+priv fn validate_output_path(path: str) -> bool {
+    if path.is_empty() || path == "-" {
+        return true
+    }
+    let low = std.text.lower(path)
+    low.ends_with(".json") || low.ends_with(".jsonl")
+}
+
+priv fn is_json_report_path(path: str, jsonl_flag: bool) -> bool {
+    if path == "-" {
+        return !jsonl_flag
+    }
+    std.text.lower(path).ends_with(".json")
+}
+
+priv fn looks_like_remote_url(target: str) -> bool {
+    target.starts_with("http://")
+        || target.starts_with("https://")
+        || target.starts_with("s3://")
+        || target.starts_with("ssh://")
+        || target.starts_with("git://")
+}
+
+priv fn resolve_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn collect_excluded_paths(
+    cfg_path: str,
+    ignore_path: str,
+    output_path: str,
+    targets: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let excluded: Vec<str> = Vec.new()
+    if !cfg_path.is_empty() {
+        excluded.push(cfg_path.clone())
+        if resolve_opt(cfg_path) is .Some(r) { excluded.push(move r) }
+    }
+    if !output_path.is_empty() && output_path != "-" {
+        excluded.push(output_path.clone())
+        if resolve_opt(output_path) is .Some(r) { excluded.push(move r) }
+    }
+    if !ignore_path.is_empty() {
+        excluded.push(ignore_path.clone())
+        if resolve_opt(ignore_path) is .Some(ign_abs) {
+            excluded.push(ign_abs.clone())
+            for t in targets {
+                if resolve_opt(t) is .Some(t_abs) {
+                    let rel = std.path.relative(t_abs, ign_abs)
+                    if !rel.is_empty() && rel != ".." && !rel.starts_with("../") {
+                        excluded.push(move rel)
+                    }
+                }
+            }
+        }
+    }
+    excluded
+}
+
+priv fn format_scaled_2dp(bytes: u64, unit_div: u64, unit: str) -> str {
+    // Match Go bytesConvert: float32(bytes)/unit formatted with %.2f and ".00" trimmed.
+    let hundredths = (bytes * 100u64 + unit_div / 2u64) / unit_div
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    if frac == 0u64 {
+        return "${whole} ${unit}"
+    }
+    if frac < 10u64 {
+        return "${whole}.0${frac} ${unit}"
+    }
+    "${whole}.${frac} ${unit}"
+}
+
+pub fn format_bytes_human(bytes: u64) -> str {
+    if bytes == 0u64 { return "0" }
+    if bytes >= 1_000_000_000u64 {
+        return format_scaled_2dp(bytes, 1_000_000_000u64, "GB")
+    }
+    if bytes >= 1_000_000u64 {
+        return format_scaled_2dp(bytes, 1_000_000u64, "MB")
+    }
+    if bytes >= 1_000u64 {
+        return format_scaled_2dp(bytes, 1_000u64, "KB")
+    }
+    "$bytes bytes"
+}
+
+priv fn push_trimmed_fraction(mut out: std.bytes.Bytes, frac: u64, digits: u64) {
+    if frac == 0u64 { return }
+    let buf: Vec<u8> = Vec.with_capacity(digits)
+    for _ in 0u64..digits { buf.push(48u8) }
+    let v = frac
+    let idx = digits
+    while idx > 0u64 {
+        idx -= 1u64
+        buf[idx] = (48u64 + (v % 10u64)).to_u8()
+        v /= 10u64
+    }
+    let end = digits
+    while end > 0u64 && buf[end - 1u64] == 48u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { return }
+    out.push_byte(46u8)
+    for i in 0u64..end { out.push_byte(buf[i]) }
+}
+
+/// Formats elapsed nanoseconds matching Go `cmd.FormatDuration(d)`.
+pub fn format_duration_go(ns_in: u64) -> str {
+    if ns_in == 0u64 { return "0s" }
+    let scale: u64 = 100_000_000_000u64 // 100s
+    while scale > ns_in && scale >= 100u64 {
+        scale /= 10u64
+    }
+    let step = if scale >= 100u64 { scale / 100u64 } else { 1u64 }
+    let d = ((ns_in + step / 2u64) / step) * step
+
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if d < 1_000u64 {
+        out.push_u64(d)
+        out.push_str("ns")
+        return out.into_str_lossy()
+    }
+    if d < 1_000_000u64 {
+        out.push_u64(d / 1_000u64)
+        push_trimmed_fraction(mut out, d % 1_000u64, 3u64)
+        out.push_str("µs")
+        return out.into_str_lossy()
+    }
+    if d < 1_000_000_000u64 {
+        out.push_u64(d / 1_000_000u64)
+        push_trimmed_fraction(mut out, d % 1_000_000u64, 6u64)
+        out.push_str("ms")
+        return out.into_str_lossy()
+    }
+    if d < 60_000_000_000u64 {
+        out.push_u64(d / 1_000_000_000u64)
+        push_trimmed_fraction(mut out, d % 1_000_000_000u64, 9u64)
+        out.push_byte(115u8)
+        return out.into_str_lossy()
+    }
+    let total_secs = d / 1_000_000_000u64
+    let mins = total_secs / 60u64
+    let secs = total_secs % 60u64
+    let rem_ns = d % 1_000_000_000u64
+    out.push_u64(mins)
+    out.push_byte(109u8)
+    out.push_u64(secs)
+    push_trimmed_fraction(mut out, rem_ns, 9u64)
+    out.push_byte(115u8)
+    out.into_str_lossy()
+}
+
+priv fn resolve_term_width() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("COLUMNS") is .Some(raw) {
+        let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+        if parsed is .Some(w) {
+            if w >= 60u64 {
+                return w
+            }
+        }
+    }
+    100u64
+}
+
+priv const FINDING_STREAM_CAP: u64 = 256u64
+
+priv struct StreamConsumerConfig {
+    redact: u64,
+    use_no_color: bool,
+    term_width: u64,
+    emit_pretty_stdout: bool,
+    emit_jsonl_stdout: bool,
+    has_report: bool,
+    report_to_stdout: bool,
+    report_is_json: bool,
+    status_filter: Set<str>,
+    has_status_filter: bool,
+}
+
+priv struct StreamConsumerResult {
+    num_findings: u64,
+    confidence_counts: bl_types.ConfidenceCounts,
+    severity_counts: bl_types.SeverityCounts,
+    status_counts: bl_types.StatusCounts,
+    unfiltered_status_counts: bl_types.StatusCounts,
+    json_count: u64,
+    stdout_err: Option<str>,
+    report_err: Option<str>,
+}
+
+priv fn write_report_stream_bytes(
+    report_fd: Option<std.os.Fd>,
+    report_to_stdout: bool,
+    data: [u8],
+) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if report_to_stdout {
+        if (try std.sys.Stdio.write_out(data)) is .Err(err) {
+            return .Some("failed writing report to stdout: ${format_io_error(err)}")
+        }
+        return .None
+    }
+    if report_fd is .Some(fd) {
+        if (try std.sys.Fs.write_all(fd, data)) is .Err(err) {
+            return .Some("failed writing report file: ${format_io_error(err)}")
+        }
+    }
+    .None
+}
+
+/// Consumes findings from `out_ch` in real time, immediately applying `--status` filtering,
+/// `--redact`, pretty/JSONL stdout output, and streaming `--output` file writes.
+priv fn run_finding_consumer(
+    out_ch: std.sync.Channel<bl_types.Finding>,
+    report_fd: Option<std.os.Fd>,
+    cfg: StreamConsumerConfig,
+) -> StreamConsumerResult needs { std.sys.Fs, std.sys.Stdio } {
+    let counts_meta = bl_types.ScanMetadata {
+        state: "",
+        error_msg: "",
+        source: bl_types.SourceMetadata {
+            source_type: "",
+            targets: Vec.new(),
+            files_scanned: 0u64,
+            files_skipped: 0u64,
+            commits_scanned: 0u64,
+            skipped_content: 0u64,
+            partial_clone: false,
+            shallow: false,
+        },
+        started: "",
+        finished: "",
+        betterleaks_version: "",
+        config_hash: "",
+        bytes_scanned: 0u64,
+        num_findings: 0u64,
+        confidence_counts: bl_types.ConfidenceCounts { high: 0u64, medium: 0u64, low: 0u64, none: 0u64, other: 0u64 },
+        severity_counts: bl_types.SeverityCounts { high: 0u64, medium: 0u64, unknown: 0u64, none: 0u64 },
+        status_counts: bl_types.StatusCounts { valid: 0u64, invalid: 0u64, revoked: 0u64, needs_validation: 0u64, unknown: 0u64, error: 0u64, none: 0u64 },
+    }
+    let unfiltered_sc = bl_types.StatusCounts { valid: 0u64, invalid: 0u64, revoked: 0u64, needs_validation: 0u64, unknown: 0u64, error: 0u64, none: 0u64 }
+    let json_count: u64 = 0u64
+    let stdout_err: Option<str> = .None
+    let report_err: Option<str> = .None
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+
+    loop {
+        let item_res: Result<bl_types.Finding, std.sync.ChannelClosed> = try out_ch.recv()
+        let f = match move item_res {
+            .Ok(finding) => move finding,
+            .Err(_) => break,
+        }
+
+        count_status_into(mut unfiltered_sc, f.analysis.status)
+        if cfg.has_status_filter && !cfg.status_filter.contains(f.analysis.status) {
+            continue
+        }
+        if cfg.redact > 0u64 {
+            bl_scan.redact_finding(mut f, cfg.redact)
+        }
+
+        let delivered = !cfg.emit_pretty_stdout && !cfg.emit_jsonl_stdout && !cfg.has_report
+
+        if stdout_err is .None {
+            if cfg.emit_pretty_stdout {
+                buf.clear()
+                format_pretty_finding_into(mut buf, f, cfg.use_no_color, cfg.term_width)
+                if (try std.sys.Stdio.write_out(buf.view_of())) is .Err(err) {
+                    stdout_err = .Some("failed writing findings to stdout: ${format_io_error(err)}")
+                } else {
+                    delivered = true
+                }
+            } else if cfg.emit_jsonl_stdout {
+                buf.clear()
+                format_finding_jsonl_into(mut buf, f)
+                if (try std.sys.Stdio.write_out(buf.view_of())) is .Err(err) {
+                    stdout_err = .Some("failed writing JSONL to stdout: ${format_io_error(err)}")
+                } else {
+                    delivered = true
+                }
+            }
+        }
+
+        if cfg.has_report && report_err is .None {
+            buf.clear()
+            if cfg.report_is_json {
+                if json_count == 0u64 {
+                    buf.push_str("\n  ")
+                } else {
+                    buf.push_str(",\n  ")
+                }
+                format_finding_json_into(mut buf, f)
+                json_count += 1u64
+            } else {
+                format_finding_jsonl_into(mut buf, f)
+            }
+            let rerr = write_report_stream_bytes(report_fd, cfg.report_to_stdout, buf.view_of())
+            if rerr is .Some {
+                report_err = move rerr
+            } else {
+                delivered = true
+            }
+        }
+
+        if delivered {
+            count_finding_into(mut counts_meta, f)
+        }
+    }
+
+    StreamConsumerResult {
+        num_findings: counts_meta.num_findings,
+        confidence_counts: counts_meta.confidence_counts,
+        severity_counts: counts_meta.severity_counts,
+        status_counts: counts_meta.status_counts,
+        unfiltered_status_counts: unfiltered_sc,
+        json_count,
+        stdout_err: move stdout_err,
+        report_err: move report_err,
+    }
+}
+
+priv fn build_stream_consumer_config(
+    args: CliArgs,
+    do_validate: bool,
+    log_level: u64,
+    mut scan_errors: Vec<str>,
+) -> StreamConsumerConfig needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let use_no_color = args.no_color
+        || !(std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+        || (std.sys.Env.var("TERM") ?? "") == "dumb"
+        || !std.sys.Stdio.is_tty(1i32)
+    let term_width = resolve_term_width()
+    let emit_stdout = !args.silent && args.output != "-"
+    let has_report = !args.output.is_empty()
+    let report_to_stdout = args.output == "-"
+    let report_is_json = has_report && is_json_report_path(args.output, args.jsonl)
+
+    let status_filter: Set<str> = if do_validate {
+        match try { parse_status_filter(args.status_filter)? } {
+            .Ok(s) => move s,
+            .Err(err) => {
+                let msg = err.msg
+                log_event(log_level, args.no_color, LOG_ERROR, "invalid status filter", [("error", msg.clone())])
+                scan_errors.push(move msg)
+                Set.new()
+            },
+        }
+    } else {
+        Set.new()
+    }
+    let has_status_filter = !status_filter.is_empty()
+
+    StreamConsumerConfig {
+        redact: args.redact,
+        use_no_color,
+        term_width,
+        emit_pretty_stdout: emit_stdout && !args.jsonl,
+        emit_jsonl_stdout: emit_stdout && args.jsonl,
+        has_report,
+        report_to_stdout,
+        report_is_json,
+        status_filter: move status_filter,
+        has_status_filter,
+    }
+}
+
+priv fn finalize_streaming_scan_report(
+    args: CliArgs,
+    log_level: u64,
+    do_validate: bool,
+    timer: std.time.Timer,
+    mut meta: bl_types.ScanMetadata,
+    csum: StreamConsumerResult,
+    report_fd: Option<std.os.Fd>,
+    ccfg: StreamConsumerConfig,
+    scan_errors: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    meta.num_findings = csum.num_findings
+    meta.confidence_counts = csum.confidence_counts
+    meta.severity_counts = csum.severity_counts
+    meta.status_counts = csum.status_counts
+
+    if scan_errors.is_empty() {
+        meta.state = "complete"
+    } else {
+        meta.state = "incomplete"
+        meta.error_msg = std.text.join(scan_errors, "; ")
+    }
+    meta.finished = std.time.format_rfc3339(std.sys.Clock.wall())
+
+    if csum.stdout_err is .Some(msg) {
+        log_event(log_level, args.no_color, LOG_FATAL, "failed to finish finding output", [("error", msg.clone())])
+        return EXIT_ERROR
+    }
+    if csum.report_err is .Some(msg) {
+        log_event(log_level, args.no_color, LOG_FATAL, "failed to finish finding output", [("error", msg.clone())])
+        return EXIT_ERROR
+    }
+
+    if ccfg.emit_jsonl_stdout {
+        let trailer = std.bytes.Bytes.with_capacity(256u64)
+        format_scan_jsonl_into(mut trailer, meta)
+        if (try std.sys.Stdio.write_out(trailer.view_of())) is .Err(err) {
+            log_event(log_level, args.no_color, LOG_FATAL, "failed writing JSONL trailer to stdout", [("error", format_io_error(err))])
+            return EXIT_ERROR
+        }
+    }
+
+    if ccfg.has_report {
+        let footer = std.bytes.Bytes.with_capacity(256u64)
+        if ccfg.report_is_json {
+            push_json_report_footer_into(mut footer, csum.json_count > 0u64, meta)
+        } else {
+            format_scan_jsonl_into(mut footer, meta)
+        }
+        if write_report_stream_bytes(report_fd, ccfg.report_to_stdout, footer.view_of()) is .Some(msg) {
+            log_event(log_level, args.no_color, LOG_FATAL, "failed to finish finding output", [("error", msg)])
+            return EXIT_ERROR
+        }
+    }
+
+    if do_validate {
+        let sc = csum.unfiltered_status_counts
+        log_event(log_level, args.no_color, LOG_INFO, "validation complete", [
+            ("valid", "${sc.valid}"),
+            ("needs_validation", "${sc.needs_validation}"),
+            ("invalid", "${sc.invalid}"),
+            ("revoked", "${sc.revoked}"),
+            ("unknown", "${sc.unknown}"),
+            ("errors", "${sc.error}"),
+            ("unchecked", "${sc.none}"),
+        ])
+    }
+
+    let elapsed_str = format_duration_go(timer.elapsed_ns())
+    let bytes_desc = format_bytes_human(meta.bytes_scanned)
+    let bytes_msg = "scanned ~${meta.bytes_scanned} bytes ($bytes_desc)"
+    if scan_errors.is_empty() {
+        log_msg(log_level, args.no_color, LOG_INFO, "$bytes_msg in $elapsed_str")
+        if meta.num_findings > 0u64 {
+            log_msg(log_level, args.no_color, LOG_WARN, "leaks found: ${meta.num_findings}")
+        } else {
+            log_msg(log_level, args.no_color, LOG_INFO, "no leaks found")
+        }
+        if meta.num_findings > 0u64 { args.exit_code } else { EXIT_OK }
+    } else {
+        log_msg(log_level, args.no_color, LOG_WARN, bytes_msg)
+        log_msg(log_level, args.no_color, LOG_WARN, "incomplete scan ended after $elapsed_str")
+        if meta.num_findings > 0u64 {
+            log_msg(log_level, args.no_color, LOG_WARN, "${meta.num_findings} leaks found in incomplete scan")
+        } else {
+            log_msg(log_level, args.no_color, LOG_WARN, "no leaks found in incomplete scan")
+        }
+        EXIT_ERROR
+    }
+}
+
+priv fn build_provider_runtime_options(args: CliArgs) -> bl_analyze.RuntimeOptions fails { CliParseError } {
+    let rates = parse_provider_rule_rps(args.provider_rps_rules)?
+    let opts = bl_analyze.RuntimeOptions.default()
+    opts.workers = if args.provider_workers == 0u64 { 10u64 } else { args.provider_workers }
+    opts.debug = args.provider_debug
+    opts.timeout_ms = args.provider_timeout_ms
+    opts.max_requests_per_target = args.provider_max_requests
+    opts.requests_per_second = args.provider_rps
+    opts.requests_per_second_by_rule = move rates
+    opts.env_vars = args.provider_env_vars.clone()
+    move opts
+}
+
+priv fn resolve_validation_modes(args: CliArgs) -> (bool, bool) needs { std.sys.Env } fails { CliParseError } {
+    let want_validate = match args.validate {
+        .Some(b) => b,
+        .None => env_bool_true("BETTERLEAKS_VALIDATE"),
+    }
+    let want_analyze = match args.analyze {
+        .Some(b) => b,
+        .None => env_bool_true("BETTERLEAKS_ANALYZE"),
+    }
+    let do_validate = want_validate || want_analyze
+    if !do_validate && !args.status_filter.trim().is_empty() {
+        fail CliParseError { msg: "--status requires --validate or --analyze" }
+    }
+    (do_validate, want_analyze)
+}
+
+priv fn maybe_create_analyzer(
+    args: CliArgs,
+    cfg: bl_types.Config,
+    do_validate: bool,
+    log_level: u64,
+    mut scan_errors: Vec<str>,
+) -> Option<bl_analyze.Analyzer> needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    if !do_validate || !scan_errors.is_empty() {
+        return .None
+    }
+    let opts = match try { build_provider_runtime_options(args)? } {
+        .Ok(o) => move o,
+        .Err(err) => {
+            let msg = "invalid provider options: ${err.msg}"
+            log_event(log_level, args.no_color, LOG_ERROR, "invalid provider options", [("error", err.msg)])
+            scan_errors.push(move msg)
+            return .None
+        },
+    }
+    match try { bl_analyze.Analyzer.new(cfg, opts)? } {
+        .Ok(a) => .Some(move a),
+        .Err(err) => {
+            let msg = "unable to create analyzer: ${err.msg}"
+            log_event(log_level, args.no_color, LOG_ERROR, "unable to create analyzer", [("error", err.msg)])
+            scan_errors.push(move msg)
+            .None
+        },
+    }
+}
+
+priv fn send_linear_analyzer(ch: std.sync.Channel<bl_analyze.Analyzer>, move an: bl_analyze.Analyzer) {
+    match ch.send(move an) {
+        .Ok(_) => {},
+        .Err(std.sync.SendError.Full { item }) => item.close(),
+        .Err(std.sync.SendError.Closed { item }) => item.close(),
+    }
+}
+
+priv fn run_analyzer_stream_task(
+    an_handoff: std.sync.Channel<bl_analyze.Analyzer>,
+    raw_ch: std.sync.Channel<bl_types.Finding>,
+    out_ch: std.sync.Channel<bl_types.Finding>,
+    do_analyze: bool,
+    env_sh: std.sync.Shared<Map<str, str>>,
+) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let recv_res: Result<bl_analyze.Analyzer, std.sync.ChannelClosed> = try an_handoff.recv()
+    let an = match move recv_res {
+        .Ok(a) => move a,
+        .Err(_) => {
+            std.sync.Channel.close(out_ch)
+            return .None
+        },
+    }
+    defer an.close()
+    let env_map = std.sync.Shared.with<Map<str, str>, Map<str, str>>(env_sh, |m: Map<str, str>| -> Map<str, str> {
+        m.clone()
+    })
+    let res = try an.analyze_stream_with_env(raw_ch, out_ch, do_analyze, env_map)
+    std.sync.Channel.close(out_ch)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err.msg),
+    }
+}
+
+priv fn parse_unique_kv_list(values: Vec<str>, label: str) -> Map<str, str> fails { CliParseError } {
+    let out: Map<str, str> = Map.new()
+    for val in values {
+        let b: [u8] = val
+        let eq = std.bytes.find_byte(b, 0u64, b.len, 61u8)
+        if eq >= b.len {
+            fail CliParseError { msg: "invalid $label value \"$val\": must be in name=value form" }
+        }
+        let k: str = val[0u64..eq].clone()
+        let v: str = val[(eq + 1u64)..b.len].clone()
+        if k.is_empty() {
+            fail CliParseError { msg: "invalid $label value \"$val\": empty name" }
+        }
+        if out.get_view(k) is .Some {
+            fail CliParseError { msg: "invalid $label value: \"$k\" is supplied more than once" }
+        }
+        out.insert(k, v)
+    }
+    move out
+}
+
+priv fn run_credential_command(
+    args: CliArgs,
+    is_analysis: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    if args.cred_simple && args.jsonl {
+        std.sys.Stdio.eprintln("error: --simple cannot be combined with --jsonl")
+        return EXIT_ERROR
+    }
+    let rule_id = args.hash_rule.trim()
+    if rule_id.is_empty() {
+        std.sys.Stdio.eprintln("error: --rule is required (use config show ids to see rule IDs)")
+        return EXIT_ERROR
+    }
+    if args.positionals.len() > 1u64 {
+        std.sys.Stdio.eprintln("error: expected at most one positional secret argument")
+        return EXIT_ERROR
+    }
+
+    let secret_raw: str = if args.positionals.len() == 1u64 {
+        args.positionals[0].clone()
+    } else {
+        // Read secret from stdin (up to 1 MiB + 1 byte)
+        let buf = std.bytes.Bytes.new()
+        let limit = bl_analyze.MAX_RESPONSE_BODY
+        loop {
+            if buf.len() > limit {
+                std.sys.Stdio.eprintln("error: credential input from stdin exceeds $limit bytes")
+                return EXIT_ERROR
+            }
+            let rem = (limit + 1u64) - buf.len()
+            let got = match try { std.sys.Stdio.read_in_max(mut buf, rem)? } {
+                .Ok(n) => n,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: reading credential from stdin: ${format_io_error(err)}")
+                    return EXIT_ERROR
+                },
+            }
+            if got == 0u64 { break }
+        }
+        buf.into_str_lossy()
+    }
+    // Trim trailing \r\n (matching Go credentialSecretFromBytes)
+    let sb: [u8] = secret_raw
+    let send = sb.len
+    while send > 0u64 && (sb[send - 1u64] == 10u8 || sb[send - 1u64] == 13u8) {
+        send -= 1u64
+    }
+    let secret = std.text.from_utf8_lossy(sb[0u64..send])
+    if secret.is_empty() {
+        std.sys.Stdio.eprintln("error: secret must not be empty")
+        return EXIT_ERROR
+    }
+    if secret.len() > bl_analyze.MAX_RESPONSE_BODY {
+        std.sys.Stdio.eprintln("error: secret exceeds ${bl_analyze.MAX_RESPONSE_BODY} bytes")
+        return EXIT_ERROR
+    }
+
+    let raw_comps = match try { parse_unique_kv_list(args.cred_components, "--component")? } {
+        .Ok(m) => move m,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+    let raw_caps = match try { parse_unique_kv_list(args.cred_captures, "--capture")? } {
+        .Ok(m) => move m,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+
+    let components: Map<str, bl_analyze.CredentialComponentInput> = Map.new()
+    for cid in raw_comps.keys_view() {
+        if cid.trim().is_empty() || cid != cid.trim() {
+            std.sys.Stdio.eprintln("error: invalid --component rule id \"$cid\"")
+            return EXIT_ERROR
+        }
+        let csec = raw_comps.lookup(cid) ?? ""
+        if csec.is_empty() {
+            std.sys.Stdio.eprintln("error: component \"$cid\" has an empty secret")
+            return EXIT_ERROR
+        }
+        let ccaps: Map<str, str> = Map.new()
+        let prefix = "${cid}:"
+        for cap_k in raw_caps.keys_view() {
+            if cap_k.starts_with(prefix) {
+                let tail: view str = cap_k[prefix.len()..cap_k.len()]
+                let cv = raw_caps.lookup(cap_k) ?? ""
+                ccaps.insert(tail.to_owned(), cv)
+            }
+        }
+        components.insert(cid.clone(), bl_analyze.CredentialComponentInput {
+            secret: csec,
+            captures: move ccaps,
+        })
+    }
+
+    let primary_caps: Map<str, str> = Map.new()
+    for cap_k in raw_caps.keys_view() {
+        let kb: [u8] = cap_k
+        let colon = std.bytes.find_byte(kb, 0u64, kb.len, 58u8)
+        if colon < kb.len {
+            let cid: view str = cap_k[0u64..colon]
+            let cname: view str = cap_k[(colon + 1u64)..kb.len]
+            if cid.is_empty() || cname.is_empty() {
+                std.sys.Stdio.eprintln("error: capture \"$cap_k\" must be in rule-id:name form")
+                return EXIT_ERROR
+            }
+            if components.get_view(cid.to_owned()) is .None {
+                std.sys.Stdio.eprintln("error: capture \"$cap_k\" belongs to component \"$cid\", which was not supplied")
+                return EXIT_ERROR
+            }
+        } else {
+            let cv = raw_caps.lookup(cap_k) ?? ""
+            primary_caps.insert(cap_k.clone(), cv)
+        }
+    }
+
+    let loaded = match try { resolve_config(args.config_path, "")? } {
+        .Ok(r) => move r,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: unable to load config: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+    let found_rule: Option<bl_types.Rule> = for r in loaded.cfg.rules {
+        if r.id == rule_id {
+            break .Some(bl_types.Rule {
+                id: r.id.clone(),
+                validate_expr: r.validate_expr.clone(),
+                analyze_expr: r.analyze_expr.clone(),
+                keywords: Vec.new(),
+                tags: Vec.new(),
+                components: Vec.new(),
+            })
+        }
+    } else { .None }
+    match found_rule {
+        .None => {
+            std.sys.Stdio.eprintln("error: rule \"$rule_id\" not found in config")
+            return EXIT_ERROR
+        },
+        .Some(fr) => {
+            if fr.validate_expr.trim().is_empty() {
+                std.sys.Stdio.eprintln("error: rule \"$rule_id\" does not define validation")
+                return EXIT_ERROR
+            }
+            if is_analysis && fr.analyze_expr.trim().is_empty() {
+                std.sys.Stdio.eprintln("error: rule \"$rule_id\" does not define analysis")
+                return EXIT_ERROR
+            }
+        },
+    }
+
+    let opts = match try { build_provider_runtime_options(args)? } {
+        .Ok(o) => move o,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+    let analyzer = match try { bl_analyze.Analyzer.new(loaded.cfg, opts)? } {
+        .Ok(a) => move a,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+    defer analyzer.close()
+
+    let input = bl_analyze.CredentialInput {
+        rule_id: rule_id.clone(),
+        secret,
+        captures: move primary_caps,
+        components: move components,
+    }
+    let rep = if is_analysis {
+        match try { analyzer.analyze_credential(input)? } {
+            .Ok(r) => move r,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${err.msg}")
+                return EXIT_ERROR
+            },
+        }
+    } else {
+        match try { analyzer.validate_credential(input)? } {
+            .Ok(r) => move r,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${err.msg}")
+                return EXIT_ERROR
+            },
+        }
+    }
+
+    let use_no_color = args.no_color
+        || !(std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+        || (std.sys.Env.var("TERM") ?? "") == "dumb"
+        || !std.sys.Stdio.is_tty(1i32)
+    let rendered: str = if args.jsonl {
+        bl_analyze.format_credential_report_jsonl(rep)
+    } else if args.cred_simple {
+        bl_analyze.format_credential_report_simple(rep, use_no_color)
+    } else {
+        bl_analyze.format_credential_report_pretty(rep, use_no_color)
+    }
+    write_stdout_checked(rendered)
+}
+
+priv fn run_filesystem_scan(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    // Resolve log level
+    let log_level = match parse_log_level(args.log_level) {
+        .Some(lv) => lv,
+        .None => {
+            log_event(LOG_INFO, args.no_color, LOG_WARN, "unknown log level", [("level", args.log_level.clone())])
+            LOG_INFO
+        },
+    }
+
+    // Check validation/analysis flags & env fallbacks
+    let (do_validate, do_analyze) = match try { resolve_validation_modes(args)? } {
+        .Ok(modes) => modes,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+
+    // Validate output path extension early
+    if !validate_output_path(args.output) {
+        std.sys.Stdio.eprintln("error: output path \"${args.output}\" must end in .json or .jsonl")
+        return EXIT_ERROR
+    }
+
+    // Resolve targets
+    let raw_targets: Vec<str> = if args.positionals.is_empty() {
+        let v: Vec<str> = Vec.new()
+        v.push(".")
+        v
+    } else {
+        args.positionals.clone()
+    }
+    if args.command is CommandKind.Auto {
+        for t in raw_targets {
+            if looks_like_remote_url(t) {
+                std.sys.Stdio.eprintln("error: remote target \"$t\" is not supported in this build")
+                return EXIT_ERROR
+            }
+        }
+    }
+    let targets = remove_nested_paths(raw_targets)
+
+    if !args.no_banner && !args.silent {
+        print_banner(args.no_color)
+    }
+    if args.exit_code == EXIT_ERROR {
+        log_msg(log_level, args.no_color, LOG_WARN, "--exit-code=2 matches the exit code for errors and incomplete scans; omit --exit-code (default 1) or choose another value to keep them distinct")
+    }
+
+    let started_wall = std.sys.Clock.wall()
+    let started_rfc3339 = std.time.format_rfc3339(started_wall)
+    let timer = std.time.Timer.start()
+
+    // Resolve and load config
+    let loaded_cfg = try {
+        resolve_config(args.config_path, "")?
+    } catch {
+        bl_config.ConfigError { msg } => {
+            log_event(log_level, args.no_color, LOG_FATAL, "unable to load config", [("error", msg)])
+            return EXIT_ERROR
+        },
+    }
+    log_event(log_level, args.no_color, LOG_DEBUG, "using config", [("source", loaded_cfg.source.clone())])
+
+    let cfg = try {
+        bl_config.select_rules(loaded_cfg.cfg, args.disable_rules, args.isolate_rules)?
+    } catch {
+        bl_config.ConfigError { msg } => {
+            log_event(log_level, args.no_color, LOG_FATAL, "unable to apply rule selection", [("error", msg)])
+            return EXIT_ERROR
+        },
+    }
+
+    // Resolve HMAC fingerprint key (--hmac-key > BETTERLEAKS_FINGERPRINT_HMAC_KEY)
+    let hmac_key_bytes: Option<Vec<u8>> = match args.hmac_key {
+        .Some(k) => {
+            if k.is_empty() {
+                log_msg(log_level, args.no_color, LOG_FATAL, "--hmac-key must not be empty")
+                return EXIT_ERROR
+            }
+            .Some(std.bytes.of_str(k))
+        },
+        .None => match std.sys.Env.var("BETTERLEAKS_FINGERPRINT_HMAC_KEY") {
+            .Some(ek) => {
+                if ek.is_empty() {
+                    log_msg(log_level, args.no_color, LOG_FATAL, "BETTERLEAKS_FINGERPRINT_HMAC_KEY must not be empty when set")
+                    return EXIT_ERROR
+                }
+                .Some(std.bytes.of_str(ek))
+            },
+            .None => .None,
+        },
+    }
+
+    // Create/truncate report output file upfront so it can be auto-excluded by FileId
+    // and kept open for real-time streaming report writes.
+    let output_file_id: Option<std.sys.FileId> = .None
+    let output_base = ""
+    let output_real_base = ""
+    let report_fd: Option<std.os.Fd> = if !args.output.is_empty() && args.output != "-" {
+        let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(args.output, std.sys.OpenHow.Truncate)
+        match move open_res {
+            .Ok(fd) => {
+                if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) {
+                    output_file_id = st.file_id()
+                }
+                output_base = path_basename(args.output)
+                output_real_base = match resolve_opt(args.output) {
+                    .Some(r) => path_basename(r),
+                    .None => output_base.clone(),
+                }
+                .Some(move fd)
+            },
+            .Err(err) => {
+                log_event(log_level, args.no_color, LOG_FATAL, "failed to configure finding output", [("error", format_io_error(err))])
+                return EXIT_ERROR
+            },
+        }
+    } else {
+        .None
+    }
+    defer {
+        match move report_fd {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd),
+            .None => {},
+        }
+    }
+
+    // Prepare scan metadata
+    let cfg_hash = bl_config.config_hash(cfg)
+    let meta = bl_types.ScanMetadata {
+        state: "incomplete",
+        error_msg: "",
+        source: bl_types.SourceMetadata {
+            source_type: "filesystem",
+            targets: targets.clone(),
+            files_scanned: 0u64,
+            files_skipped: 0u64,
+            commits_scanned: 0u64,
+            skipped_content: 0u64,
+            partial_clone: false,
+            shallow: false,
+        },
+        started: started_rfc3339,
+        finished: "",
+        betterleaks_version: bl_types.VERSION,
+        config_hash: cfg_hash.clone(),
+        bytes_scanned: 0u64,
+        num_findings: 0u64,
+        confidence_counts: bl_types.ConfidenceCounts { high: 0u64, medium: 0u64, low: 0u64, none: 0u64, other: 0u64 },
+        severity_counts: bl_types.SeverityCounts { high: 0u64, medium: 0u64, unknown: 0u64, none: 0u64 },
+        status_counts: bl_types.StatusCounts { valid: 0u64, invalid: 0u64, revoked: 0u64, needs_validation: 0u64, unknown: 0u64, error: 0u64, none: 0u64 },
+    }
+
+    let scan_errors: Vec<str> = Vec.new()
+
+    // Resolve ignore file (--ignore-file > BETTERLEAKS_IGNORE_FILE)
+    let ignore_path = if args.ignore_file_set {
+        args.ignore_file.clone()
+    } else if !args.ignore_file.is_empty() {
+        args.ignore_file.clone()
+    } else {
+        std.sys.Env.var("BETTERLEAKS_IGNORE_FILE") ?? ""
+    }
+
+    let ignored_set: Set<str> = Set.new()
+    if !ignore_path.is_empty() {
+        let ign_res = try load_ignore_file(ignore_path, hmac_key_bytes.is_some())
+        match move ign_res {
+            .Ok(loaded_ign) => {
+                for h in move loaded_ign.hashes {
+                    ignored_set.insert(move h)
+                }
+            },
+            .Err(err) => {
+                let msg = "unable to load ignore file: ${err.msg}"
+                log_event(log_level, args.no_color, LOG_ERROR, "unable to load ignore file", [("error", err.msg)])
+                scan_errors.push(move msg)
+            },
+        }
+    }
+
+    let ccfg = build_stream_consumer_config(args, do_validate, log_level, mut scan_errors)
+    if ccfg.has_report && ccfg.report_is_json {
+        let hdr = std.bytes.Bytes.with_capacity(64u64)
+        push_json_report_header_into(mut hdr)
+        if write_report_stream_bytes(report_fd, ccfg.report_to_stdout, hdr.view_of()) is .Some(msg) {
+            log_event(log_level, args.no_color, LOG_FATAL, "failed to configure finding output", [("error", msg)])
+            return EXIT_ERROR
+        }
+    }
+
+    let analyzer_opt = maybe_create_analyzer(args, cfg, do_validate, log_level, mut scan_errors)
+    let env_map: Map<str, str> = if analyzer_opt is .Some(an) {
+        an.resolve_env_map()
+    } else {
+        Map.new()
+    }
+    let use_stream_analyzer: bool = if analyzer_opt is .Some(an) {
+        an.has_validation()
+    } else {
+        false
+    }
+    let active_analyzer: Option<bl_analyze.Analyzer> = if use_stream_analyzer {
+        move analyzer_opt
+    } else {
+        match move analyzer_opt {
+            .Some(a) => a.close(),
+            .None => {},
+        }
+        .None
+    }
+    defer {
+        match move active_analyzer {
+            .Some(a) => a.close(),
+            .None => {},
+        }
+    }
+
+    let fs_no_color = args.no_color || !(std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    let out_ch: std.sync.Channel<bl_types.Finding> = std.sync.Channel.new<bl_types.Finding>(FINDING_STREAM_CAP)
+    defer std.sync.Channel.release(move out_ch)
+
+    let csum = scope {
+        let consumer_task = fork {
+            run_finding_consumer(out_ch, report_fd, ccfg)
+        }
+
+        if scan_errors.is_empty() {
+            let excluded = collect_excluded_paths(cfg.path, ignore_path, args.output, targets)
+            let pf_res = try FsPrefilter.compile(cfg.prefilter_expr, excluded, output_file_id, output_base, output_real_base)
+            match move pf_res {
+                .Err(err) => {
+                    let msg = "unable to compile source prefilter: ${err.msg}"
+                    log_event(log_level, args.no_color, LOG_ERROR, "unable to compile source prefilter", [("error", err.msg)])
+                    scan_errors.push(move msg)
+                    std.sync.Channel.close(out_ch)
+                },
+                .Ok(prefilter) => {
+                    let scan_opts = bl_types.ScanOptions.default()
+                    scan_opts.max_decode_depth = args.max_decode_depth
+                    scan_opts.redact_percent = args.redact
+                    scan_opts.min_confidence = args.confidence.clone()
+                    scan_opts.match_context = args.match_context.clone()
+                    scan_opts.hmac_key = move hmac_key_bytes
+                    scan_opts.ignored_fingerprints = move ignored_set
+                    if args.no_allow_signatures {
+                        scan_opts.allow_signatures = Vec.new()
+                    } else if !args.allow_signatures.is_empty() {
+                        scan_opts.allow_signatures = args.allow_signatures.clone()
+                    }
+
+                    let scanner_res = try bl_scan.Scanner.new(cfg, scan_opts)
+                    match move scanner_res {
+                        .Err(err) => {
+                            let msg = "unable to create scanner: ${err.msg}"
+                            log_event(log_level, args.no_color, LOG_ERROR, "unable to create scanner", [("error", err.msg)])
+                            scan_errors.push(move msg)
+                            std.sync.Channel.close(out_ch)
+                        },
+                        .Ok(scanner) => {
+                            log_event(log_level, args.no_color, LOG_INFO, "starting scan", [("config_hash", cfg_hash.clone())])
+                            let fs_opts = FsScanOptions {
+                                max_file_size: args.max_target_megabytes * 1_000_000u64,
+                                max_archive_depth: args.max_archive_depth,
+                                follow_symlinks: args.follow_symlinks,
+                                jobs: args.jobs,
+                                log_level,
+                                no_color: fs_no_color,
+                            }
+                            let taken_an = std.mem.replace(mut active_analyzer, .None)
+                            match move taken_an {
+                                .Some(an) => {
+                                    let raw_ch: std.sync.Channel<bl_types.Finding> = std.sync.Channel.new<bl_types.Finding>(FINDING_STREAM_CAP)
+                                    defer std.sync.Channel.release(move raw_ch)
+                                    let an_handoff: std.sync.Channel<bl_analyze.Analyzer> = std.sync.Channel.new<bl_analyze.Analyzer>(1u64)
+                                    defer std.sync.Channel.close_drain(move an_handoff, |move a: bl_analyze.Analyzer| { a.close() })
+                                    send_linear_analyzer(an_handoff, move an)
+                                    let env_sh = std.sync.Shared.new<Map<str, str>>(env_map.clone())
+                                    defer std.sync.Shared.release(move env_sh)
+                                    let an_task = fork {
+                                        run_analyzer_stream_task(an_handoff, raw_ch, out_ch, do_analyze, env_sh)
+                                    }
+                                    let sink = bl_types.FindingSink.from_channel(raw_ch)
+                                    let fs_res = scan_filesystem_stream(targets, move scanner, move prefilter, fs_opts, sink)
+                                    bl_types.FindingSink.release(move sink)
+                                    std.sync.Channel.close(raw_ch)
+                                    meta.bytes_scanned = fs_res.bytes_scanned
+                                    meta.source.files_scanned = fs_res.files_scanned
+                                    meta.source.files_skipped = fs_res.files_skipped
+                                    for e in move fs_res.errors {
+                                        scan_errors.push(move e)
+                                    }
+                                    if an_task.join_ok() is .Some(aerr) {
+                                        let msg = "credential analysis failed: $aerr"
+                                        log_event(log_level, args.no_color, LOG_ERROR, "credential analysis failed", [("error", aerr)])
+                                        scan_errors.push(move msg)
+                                    }
+                                },
+                                .None => {
+                                    let sink = bl_types.FindingSink.from_channel(out_ch)
+                                    let fs_res = scan_filesystem_stream(targets, move scanner, move prefilter, fs_opts, sink)
+                                    bl_types.FindingSink.release(move sink)
+                                    std.sync.Channel.close(out_ch)
+                                    meta.bytes_scanned = fs_res.bytes_scanned
+                                    meta.source.files_scanned = fs_res.files_scanned
+                                    meta.source.files_skipped = fs_res.files_skipped
+                                    for e in move fs_res.errors {
+                                        scan_errors.push(move e)
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        } else {
+            std.sync.Channel.close(out_ch)
+        }
+
+        consumer_task.join_ok()
+    }
+
+    finalize_streaming_scan_report(args, log_level, do_validate, timer, mut meta, csum, report_fd, ccfg, scan_errors)
+}
+
+// ---------------------------------------------------------------------------
+// Git Scan Command Runner
+// ---------------------------------------------------------------------------
+
+priv fn run_git_scan(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    // Resolve log level
+    let log_level = match parse_log_level(args.log_level) {
+        .Some(lv) => lv,
+        .None => {
+            log_event(LOG_INFO, args.no_color, LOG_WARN, "unknown log level", [("level", args.log_level.clone())])
+            LOG_INFO
+        },
+    }
+
+    // Check validation/analysis flags & env fallbacks
+    let (do_validate, do_analyze) = match try { resolve_validation_modes(args)? } {
+        .Ok(modes) => modes,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+
+    // Validate output path extension early
+    if !validate_output_path(args.output) {
+        std.sys.Stdio.eprintln("error: output path \"${args.output}\" must end in .json or .jsonl")
+        return EXIT_ERROR
+    }
+
+    if args.positionals.len() > 1u64 {
+        std.sys.Stdio.eprintln("error: git accepts at most one repository path")
+        return EXIT_ERROR
+    }
+    let target = if args.positionals.is_empty() {
+        "."
+    } else {
+        args.positionals[0].clone()
+    }
+
+    // Local path wins if it exists on disk; otherwise reject remote URLs or missing targets cleanly.
+    let st_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))
+    if st_res is .Err(err) {
+        if target.starts_with("http://") || target.starts_with("https://") {
+            std.sys.Stdio.eprintln("error: remote HTTP(S) git repository \"$target\" is not supported in this build; clone locally first")
+            return EXIT_ERROR
+        }
+        if target.starts_with("ssh://") || target.starts_with("git://") || target.starts_with("git@") {
+            std.sys.Stdio.eprintln("error: SSH and git:// URLs are not supported (\"$target\")")
+            return EXIT_ERROR
+        }
+        std.sys.Stdio.eprintln("error: repository \"$target\" does not exist: ${format_io_error(err)}")
+        return EXIT_ERROR
+    }
+
+    // Validate git time flags & resources
+    let since_opt: Option<i64> = if !args.git_since.is_empty() {
+        let r = try parse_git_time_flag(args.git_since, false)
+        match r {
+            .Ok(v) => .Some(v),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${err.msg}")
+                return EXIT_ERROR
+            },
+        }
+    } else {
+        .None
+    }
+    let until_opt: Option<i64> = if !args.git_until.is_empty() {
+        let r = try parse_git_time_flag(args.git_until, true)
+        match r {
+            .Ok(v) => .Some(v),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${err.msg}")
+                return EXIT_ERROR
+            },
+        }
+    } else {
+        .None
+    }
+    if since_opt is .Some(sv) && until_opt is .Some(uv) && uv < sv {
+        std.sys.Stdio.eprintln("error: --until must not precede --since")
+        return EXIT_ERROR
+    }
+    if !args.git_commit_list_file.is_empty() && !args.git_revision.is_empty() {
+        std.sys.Stdio.eprintln("error: --commit-list-file and --revision are mutually exclusive")
+        return EXIT_ERROR
+    }
+    let git_resources = try {
+        bl_git.parse_git_resources(args.git_include, args.git_exclude, !args.git_commit_list_file.is_empty())?
+    } catch {
+        bl_git.GitError { msg } => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return EXIT_ERROR
+        },
+    }
+
+    if !args.no_banner && !args.silent {
+        print_banner(args.no_color)
+    }
+    if args.exit_code == EXIT_ERROR {
+        log_msg(log_level, args.no_color, LOG_WARN, "--exit-code=2 matches the exit code for errors and incomplete scans; omit --exit-code (default 1) or choose another value to keep them distinct")
+    }
+
+    let started_wall = std.sys.Clock.wall()
+    let started_rfc3339 = std.time.format_rfc3339(started_wall)
+    let timer = std.time.Timer.start()
+
+    // Resolve and load config
+    let loaded_cfg = try {
+        resolve_config(args.config_path, "")?
+    } catch {
+        bl_config.ConfigError { msg } => {
+            log_event(log_level, args.no_color, LOG_FATAL, "unable to load config", [("error", msg)])
+            return EXIT_ERROR
+        },
+    }
+    log_event(log_level, args.no_color, LOG_DEBUG, "using config", [("source", loaded_cfg.source.clone())])
+
+    let cfg = try {
+        bl_config.select_rules(loaded_cfg.cfg, args.disable_rules, args.isolate_rules)?
+    } catch {
+        bl_config.ConfigError { msg } => {
+            log_event(log_level, args.no_color, LOG_FATAL, "unable to apply rule selection", [("error", msg)])
+            return EXIT_ERROR
+        },
+    }
+
+    // Resolve HMAC fingerprint key (--hmac-key > BETTERLEAKS_FINGERPRINT_HMAC_KEY)
+    let hmac_key_bytes: Option<Vec<u8>> = match args.hmac_key {
+        .Some(k) => {
+            if k.is_empty() {
+                log_msg(log_level, args.no_color, LOG_FATAL, "--hmac-key must not be empty")
+                return EXIT_ERROR
+            }
+            .Some(std.bytes.of_str(k))
+        },
+        .None => match std.sys.Env.var("BETTERLEAKS_FINGERPRINT_HMAC_KEY") {
+            .Some(ek) => {
+                if ek.is_empty() {
+                    log_msg(log_level, args.no_color, LOG_FATAL, "BETTERLEAKS_FINGERPRINT_HMAC_KEY must not be empty when set")
+                    return EXIT_ERROR
+                }
+                .Some(std.bytes.of_str(ek))
+            },
+            .None => .None,
+        },
+    }
+
+    // Create/truncate report output file upfront so errors surface early and keep open for streaming
+    let report_fd: Option<std.os.Fd> = if !args.output.is_empty() && args.output != "-" {
+        let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(args.output, std.sys.OpenHow.Truncate)
+        match move open_res {
+            .Ok(fd) => .Some(move fd),
+            .Err(err) => {
+                log_event(log_level, args.no_color, LOG_FATAL, "failed to configure finding output", [("error", format_io_error(err))])
+                return EXIT_ERROR
+            },
+        }
+    } else {
+        .None
+    }
+    defer {
+        match move report_fd {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd),
+            .None => {},
+        }
+    }
+
+    // Prepare scan metadata
+    let cfg_hash = bl_config.config_hash(cfg)
+    let meta = bl_types.ScanMetadata {
+        state: "incomplete",
+        error_msg: "",
+        source: bl_types.SourceMetadata {
+            source_type: "git",
+            targets: [target.clone()],
+            files_scanned: 0u64,
+            files_skipped: 0u64,
+            commits_scanned: 0u64,
+            skipped_content: 0u64,
+            partial_clone: false,
+            shallow: false,
+        },
+        started: started_rfc3339,
+        finished: "",
+        betterleaks_version: bl_types.VERSION,
+        config_hash: cfg_hash.clone(),
+        bytes_scanned: 0u64,
+        num_findings: 0u64,
+        confidence_counts: bl_types.ConfidenceCounts { high: 0u64, medium: 0u64, low: 0u64, none: 0u64, other: 0u64 },
+        severity_counts: bl_types.SeverityCounts { high: 0u64, medium: 0u64, unknown: 0u64, none: 0u64 },
+        status_counts: bl_types.StatusCounts { valid: 0u64, invalid: 0u64, revoked: 0u64, needs_validation: 0u64, unknown: 0u64, error: 0u64, none: 0u64 },
+    }
+
+    let scan_errors: Vec<str> = Vec.new()
+
+    // Resolve ignore file (--ignore-file > BETTERLEAKS_IGNORE_FILE)
+    let ignore_path = if args.ignore_file_set {
+        args.ignore_file.clone()
+    } else if !args.ignore_file.is_empty() {
+        args.ignore_file.clone()
+    } else {
+        std.sys.Env.var("BETTERLEAKS_IGNORE_FILE") ?? ""
+    }
+
+    let ignored_set: Set<str> = Set.new()
+    if !ignore_path.is_empty() {
+        let ign_res = try load_ignore_file(ignore_path, hmac_key_bytes.is_some())
+        match move ign_res {
+            .Ok(loaded_ign) => {
+                for h in move loaded_ign.hashes {
+                    ignored_set.insert(move h)
+                }
+            },
+            .Err(err) => {
+                let msg = "unable to load ignore file: ${err.msg}"
+                log_event(log_level, args.no_color, LOG_ERROR, "unable to load ignore file", [("error", err.msg)])
+                scan_errors.push(move msg)
+            },
+        }
+    }
+
+    // Read --commit-list-file if specified
+    let commit_list_opt: Option<Vec<str>> = .None
+    if scan_errors.is_empty() && !args.git_commit_list_file.is_empty() {
+        let cl_res = try read_commit_list_file(args.git_commit_list_file)
+        match move cl_res {
+            .Ok(commits) => {
+                commit_list_opt = .Some(move commits)
+            },
+            .Err(err) => {
+                log_event(log_level, args.no_color, LOG_ERROR, "failed to scan Git repository", [("error", err.msg.clone())])
+                scan_errors.push(err.msg)
+            },
+        }
+    }
+
+    let ccfg = build_stream_consumer_config(args, do_validate, log_level, mut scan_errors)
+    if ccfg.has_report && ccfg.report_is_json {
+        let hdr = std.bytes.Bytes.with_capacity(64u64)
+        push_json_report_header_into(mut hdr)
+        if write_report_stream_bytes(report_fd, ccfg.report_to_stdout, hdr.view_of()) is .Some(msg) {
+            log_event(log_level, args.no_color, LOG_FATAL, "failed to configure finding output", [("error", msg)])
+            return EXIT_ERROR
+        }
+    }
+
+    let analyzer_opt = maybe_create_analyzer(args, cfg, do_validate, log_level, mut scan_errors)
+    let env_map: Map<str, str> = if analyzer_opt is .Some(an) {
+        an.resolve_env_map()
+    } else {
+        Map.new()
+    }
+    let use_stream_analyzer: bool = if analyzer_opt is .Some(an) {
+        an.has_validation()
+    } else {
+        false
+    }
+    let active_analyzer: Option<bl_analyze.Analyzer> = if use_stream_analyzer {
+        move analyzer_opt
+    } else {
+        match move analyzer_opt {
+            .Some(a) => a.close(),
+            .None => {},
+        }
+        .None
+    }
+    defer {
+        match move active_analyzer {
+            .Some(a) => a.close(),
+            .None => {},
+        }
+    }
+
+    let out_ch: std.sync.Channel<bl_types.Finding> = std.sync.Channel.new<bl_types.Finding>(FINDING_STREAM_CAP)
+    defer std.sync.Channel.release(move out_ch)
+
+    let csum = scope {
+        let consumer_task = fork {
+            run_finding_consumer(out_ch, report_fd, ccfg)
+        }
+
+        if scan_errors.is_empty() {
+            let scan_opts = bl_types.ScanOptions.default()
+            scan_opts.max_decode_depth = args.max_decode_depth
+            scan_opts.redact_percent = args.redact
+            scan_opts.min_confidence = args.confidence.clone()
+            scan_opts.match_context = args.match_context.clone()
+            scan_opts.hmac_key = move hmac_key_bytes
+            scan_opts.ignored_fingerprints = move ignored_set
+            if args.no_allow_signatures {
+                scan_opts.allow_signatures = Vec.new()
+            } else if !args.allow_signatures.is_empty() {
+                scan_opts.allow_signatures = args.allow_signatures.clone()
+            }
+
+            let prefilter_expr = cfg.prefilter_expr.clone()
+            let scanner_res = try bl_scan.Scanner.new(cfg, scan_opts)
+            match move scanner_res {
+                .Err(err) => {
+                    let msg = "unable to create scanner: ${err.msg}"
+                    log_event(log_level, args.no_color, LOG_ERROR, "unable to create scanner", [("error", err.msg)])
+                    scan_errors.push(move msg)
+                    std.sync.Channel.close(out_ch)
+                },
+                .Ok(scanner) => {
+                    log_event(log_level, args.no_color, LOG_INFO, "starting scan", [("config_hash", cfg_hash.clone())])
+                    let git_jobs = if args.jobs > GIT_MAX_WORKERS { GIT_MAX_WORKERS } else { args.jobs }
+                    let git_opts = bl_git.GitScanOptions {
+                        revision: args.git_revision.clone(),
+                        commits: move commit_list_opt,
+                        max_commits: args.git_max_commits,
+                        since_unix: since_opt,
+                        until_unix: until_opt,
+                        author_pattern: args.git_author.clone(),
+                        committer_pattern: args.git_committer.clone(),
+                        platform: args.git_platform.clone(),
+                        allow_external_objects: args.git_allow_external_objects,
+                        max_blob_bytes: args.git_max_blob_mib * 1_048_576u64,
+                        max_archive_depth: args.max_archive_depth,
+                        resources: git_resources,
+                        prefilter_expr: move prefilter_expr,
+                        jobs: git_jobs,
+                        log_level,
+                    }
+                    let taken_an = std.mem.replace(mut active_analyzer, .None)
+                    match move taken_an {
+                        .Some(an) => {
+                            let raw_ch: std.sync.Channel<bl_types.Finding> = std.sync.Channel.new<bl_types.Finding>(FINDING_STREAM_CAP)
+                            defer std.sync.Channel.release(move raw_ch)
+                            let an_handoff: std.sync.Channel<bl_analyze.Analyzer> = std.sync.Channel.new<bl_analyze.Analyzer>(1u64)
+                            defer std.sync.Channel.close_drain(move an_handoff, |move a: bl_analyze.Analyzer| { a.close() })
+                            send_linear_analyzer(an_handoff, move an)
+                            let env_sh = std.sync.Shared.new<Map<str, str>>(env_map.clone())
+                            defer std.sync.Shared.release(move env_sh)
+                            let an_task = fork {
+                                run_analyzer_stream_task(an_handoff, raw_ch, out_ch, do_analyze, env_sh)
+                            }
+                            let sink = bl_types.FindingSink.from_channel(raw_ch)
+                            let git_res = bl_git.scan_git_stream(target, move scanner, git_opts, sink)
+                            bl_types.FindingSink.release(move sink)
+                            std.sync.Channel.close(raw_ch)
+                            meta.bytes_scanned = git_res.bytes_scanned
+                            meta.source.commits_scanned = git_res.commits_scanned
+                            meta.source.skipped_content = git_res.skipped_content
+                            meta.source.partial_clone = git_res.partial_clone
+                            meta.source.shallow = git_res.shallow
+                            for e in move git_res.errors {
+                                log_event(log_level, args.no_color, LOG_ERROR, "failed to scan Git repository", [("error", e.clone())])
+                                scan_errors.push(move e)
+                            }
+                            if an_task.join_ok() is .Some(aerr) {
+                                let msg = "credential analysis failed: $aerr"
+                                log_event(log_level, args.no_color, LOG_ERROR, "credential analysis failed", [("error", aerr)])
+                                scan_errors.push(move msg)
+                            }
+                        },
+                        .None => {
+                            let sink = bl_types.FindingSink.from_channel(out_ch)
+                            let git_res = bl_git.scan_git_stream(target, move scanner, git_opts, sink)
+                            bl_types.FindingSink.release(move sink)
+                            std.sync.Channel.close(out_ch)
+                            meta.bytes_scanned = git_res.bytes_scanned
+                            meta.source.commits_scanned = git_res.commits_scanned
+                            meta.source.skipped_content = git_res.skipped_content
+                            meta.source.partial_clone = git_res.partial_clone
+                            meta.source.shallow = git_res.shallow
+                            for e in move git_res.errors {
+                                log_event(log_level, args.no_color, LOG_ERROR, "failed to scan Git repository", [("error", e.clone())])
+                                scan_errors.push(move e)
+                            }
+                        },
+                    }
+                },
+            }
+        } else {
+            std.sync.Channel.close(out_ch)
+        }
+
+        consumer_task.join_ok()
+    }
+
+    finalize_streaming_scan_report(args, log_level, do_validate, timer, mut meta, csum, report_fd, ccfg, scan_errors)
+}
+
+// ---------------------------------------------------------------------------
+// Container Scan Command Runner
+// ---------------------------------------------------------------------------
+
+priv fn run_container_scan(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    // Resolve log level
+    let log_level = match parse_log_level(args.log_level) {
+        .Some(lv) => lv,
+        .None => {
+            log_event(LOG_INFO, args.no_color, LOG_WARN, "unknown log level", [("level", args.log_level.clone())])
+            LOG_INFO
+        },
+    }
+
+    // Check validation/analysis flags & env fallbacks
+    let (do_validate, do_analyze) = match try { resolve_validation_modes(args)? } {
+        .Ok(modes) => modes,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+
+    // Validate output path extension early
+    if !validate_output_path(args.output) {
+        std.sys.Stdio.eprintln("error: output path \"${args.output}\" must end in .json or .jsonl")
+        return EXIT_ERROR
+    }
+
+    // Validate container options
+    if args.container_daemon_set && args.container_daemon.is_empty() {
+        std.sys.Stdio.eprintln("error: --daemon requires docker or podman")
+        return EXIT_ERROR
+    }
+    if args.container_daemon_host_set && args.container_daemon_host.is_empty() {
+        std.sys.Stdio.eprintln("error: --daemon-host requires an engine endpoint")
+        return EXIT_ERROR
+    }
+    let check_opts = container_options_from_args(args, "", log_level)
+    let val_res: Result<(), bl_container.ContainerError> = try bl_container.validate_container_options(check_opts)
+    if val_res is .Err(err) {
+        std.sys.Stdio.eprintln("error: ${err.msg}")
+        return EXIT_ERROR
+    }
+
+    if !args.no_banner && !args.silent {
+        print_banner(args.no_color)
+    }
+    if args.exit_code == EXIT_ERROR {
+        log_msg(log_level, args.no_color, LOG_WARN, "--exit-code=2 matches the exit code for errors and incomplete scans; omit --exit-code (default 1) or choose another value to keep them distinct")
+    }
+
+    let started_wall = std.sys.Clock.wall()
+    let started_rfc3339 = std.time.format_rfc3339(started_wall)
+    let timer = std.time.Timer.start()
+
+    // Resolve and load config
+    let loaded_cfg = try {
+        resolve_config(args.config_path, "")?
+    } catch {
+        bl_config.ConfigError { msg } => {
+            log_event(log_level, args.no_color, LOG_FATAL, "unable to load config", [("error", msg)])
+            return EXIT_ERROR
+        },
+    }
+    log_event(log_level, args.no_color, LOG_DEBUG, "using config", [("source", loaded_cfg.source.clone())])
+
+    let cfg = try {
+        bl_config.select_rules(loaded_cfg.cfg, args.disable_rules, args.isolate_rules)?
+    } catch {
+        bl_config.ConfigError { msg } => {
+            log_event(log_level, args.no_color, LOG_FATAL, "unable to apply rule selection", [("error", msg)])
+            return EXIT_ERROR
+        },
+    }
+
+    // Resolve HMAC fingerprint key (--hmac-key > BETTERLEAKS_FINGERPRINT_HMAC_KEY)
+    let hmac_key_bytes: Option<Vec<u8>> = match args.hmac_key {
+        .Some(k) => {
+            if k.is_empty() {
+                log_msg(log_level, args.no_color, LOG_FATAL, "--hmac-key must not be empty")
+                return EXIT_ERROR
+            }
+            .Some(std.bytes.of_str(k))
+        },
+        .None => match std.sys.Env.var("BETTERLEAKS_FINGERPRINT_HMAC_KEY") {
+            .Some(ek) => {
+                if ek.is_empty() {
+                    log_msg(log_level, args.no_color, LOG_FATAL, "BETTERLEAKS_FINGERPRINT_HMAC_KEY must not be empty when set")
+                    return EXIT_ERROR
+                }
+                .Some(std.bytes.of_str(ek))
+            },
+            .None => .None,
+        },
+    }
+
+    // Create/truncate report output file upfront so errors surface early and keep open for streaming
+    let report_fd: Option<std.os.Fd> = if !args.output.is_empty() && args.output != "-" {
+        let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(args.output, std.sys.OpenHow.Truncate)
+        match move open_res {
+            .Ok(fd) => .Some(move fd),
+            .Err(err) => {
+                log_event(log_level, args.no_color, LOG_FATAL, "failed to configure finding output", [("error", format_io_error(err))])
+                return EXIT_ERROR
+            },
+        }
+    } else {
+        .None
+    }
+    defer {
+        match move report_fd {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd),
+            .None => {},
+        }
+    }
+
+    // Prepare scan metadata
+    let cfg_hash = bl_config.config_hash(cfg)
+    let targets = bl_container.container_targets(check_opts)
+    let meta = bl_types.ScanMetadata {
+        state: "incomplete",
+        error_msg: "",
+        source: bl_types.SourceMetadata {
+            source_type: "container",
+            targets: move targets,
+            files_scanned: 0u64,
+            files_skipped: 0u64,
+            commits_scanned: 0u64,
+            skipped_content: 0u64,
+            partial_clone: false,
+            shallow: false,
+        },
+        started: started_rfc3339,
+        finished: "",
+        betterleaks_version: bl_types.VERSION,
+        config_hash: cfg_hash.clone(),
+        bytes_scanned: 0u64,
+        num_findings: 0u64,
+        confidence_counts: bl_types.ConfidenceCounts { high: 0u64, medium: 0u64, low: 0u64, none: 0u64, other: 0u64 },
+        severity_counts: bl_types.SeverityCounts { high: 0u64, medium: 0u64, unknown: 0u64, none: 0u64 },
+        status_counts: bl_types.StatusCounts { valid: 0u64, invalid: 0u64, revoked: 0u64, needs_validation: 0u64, unknown: 0u64, error: 0u64, none: 0u64 },
+    }
+
+    let scan_errors: Vec<str> = Vec.new()
+
+    // Resolve ignore file (--ignore-file > BETTERLEAKS_IGNORE_FILE)
+    let ignore_path = if args.ignore_file_set {
+        args.ignore_file.clone()
+    } else if !args.ignore_file.is_empty() {
+        args.ignore_file.clone()
+    } else {
+        std.sys.Env.var("BETTERLEAKS_IGNORE_FILE") ?? ""
+    }
+
+    let ignored_set: Set<str> = Set.new()
+    if !ignore_path.is_empty() {
+        let ign_res = try load_ignore_file(ignore_path, hmac_key_bytes.is_some())
+        match move ign_res {
+            .Ok(loaded_ign) => {
+                for h in move loaded_ign.hashes {
+                    ignored_set.insert(move h)
+                }
+            },
+            .Err(err) => {
+                let msg = "unable to load ignore file: ${err.msg}"
+                log_event(log_level, args.no_color, LOG_ERROR, "unable to load ignore file", [("error", err.msg)])
+                scan_errors.push(move msg)
+            },
+        }
+    }
+
+    let ccfg = build_stream_consumer_config(args, do_validate, log_level, mut scan_errors)
+    if ccfg.has_report && ccfg.report_is_json {
+        let hdr = std.bytes.Bytes.with_capacity(64u64)
+        push_json_report_header_into(mut hdr)
+        if write_report_stream_bytes(report_fd, ccfg.report_to_stdout, hdr.view_of()) is .Some(msg) {
+            log_event(log_level, args.no_color, LOG_FATAL, "failed to configure finding output", [("error", msg)])
+            return EXIT_ERROR
+        }
+    }
+
+    let analyzer_opt = maybe_create_analyzer(args, cfg, do_validate, log_level, mut scan_errors)
+    let env_map: Map<str, str> = if analyzer_opt is .Some(an) {
+        an.resolve_env_map()
+    } else {
+        Map.new()
+    }
+    let use_stream_analyzer: bool = if analyzer_opt is .Some(an) {
+        an.has_validation()
+    } else {
+        false
+    }
+    let active_analyzer: Option<bl_analyze.Analyzer> = if use_stream_analyzer {
+        move analyzer_opt
+    } else {
+        match move analyzer_opt {
+            .Some(a) => a.close(),
+            .None => {},
+        }
+        .None
+    }
+    defer {
+        match move active_analyzer {
+            .Some(a) => a.close(),
+            .None => {},
+        }
+    }
+
+    let out_ch: std.sync.Channel<bl_types.Finding> = std.sync.Channel.new<bl_types.Finding>(FINDING_STREAM_CAP)
+    defer std.sync.Channel.release(move out_ch)
+
+    let csum = scope {
+        let consumer_task = fork {
+            run_finding_consumer(out_ch, report_fd, ccfg)
+        }
+
+        if scan_errors.is_empty() {
+            let scan_opts = bl_types.ScanOptions.default()
+            scan_opts.max_decode_depth = args.max_decode_depth
+            scan_opts.redact_percent = args.redact
+            scan_opts.min_confidence = args.confidence.clone()
+            scan_opts.match_context = args.match_context.clone()
+            scan_opts.hmac_key = move hmac_key_bytes
+            scan_opts.ignored_fingerprints = move ignored_set
+            if args.no_allow_signatures {
+                scan_opts.allow_signatures = Vec.new()
+            } else if !args.allow_signatures.is_empty() {
+                scan_opts.allow_signatures = args.allow_signatures.clone()
+            }
+
+            let prefilter_expr = cfg.prefilter_expr.clone()
+            let scanner_res = try bl_scan.Scanner.new(cfg, scan_opts)
+            match move scanner_res {
+                .Err(err) => {
+                    let msg = "unable to create scanner: ${err.msg}"
+                    log_event(log_level, args.no_color, LOG_ERROR, "unable to create scanner", [("error", err.msg)])
+                    scan_errors.push(move msg)
+                    std.sync.Channel.close(out_ch)
+                },
+                .Ok(scanner) => {
+                    log_event(log_level, args.no_color, LOG_INFO, "starting scan", [("config_hash", cfg_hash.clone())])
+                    let c_opts = container_options_from_args(args, prefilter_expr, log_level)
+                    let taken_an = std.mem.replace(mut active_analyzer, .None)
+                    match move taken_an {
+                        .Some(an) => {
+                            let raw_ch: std.sync.Channel<bl_types.Finding> = std.sync.Channel.new<bl_types.Finding>(FINDING_STREAM_CAP)
+                            defer std.sync.Channel.release(move raw_ch)
+                            let an_handoff: std.sync.Channel<bl_analyze.Analyzer> = std.sync.Channel.new<bl_analyze.Analyzer>(1u64)
+                            defer std.sync.Channel.close_drain(move an_handoff, |move a: bl_analyze.Analyzer| { a.close() })
+                            send_linear_analyzer(an_handoff, move an)
+                            let env_sh = std.sync.Shared.new<Map<str, str>>(env_map.clone())
+                            defer std.sync.Shared.release(move env_sh)
+                            let an_task = fork {
+                                run_analyzer_stream_task(an_handoff, raw_ch, out_ch, do_analyze, env_sh)
+                            }
+                            let sink = bl_types.FindingSink.from_channel(raw_ch)
+                            let c_res = bl_container.scan_containers_stream(move scanner, c_opts, sink)
+                            bl_types.FindingSink.release(move sink)
+                            std.sync.Channel.close(raw_ch)
+                            meta.bytes_scanned = c_res.bytes_scanned
+                            for e in move c_res.errors {
+                                log_event(log_level, args.no_color, LOG_ERROR, "container scan error", [("error", e.clone())])
+                                scan_errors.push(move e)
+                            }
+                            if an_task.join_ok() is .Some(aerr) {
+                                let msg = "credential analysis failed: $aerr"
+                                log_event(log_level, args.no_color, LOG_ERROR, "credential analysis failed", [("error", aerr)])
+                                scan_errors.push(move msg)
+                            }
+                        },
+                        .None => {
+                            let sink = bl_types.FindingSink.from_channel(out_ch)
+                            let c_res = bl_container.scan_containers_stream(move scanner, c_opts, sink)
+                            bl_types.FindingSink.release(move sink)
+                            std.sync.Channel.close(out_ch)
+                            meta.bytes_scanned = c_res.bytes_scanned
+                            for e in move c_res.errors {
+                                log_event(log_level, args.no_color, LOG_ERROR, "container scan error", [("error", e.clone())])
+                                scan_errors.push(move e)
+                            }
+                        },
+                    }
+                },
+            }
+        } else {
+            std.sync.Channel.close(out_ch)
+        }
+
+        consumer_task.join_ok()
+    }
+
+    finalize_streaming_scan_report(args, log_level, do_validate, timer, mut meta, csum, report_fd, ccfg, scan_errors)
+}
+
+/// Main CLI dispatcher taking process arguments (excluding argv[0]) and returning exit code (0, 1/exit_code, or 2).
+pub fn run_with_args(raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let parsed_res = try parse_cli_args(raw_args)
+    let args: CliArgs = match move parsed_res {
+        .Ok(a) => a,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+
+    match args.command {
+        CommandKind.Help => print_usage(),
+        CommandKind.Version => write_stdout_checked("${bl_types.VERSION}\n"),
+        CommandKind.ConfigCheck => run_config_check(args),
+        CommandKind.ConfigShowToml => run_config_show(args, false),
+        CommandKind.ConfigShowIds => run_config_show(args, true),
+        CommandKind.ConfigPath => run_config_path(args),
+        CommandKind.ConfigHash => run_config_hash(args),
+        CommandKind.Validate => run_credential_command(args, false),
+        CommandKind.Analyze => run_credential_command(args, true),
+        CommandKind.Redact => run_redact_command(args),
+        CommandKind.Filesystem | CommandKind.Auto => run_filesystem_scan(args),
+        CommandKind.Git => run_git_scan(args),
+        CommandKind.Container => run_container_scan(args),
+    }
+}

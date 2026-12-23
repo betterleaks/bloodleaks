@@ -1,0 +1,871 @@
+namespace bl_analyze
+
+pub const MAX_RESPONSE_BODY: u64 = 1_048_576u64 // 1 MiB (matches Go maxResponseBody)
+pub const MAX_DEBUG_STRING: u64 = 2000u64
+pub const DEFAULT_TIMEOUT_MS: u64 = 10_000u64
+pub const DEFAULT_USER_AGENT: str = "bloodleaks/2.0.0-blood"
+
+pub struct RuntimeOptions {
+    pub workers: u64 = 10u64,
+    pub debug: bool = false,
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+    pub max_requests_per_target: u64 = 0u64,
+    pub requests_per_second: f64 = 0.0,
+    pub requests_per_second_by_rule: Map<str, f64> = Map.new(),
+    pub env_vars: Vec<str> = Vec.new(),
+    pub allow_http: bool = true,
+    pub allow_private_ips: bool = true,
+    pub user_agent: str = DEFAULT_USER_AGENT,
+    pub precompile: bool = false,
+    // Optional cloud endpoint overrides (used for mock servers & enterprise endpoints)
+    pub sts_endpoint: str = "",
+    pub gcp_token_endpoint: str = "",
+    pub azure_token_endpoint: str = "",
+    pub azure_storage_endpoint: str = "",
+    pub azure_app_config_endpoint: str = "",
+    pub azure_service_bus_endpoint: str = "",
+}
+
+pub fn RuntimeOptions.default() -> RuntimeOptions {
+    RuntimeOptions {}
+}
+
+pub fn RuntimeOptions.dup(o: RuntimeOptions) -> RuntimeOptions {
+    RuntimeOptions {
+        workers: o.workers,
+        debug: o.debug,
+        timeout_ms: o.timeout_ms,
+        max_requests_per_target: o.max_requests_per_target,
+        requests_per_second: o.requests_per_second,
+        requests_per_second_by_rule: o.requests_per_second_by_rule.clone(),
+        env_vars: o.env_vars.clone(),
+        allow_http: o.allow_http,
+        allow_private_ips: o.allow_private_ips,
+        user_agent: o.user_agent.clone(),
+        precompile: o.precompile,
+        sts_endpoint: o.sts_endpoint.clone(),
+        gcp_token_endpoint: o.gcp_token_endpoint.clone(),
+        azure_token_endpoint: o.azure_token_endpoint.clone(),
+        azure_storage_endpoint: o.azure_storage_endpoint.clone(),
+        azure_app_config_endpoint: o.azure_app_config_endpoint.clone(),
+        azure_service_bus_endpoint: o.azure_service_bus_endpoint.clone(),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct AnalyzeError {
+    pub msg: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RequestLimitHit {
+    pub rule_id: str,
+    pub target: str,
+    pub max_requests: u64,
+    pub requests_sent: u64,
+}
+
+pub fn RequestLimitHit.dup(h: RequestLimitHit) -> RequestLimitHit {
+    RequestLimitHit {
+        rule_id: h.rule_id.clone(),
+        target: h.target.clone(),
+        max_requests: h.max_requests,
+        requests_sent: h.requests_sent,
+    }
+}
+
+priv struct LimiterState {
+    max_requests_per_target: u64,
+    requests_by_target: Map<str, u64>,
+    global_interval_ns: u64,
+    global_next_ns: u64,
+    rule_intervals_ns: Map<str, u64>,
+    rule_next_ns: Map<str, u64>,
+}
+
+pub linear struct RequestLimiter {
+    pub state: std.sync.Shared<std.sync.Mutex<LimiterState>>,
+}
+
+pub fn RequestLimiter.dup(l: RequestLimiter) -> RequestLimiter {
+    RequestLimiter { state: std.sync.Shared.share(l.state) }
+}
+
+pub fn RequestLimiter.close(move l: RequestLimiter) {
+    let RequestLimiter { state } = move l
+    std.sync.Shared.release_mutex<LimiterState>(move state)
+}
+
+pub fn validate_runtime_options(opts: RuntimeOptions) fails { AnalyzeError } {
+    let _ = rps_to_interval_ns(opts.requests_per_second, "validation requests per second")?
+    for raw_id in opts.requests_per_second_by_rule.keys_view() {
+        let rps = opts.requests_per_second_by_rule.get(raw_id) ?? 0.0
+        let id = raw_id.trim()
+        if id.is_empty() {
+            fail AnalyzeError { msg: "validation rule request rate has an empty rule ID" }
+        }
+        let iv = rps_to_interval_ns(rps, "validation requests per second for rule \"${id}\"")?
+        if iv == 0u64 {
+            fail AnalyzeError { msg: "validation requests per second for rule \"${id}\" must be greater than zero" }
+        }
+    }
+}
+
+priv fn rps_to_interval_ns(rps: f64, label: str) -> u64 fails { AnalyzeError } {
+    if rps != rps || rps < 0.0 || rps > 1.0e18 {
+        fail AnalyzeError { msg: "${label}: must be a finite non-negative number" }
+    }
+    if rps == 0.0 {
+        return 0u64
+    }
+    let seconds: f64 = 1.0 / rps
+    if seconds > 9.0e9 {
+        fail AnalyzeError { msg: "${label}: is too small to represent" }
+    }
+    let ns_f: f64 = seconds * 1_000_000_000.0
+    if ns_f < 1.0 {
+        fail AnalyzeError { msg: "${label}: is too large to represent" }
+    }
+    ns_f.to_u64()
+}
+
+pub fn RequestLimiter.new(opts: RuntimeOptions) -> RequestLimiter fails { AnalyzeError } {
+    let global_ns: u64 = rps_to_interval_ns(opts.requests_per_second, "validation requests per second")?
+    let rule_ns: Map<str, u64> = Map.new()
+    for raw_id in opts.requests_per_second_by_rule.keys_view() {
+        let rps = opts.requests_per_second_by_rule.get(raw_id) ?? 0.0
+        let id = raw_id.trim()
+        if id.is_empty() {
+            fail AnalyzeError { msg: "validation rule request rate has an empty rule ID" }
+        }
+        let iv = rps_to_interval_ns(rps, "validation requests per second for rule \"${id}\"")?
+        if iv == 0u64 {
+            fail AnalyzeError { msg: "validation requests per second for rule \"${id}\" must be greater than zero" }
+        }
+        rule_ns.insert(id.clone(), iv)
+    }
+    let st = LimiterState {
+        max_requests_per_target: opts.max_requests_per_target,
+        requests_by_target: Map.new(),
+        global_interval_ns: global_ns,
+        global_next_ns: 0u64,
+        rule_intervals_ns: move rule_ns,
+        rule_next_ns: Map.new(),
+    }
+    RequestLimiter { state: std.sync.Shared.new_mutex<LimiterState>(move st) }
+}
+
+pub fn RequestLimiter.check_limit(l: RequestLimiter, rule_id: str, target: str) -> Option<RequestLimitHit> {
+    std.sync.Shared.with_mutex<LimiterState, Option<RequestLimitHit>>(l.state, |mut st: LimiterState| -> Option<RequestLimitHit> {
+        if st.max_requests_per_target == 0u64 {
+            return .None
+        }
+        let sent: u64 = st.requests_by_target.get(target) ?? 0u64
+        if sent >= st.max_requests_per_target {
+            return .Some(RequestLimitHit {
+                rule_id: rule_id.clone(),
+                target: target.clone(),
+                max_requests: st.max_requests_per_target,
+                requests_sent: sent,
+            })
+        }
+        .None
+    })
+}
+
+pub fn RequestLimiter.admit(l: RequestLimiter, rule_id: str, target: str) -> Option<RequestLimitHit> {
+    std.sync.Shared.with_mutex<LimiterState, Option<RequestLimitHit>>(l.state, |mut st: LimiterState| -> Option<RequestLimitHit> {
+        if st.max_requests_per_target == 0u64 {
+            return .None
+        }
+        let sent: u64 = st.requests_by_target.get(target) ?? 0u64
+        if sent >= st.max_requests_per_target {
+            return .Some(RequestLimitHit {
+                rule_id: rule_id.clone(),
+                target: target.clone(),
+                max_requests: st.max_requests_per_target,
+                requests_sent: sent,
+            })
+        }
+        st.requests_by_target.insert(target.clone(), sent + 1u64)
+        .None
+    })
+}
+
+/// Waits until both global and exact-rule RPS limiters have an available slot.
+/// Never reserves future slots so a slow rule cannot block unrelated rules.
+pub fn RequestLimiter.wait(l: RequestLimiter, rule_id: str) needs { std.sys.Clock } {
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        let sleep_ns: u64 = std.sync.Shared.with_mutex<LimiterState, u64>(l.state, |mut st: LimiterState| -> u64 {
+            let r_iv: u64 = st.rule_intervals_ns.get(rule_id) ?? 0u64
+            if st.global_interval_ns == 0u64 && r_iv == 0u64 {
+                return 0u64
+            }
+            let send_at: u64 = now
+            if st.global_interval_ns > 0u64 && st.global_next_ns > send_at {
+                send_at = st.global_next_ns
+            }
+            if r_iv > 0u64 {
+                let rn: u64 = st.rule_next_ns.get(rule_id) ?? 0u64
+                if rn > send_at {
+                    send_at = rn
+                }
+            }
+            if send_at <= now {
+                if st.global_interval_ns > 0u64 {
+                    st.global_next_ns = now + st.global_interval_ns
+                }
+                if r_iv > 0u64 {
+                    st.rule_next_ns.insert(rule_id.clone(), now + r_iv)
+                }
+                return 0u64
+            }
+            send_at - now
+        })
+        if sleep_ns == 0u64 {
+            break
+        }
+        let sleep_i64: i64 = if sleep_ns > 9_000_000_000_000_000_000u64 {
+            9_000_000_000_000_000_000i64
+        } else {
+            sleep_ns.to_i64()
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: sleep_i64 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EvalCapture: Per-evaluation debug diagnostics + limit hit recorder
+// ---------------------------------------------------------------------------
+
+priv struct EvalCaptureState {
+    debug_enabled: bool,
+    debug_entries: Vec<(str, bl_types.JsonVal)>,
+    limit_hit: Option<RequestLimitHit>,
+}
+
+pub linear struct EvalCapture {
+    pub state: std.sync.Shared<std.sync.Mutex<EvalCaptureState>>,
+}
+
+pub fn EvalCapture.new(debug_enabled: bool) -> EvalCapture {
+    EvalCapture {
+        state: std.sync.Shared.new_mutex<EvalCaptureState>(EvalCaptureState {
+            debug_enabled,
+            debug_entries: Vec.new(),
+            limit_hit: .None,
+        }),
+    }
+}
+
+pub fn EvalCapture.dup(c: EvalCapture) -> EvalCapture {
+    EvalCapture { state: std.sync.Shared.share(c.state) }
+}
+
+pub fn EvalCapture.close(move c: EvalCapture) {
+    let EvalCapture { state } = move c
+    std.sync.Shared.release_mutex<EvalCaptureState>(move state)
+}
+
+pub fn EvalCapture.is_debug(c: EvalCapture) -> bool {
+    std.sync.Shared.with_mutex<EvalCaptureState, bool>(c.state, |mut st: EvalCaptureState| -> bool {
+        st.debug_enabled
+    })
+}
+
+pub fn EvalCapture.record_limit_hit(c: EvalCapture, hit: RequestLimitHit) {
+    std.sync.Shared.with_mutex<EvalCaptureState, ()>(c.state, |mut st: EvalCaptureState| {
+        if st.limit_hit is .None {
+            st.limit_hit = .Some(hit.dup())
+        }
+    })
+}
+
+pub fn EvalCapture.take_limit_hit(c: EvalCapture) -> Option<RequestLimitHit> {
+    std.sync.Shared.with_mutex<EvalCaptureState, Option<RequestLimitHit>>(c.state, |mut st: EvalCaptureState| -> Option<RequestLimitHit> {
+        match st.limit_hit {
+            .Some(h) => .Some(h.dup()),
+            .None => .None,
+        }
+    })
+}
+
+pub fn EvalCapture.add_debug(c: EvalCapture, key: str, move val: bl_types.JsonVal) {
+    std.sync.Shared.with_mutex<EvalCaptureState, ()>(c.state, |mut st: EvalCaptureState| {
+        if !st.debug_enabled {
+            return
+        }
+        // Match Go evalState.addDebug: if key exists, append _2, _3, ...
+        let candidate: str = key.clone()
+        if bl_types.json_entries_has_key(st.debug_entries, candidate) {
+            let n: u64 = 2u64
+            loop {
+                let next_k = "${key}_${n}"
+                if !bl_types.json_entries_has_key(st.debug_entries, next_k) {
+                    candidate = next_k
+                    break
+                }
+                n += 1u64
+            }
+        }
+        st.debug_entries.push((candidate, move val))
+    })
+}
+
+pub fn EvalCapture.take_debug(c: EvalCapture) -> Vec<(str, bl_types.JsonVal)> {
+    std.sync.Shared.with_mutex<EvalCaptureState, Vec<(str, bl_types.JsonVal)>>(c.state, |mut st: EvalCaptureState| -> Vec<(str, bl_types.JsonVal)> {
+        bl_types.json_entries_clone(st.debug_entries)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// URL Parsing, Target Origin, and Debug Sanitization Helpers
+// ---------------------------------------------------------------------------
+
+pub struct UrlParts {
+    pub scheme: str,
+    pub host: str,
+    pub hostname: str,
+    pub port: str,
+    pub path: str,
+    pub raw_query: str,
+}
+
+pub fn parse_url_parts(raw: str) -> Option<UrlParts> {
+    let b: [u8] = raw
+    let n = b.len
+    // Find "://"
+    let scheme_end: u64 = n
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if b[i] == 58u8 && b[i + 1u64] == 47u8 && b[i + 2u64] == 47u8 {
+            scheme_end = i
+            break
+        }
+        i += 1u64
+    }
+    if scheme_end == n || scheme_end == 0u64 {
+        return .None
+    }
+    let scheme = ascii_lower_str(std.text.from_utf8_lossy(b[0u64..scheme_end]))
+    let auth_start = scheme_end + 3u64
+    // Strip fragment
+    let end_no_frag: u64 = n
+    let fi: u64 = auth_start
+    while fi < n {
+        if b[fi] == 35u8 { // '#'
+            end_no_frag = fi
+            break
+        }
+        fi += 1u64
+    }
+    // Authority ends at first '/' or '?'
+    let auth_end: u64 = end_no_frag
+    let ai: u64 = auth_start
+    while ai < end_no_frag {
+        if b[ai] == 47u8 || b[ai] == 63u8 {
+            auth_end = ai
+            break
+        }
+        ai += 1u64
+    }
+    let authority = std.text.from_utf8_lossy(b[auth_start..auth_end])
+    // Strip optional userinfo@
+    let host_raw = authority.clone()
+    let ab: [u8] = authority
+    let at_pos: u64 = ab.len
+    let ui: u64 = 0u64
+    while ui < ab.len {
+        if ab[ui] == 64u8 { // '@'
+            at_pos = ui
+        }
+        ui += 1u64
+    }
+    if at_pos < ab.len {
+        host_raw = std.text.from_utf8_lossy(ab[(at_pos + 1u64)..ab.len])
+    }
+    let (hostname, port) = split_host_port(host_raw)
+    // Split path and raw_query
+    let path: str = "/"
+    let raw_query: str = ""
+    if auth_end < end_no_frag {
+        let rest_b: [u8] = b[auth_end..end_no_frag]
+        let qpos: u64 = rest_b.len
+        let qi: u64 = 0u64
+        while qi < rest_b.len {
+            if rest_b[qi] == 63u8 { // '?'
+                qpos = qi
+                break
+            }
+            qi += 1u64
+        }
+        if qpos > 0u64 {
+            path = std.text.from_utf8_lossy(rest_b[0u64..qpos])
+        }
+        if qpos + 1u64 <= rest_b.len && qpos < rest_b.len {
+            raw_query = std.text.from_utf8_lossy(rest_b[(qpos + 1u64)..rest_b.len])
+        }
+    }
+    .Some(UrlParts {
+        scheme,
+        host: host_raw,
+        hostname,
+        port,
+        path,
+        raw_query,
+    })
+}
+
+priv fn split_host_port(host: str) -> (str, str) {
+    let b: [u8] = host
+    let n = b.len
+    if n == 0u64 {
+        return ("", "")
+    }
+    if b[0] == 91u8 { // '[' IPv6 literal
+        let close: u64 = n
+        let i: u64 = 1u64
+        while i < n {
+            if b[i] == 93u8 {
+                close = i
+                break
+            }
+            i += 1u64
+        }
+        if close < n {
+            let hn = std.text.from_utf8_lossy(b[1u64..close])
+            if close + 1u64 < n && b[close + 1u64] == 58u8 {
+                return (hn, std.text.from_utf8_lossy(b[(close + 2u64)..n]))
+            }
+            return (hn, "")
+        }
+        return (host.clone(), "")
+    }
+    let last_colon: u64 = n
+    let ci: u64 = 0u64
+    while ci < n {
+        if b[ci] == 58u8 {
+            last_colon = ci
+        }
+        ci += 1u64
+    }
+    if last_colon < n {
+        return (std.text.from_utf8_lossy(b[0u64..last_colon]), std.text.from_utf8_lossy(b[(last_colon + 1u64)..n]))
+    }
+    (host.clone(), "")
+}
+
+/// Exact port of Go `validationRequestTarget`: canonical `scheme://host[:port]` origin.
+pub fn validation_request_target(raw_url: str) -> str {
+    let parts = match parse_url_parts(raw_url) {
+        .Some(p) => p,
+        .None => return "unknown",
+    }
+    let scheme = parts.scheme
+    let hostname = ascii_lower_str(parts.hostname)
+    let port = parts.port
+    if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+        port = ""
+    }
+    let has_colon = hostname.contains(":")
+    let host: str = if !port.is_empty() {
+        if has_colon {
+            "[${hostname}]:${port}"
+        } else {
+            "${hostname}:${port}"
+        }
+    } else if has_colon {
+        "[${hostname}]"
+    } else {
+        hostname
+    }
+    if host.is_empty() {
+        host = ascii_lower_str(parts.host)
+    }
+    if scheme.is_empty() {
+        return host
+    }
+    "${scheme}://${host}"
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn sensitive_header_name(name: str) -> bool {
+    let lo = ascii_lower_str(name)
+    if lo == "cookie" || lo == "set-cookie" {
+        return true
+    }
+    lo.contains("auth") || lo.contains("token") || lo.contains("key") || lo.contains("secret") || lo.contains("cookie")
+}
+
+pub fn debug_header_value(name: str, value: str) -> str {
+    if sensitive_header_name(name) {
+        return "[redacted]"
+    }
+    value.clone()
+}
+
+pub fn truncate_debug_str(s: str) -> str {
+    let b: [u8] = s
+    if b.len <= MAX_DEBUG_STRING {
+        return s.clone()
+    }
+    // Truncate on UTF-8 boundary <= MAX_DEBUG_STRING
+    let end: u64 = MAX_DEBUG_STRING
+    while end > 0u64 && (b[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    std.text.from_utf8_lossy(b[0u64..end])
+}
+
+// ---------------------------------------------------------------------------
+// Live HTTP Execution (with rate-limiting, target cap, timeout, and debug capture)
+// ---------------------------------------------------------------------------
+
+pub struct RawHttpResp {
+    pub status: i64,
+    pub body: Vec<u8>,
+    pub headers: Vec<(str, str)>,
+}
+
+pub struct RawHttpErr {
+    pub msg: str,
+    pub is_nxdomain: bool,
+    pub is_limit_hit: bool,
+}
+
+priv fn client_error_to_raw_err(err: http.ClientError) -> RawHttpErr {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Dns { host, detail } => {
+                let lo = ascii_lower_str(detail)
+                let nx = lo.contains("no such host") || lo.contains("not found") || lo.contains("nxdomain") || lo.contains("no address") || detail.is_empty()
+                RawHttpErr { msg: "dns lookup failed for ${host}: ${detail}", is_nxdomain: nx, is_limit_hit: false }
+            },
+            http.RequestError.Timeout { phase } => {
+                RawHttpErr { msg: "request timeout (${phase})", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.Connect { detail } => {
+                RawHttpErr { msg: "connect failed: ${detail}", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.Tls { detail, .. } => {
+                RawHttpErr { msg: "tls error: ${detail}", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.InvalidUrl { detail } => {
+                RawHttpErr { msg: "invalid url: ${detail}", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.InvalidHeader { .. } => {
+                RawHttpErr { msg: "invalid request header", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.Insecure => {
+                RawHttpErr { msg: "insecure http disallowed", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.Downgrade { target } => {
+                RawHttpErr { msg: "redirect downgrade refused to ${target}", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.BadRedirect { detail } => {
+                RawHttpErr { msg: "bad redirect: ${detail}", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.TooManyRedirects { max } => {
+                RawHttpErr { msg: "too many redirects (max ${max})", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.Cancelled => {
+                RawHttpErr { msg: "request cancelled", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.Transport { detail } => {
+                RawHttpErr { msg: "transport error: ${detail}", is_nxdomain: false, is_limit_hit: false }
+            },
+            http.RequestError.BodyRead { detail } => {
+                RawHttpErr { msg: "body read error: ${detail}", is_nxdomain: false, is_limit_hit: false }
+            },
+        },
+        http.ClientError.Response { status, kind, .. } => {
+            RawHttpErr { msg: "response error (status ${status}): ${kind}", is_nxdomain: false, is_limit_hit: false }
+        },
+    }
+}
+
+priv fn method_from_str(m: str) -> http.Method {
+    let up = m.upper()
+    if up == "POST" { return http.Method.Post }
+    if up == "PUT" { return http.Method.Put }
+    if up == "DELETE" { return http.Method.Delete }
+    if up == "PATCH" { return http.Method.Patch }
+    if up == "HEAD" { return http.Method.Head }
+    http.Method.Get
+}
+
+pub fn execute_http_raw(
+    method: str,
+    raw_url: str,
+    headers: Vec<(str, str)>,
+    body: str,
+    timeout_ms: u64,
+    user_agent: str,
+    rule_id: str,
+    limiter: RequestLimiter,
+    capture: EvalCapture,
+) -> RawHttpResp needs { http.Client, std.sys.Clock } fails { RawHttpErr } {
+    let target = validation_request_target(raw_url)
+    if limiter.check_limit(rule_id, target) is .Some(hit) {
+        capture.record_limit_hit(hit)
+        fail RawHttpErr {
+            msg: "validation request limit reached for ${hit.target} (${hit.requests_sent} requests sent, maximum ${hit.max_requests})",
+            is_nxdomain: false,
+            is_limit_hit: true,
+        }
+    }
+
+    limiter.wait(rule_id)
+
+    if limiter.admit(rule_id, target) is .Some(hit) {
+        capture.record_limit_hit(hit)
+        fail RawHttpErr {
+            msg: "validation request limit reached for ${hit.target} (${hit.requests_sent} requests sent, maximum ${hit.max_requests})",
+            is_nxdomain: false,
+            is_limit_hit: true,
+        }
+    }
+
+    let req = http.ClientRequest.new(method_from_str(method), raw_url)
+    let eff_timeout = if timeout_ms == 0u64 { DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    req = req.with_timeout(http.ClientTimeout {
+        connect_ms: eff_timeout,
+        headers_ms: eff_timeout,
+        total_ms: eff_timeout,
+        idle_ms: eff_timeout,
+    })
+    req = req.with_max_response_bytes(MAX_RESPONSE_BODY)
+
+    let has_ua: bool = false
+    let sent_headers: Vec<(str, str)> = Vec.new()
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        if ascii_lower_str(k) == "user-agent" {
+            has_ua = true
+        }
+        req = try { req.with_header(k, v)? } catch {
+            _ => fail RawHttpErr { msg: "invalid header ${k}", is_nxdomain: false, is_limit_hit: false },
+        }
+        sent_headers.push((k.clone(), v.clone()))
+    }
+    if !has_ua && !user_agent.is_empty() {
+        req = try { req.with_header("User-Agent", user_agent)? } catch {
+            _ => fail RawHttpErr { msg: "invalid default user-agent header", is_nxdomain: false, is_limit_hit: false },
+        }
+        sent_headers.push(("User-Agent", user_agent.clone()))
+    }
+    if !body.is_empty() {
+        req = req.with_bytes_body(std.bytes.of_str(body))
+    }
+
+    // Stream response up to MAX_RESPONSE_BODY (matching Go io.LimitReader semantics)
+    let opened = try { http.Client.open(req)? } catch {
+        err => fail client_error_to_raw_err(err),
+    }
+    let (status_u16, resp_headers, body_handle): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let read_err: Option<RawHttpErr> = .None
+    while resp_buf.len() < MAX_RESPONSE_BODY {
+        let rem = MAX_RESPONSE_BODY - resp_buf.len()
+        let chunk_sz = if rem > 65536u64 { 65536u64 } else { rem }
+        match try { http.Client.read_body(mut body_handle, chunk_sz)? } {
+            .Ok(chunk) => {
+                if !chunk.data.is_empty() {
+                    resp_buf.push_bytes(chunk.data.view_of())
+                }
+                if chunk.done {
+                    break
+                }
+            },
+            .Err(err) => {
+                read_err = .Some(client_error_to_raw_err(err))
+                break
+            },
+        }
+    }
+    http.Client.close_body_quiet(move body_handle)
+    if read_err is .Some(re) {
+        fail move re
+    }
+
+    let resp_body_bytes: Vec<u8> = resp_buf.into_vec()
+    let out_headers: Vec<(str, str)> = Vec.new()
+    let raw_entries = resp_headers.entries()
+    for i in 0u64..raw_entries.len {
+        let eh = raw_entries[i]
+        let v_str = std.text.from_utf8_lossy(eh.value.view_of())
+        out_headers.push((eh.name.clone(), v_str))
+    }
+
+    if capture.is_debug() {
+        capture.add_debug("req_method", bl_types.JsonVal.Str { v: method.upper() })
+        capture.add_debug("req_url", bl_types.JsonVal.Str { v: raw_url.clone() })
+        if !body.is_empty() {
+            capture.add_debug("req_body", bl_types.JsonVal.Str { v: truncate_debug_str(body) })
+        }
+        for i in 0u64..sent_headers.len() {
+            let (hk, hv) = sent_headers[i]
+            let lo = ascii_lower_str(hk)
+            capture.add_debug("req_header_${lo}", bl_types.JsonVal.Str { v: debug_header_value(hk, hv) })
+        }
+        capture.add_debug("resp_status", bl_types.JsonVal.Int { v: status_u16.to_i64() })
+        for i in 0u64..out_headers.len() {
+            let (hk, hv) = out_headers[i]
+            let lo = ascii_lower_str(hk)
+            capture.add_debug("resp_header_${lo}", bl_types.JsonVal.Str { v: debug_header_value(hk, hv) })
+        }
+        let body_str = std.text.from_utf8_lossy(resp_body_bytes.view_of())
+        capture.add_debug("resp_body", bl_types.JsonVal.Str { v: truncate_debug_str(body_str) })
+    }
+
+    RawHttpResp {
+        status: status_u16.to_i64(),
+        body: move resp_body_bytes,
+        headers: move out_headers,
+    }
+}
+
+/// Captures only the explicitly allowlisted environment variables upfront so worker threads
+/// can look them up without needing ambient `std.sys.Env` inside parallel tasks.
+pub fn snapshot_allowed_env(allowlist: [str]) -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    for i in 0u64..allowlist.len() {
+        let name = allowlist[i].trim()
+        if !name.is_empty() {
+            if std.sys.Env.var(name) is .Some(val) {
+                out.insert(name.clone(), val)
+            }
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// LiveProviderHost: Algebraic Effect Layer bridging pure `bl_expr` to live HTTP/Cloud
+// ---------------------------------------------------------------------------
+
+pub struct LiveHostConfig {
+    pub opts: RuntimeOptions,
+    pub rule_id: str,
+    pub env_map: Map<str, str>,
+}
+
+priv fn host_cfg_snap(cfg_sh: std.sync.Shared<std.sync.Mutex<LiveHostConfig>>) -> (RuntimeOptions, str) {
+    std.sync.Shared.with_mutex<LiveHostConfig, (RuntimeOptions, str)>(cfg_sh, |mut c: LiveHostConfig| -> (RuntimeOptions, str) {
+        (c.opts.dup(), c.rule_id.clone())
+    })
+}
+
+priv fn host_env_lookup(cfg_sh: std.sync.Shared<std.sync.Mutex<LiveHostConfig>>, name: str) -> Option<str> {
+    std.sync.Shared.with_mutex<LiveHostConfig, Option<str>>(cfg_sh, |mut c: LiveHostConfig| -> Option<str> {
+        match c.env_map.get_view(name) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+    })
+}
+
+pub layer LiveProviderHost(
+    cfg_sh: std.sync.Shared<std.sync.Mutex<LiveHostConfig>>,
+    limiter_sh: std.sync.Shared<std.sync.Mutex<LimiterState>>,
+    capture_sh: std.sync.Shared<std.sync.Mutex<EvalCaptureState>>,
+): bl_expr.ProviderHost needs { http.Client, std.sys.Clock } {
+    fn http_request(method: str, url: str, headers: Vec<(str, str)>, body: str) -> bl_expr.ProviderHttpResp fails { bl_expr.ProviderCallError } {
+        let (opts, rule_id) = host_cfg_snap(cfg_sh)
+        let lim = RequestLimiter { state: std.sync.Shared.share(limiter_sh) }
+        defer lim.close()
+        let cap = EvalCapture { state: std.sync.Shared.share(capture_sh) }
+        defer cap.close()
+        let raw = try {
+            execute_http_raw(method, url, headers, body, opts.timeout_ms, opts.user_agent, rule_id, lim, cap)?
+        } catch {
+            err => {
+                let m = ascii_lower_str(method)
+                fail bl_expr.ProviderCallError { msg: "http.${m}: ${err.msg}" }
+            },
+        }
+        bl_expr.ProviderHttpResp {
+            status: raw.status,
+            body: move raw.body,
+            headers: move raw.headers,
+        }
+    }
+
+    fn env_get(name: str) -> Option<str> {
+        host_env_lookup(cfg_sh, name)
+    }
+
+    fn now_unix() -> i64 {
+        std.sys.Clock.wall().ns / 1_000_000_000i64
+    }
+
+    fn aws_validate(access_key: str, secret_key: str) -> bl_expr.ExprVal {
+        let (opts, rule_id) = host_cfg_snap(cfg_sh)
+        let lim = RequestLimiter { state: std.sync.Shared.share(limiter_sh) }
+        defer lim.close()
+        let cap = EvalCapture { state: std.sync.Shared.share(capture_sh) }
+        defer cap.close()
+        aws_validate_impl(opts, rule_id, lim, cap, access_key, secret_key)
+    }
+
+    fn gcp_validate(cred_json: str) -> bl_expr.ExprVal {
+        let (opts, rule_id) = host_cfg_snap(cfg_sh)
+        let lim = RequestLimiter { state: std.sync.Shared.share(limiter_sh) }
+        defer lim.close()
+        let cap = EvalCapture { state: std.sync.Shared.share(capture_sh) }
+        defer cap.close()
+        gcp_validate_impl(opts, rule_id, lim, cap, cred_json)
+    }
+
+    fn azure_validate_storage(account: str, account_key: str) -> bl_expr.ExprVal {
+        let (opts, rule_id) = host_cfg_snap(cfg_sh)
+        let lim = RequestLimiter { state: std.sync.Shared.share(limiter_sh) }
+        defer lim.close()
+        let cap = EvalCapture { state: std.sync.Shared.share(capture_sh) }
+        defer cap.close()
+        azure_validate_storage_impl(opts, rule_id, lim, cap, account, account_key)
+    }
+
+    fn azure_validate_service_principal(tenant_id: str, client_id: str, client_secret: str) -> bl_expr.ExprVal {
+        let (opts, rule_id) = host_cfg_snap(cfg_sh)
+        let lim = RequestLimiter { state: std.sync.Shared.share(limiter_sh) }
+        defer lim.close()
+        let cap = EvalCapture { state: std.sync.Shared.share(capture_sh) }
+        defer cap.close()
+        azure_validate_service_principal_impl(opts, rule_id, lim, cap, tenant_id, client_id, client_secret)
+    }
+
+    fn azure_validate_app_config(endpoint: str, id: str, secret: str) -> bl_expr.ExprVal {
+        let (opts, rule_id) = host_cfg_snap(cfg_sh)
+        let lim = RequestLimiter { state: std.sync.Shared.share(limiter_sh) }
+        defer lim.close()
+        let cap = EvalCapture { state: std.sync.Shared.share(capture_sh) }
+        defer cap.close()
+        azure_validate_app_config_impl(opts, rule_id, lim, cap, endpoint, id, secret)
+    }
+
+    fn azure_validate_service_bus_sas(conn_str: str) -> bl_expr.ExprVal {
+        let (opts, rule_id) = host_cfg_snap(cfg_sh)
+        let lim = RequestLimiter { state: std.sync.Shared.share(limiter_sh) }
+        defer lim.close()
+        let cap = EvalCapture { state: std.sync.Shared.share(capture_sh) }
+        defer cap.close()
+        azure_validate_service_bus_sas_impl(opts, rule_id, lim, cap, conn_str)
+    }
+}

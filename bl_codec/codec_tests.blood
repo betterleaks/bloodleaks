@@ -1,0 +1,798 @@
+namespace bl_codec
+
+priv fn full_decode_str(input: str) -> str {
+    let cur: Vec<u8> = std.bytes.of_str(input)
+    let prev: Vec<EncodedSegment> = Vec.new()
+    let depth: u64 = 1u64
+    loop {
+        let (next, segs) = decode_pass(cur, prev, depth)
+        if segs.is_empty() {
+            return std.text.from_utf8_lossy(next)
+        }
+        cur = move next
+        prev = move segs
+        depth = depth + 1u64
+    }
+}
+
+priv fn repeat_bytes(pattern: [u8], count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(pattern.len * count)
+    for _ in 0u64..count {
+        out.push_bytes(pattern)
+    }
+    out
+}
+
+test "printable ascii bounds match Go" {
+    for i in 0u64..256u64 {
+        let b: u8 = i.to_u8()
+        let expected: bool = i >= 9u64 && i <= 126u64
+        assert is_printable_ascii(b) == expected
+    }
+}
+
+test "b64 lookup table covers all 256 byte values" {
+    for i in 0u64..256u64 {
+        let b: u8 = i.to_u8()
+        let v: u8 = B64_VALUES[i]
+        if b >= 65u8 && b <= 90u8 {
+            assert v == b - 65u8
+        } else if b >= 97u8 && b <= 122u8 {
+            assert v == (b - 97u8) + 26u8
+        } else if b >= 48u8 && b <= 57u8 {
+            assert v == (b - 48u8) + 52u8
+        } else if b == 43u8 || b == 45u8 {
+            assert v == 62u8
+        } else if b == 47u8 || b == 95u8 {
+            assert v == 63u8
+        } else {
+            assert v == 255u8
+        }
+    }
+}
+
+test "decode all base64 variants and Go TestDecode cases" {
+    assert full_decode_str("") == ""
+    assert full_decode_str("bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=") == "longer-encoded-secret-test"
+    assert full_decode_str("token: bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=") == "token: longer-encoded-secret-test"
+    assert full_decode_str("some-encoded-secret=dGVzdC1zZWNyZXQtdmFsdWU=") == "some-encoded-secret=test-secret-value"
+    assert full_decode_str("some-encoded-secret=\"bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=\"") == "some-encoded-secret=\"longer-encoded-secret-test\""
+    // Unpadded / URL-safe variants
+    assert full_decode_str("bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q") == "longer-encoded-secret-test"
+    assert full_decode_str("Z2l0bGVha3M-PmZpbmRzLXNlY3JldHM") == "gitleaks>>finds-secrets"
+    assert full_decode_str("YjY0dXJsc2FmZS10ZXN0LXNlY3JldC11bmRlcnNjb3Jlcz8_") == "b64urlsafe-test-secret-underscores??"
+    // Padded URL-safe (Python base64.urlsafe_b64encode)
+    assert full_decode_str("YmV0dGVybGVha3M-PmZpbmRzLXNlY3JldHM=") == "betterleaks>>finds-secrets"
+    // Unpadded Standard (Java Base64.getEncoder().withoutPadding())
+    assert full_decode_str("YmV0dGVybGVha3M+PmZpbmRzLXNlY3JldHM") == "betterleaks>>finds-secrets"
+    // Mixed std (+/) and url (-_) alphabet must fail
+    let mixed = "YmV0dGVybGVha3M+PmZpbmRzLXNlY3JldHM-"
+    let (mixed_out, mixed_segs) = decode_pass(mixed, [], 1u64)
+    assert mixed_segs.is_empty()
+    assert std.text.from_utf8_lossy(mixed_out) == mixed
+    // Invalid hex-looking SHA1 hash stays untouched
+    let sha1 = "a3d3fa7c2bb99e469ba55e5834ce79ee4853a8a3"
+    assert full_decode_str(sha1) == sha1
+    // Identifier without likely base64 chars (0-9/+_-) is rejected
+    let ident = "veryLongPlainIdentifierName"
+    let (_, ident_segs) = decode_pass(ident, [], 1u64)
+    assert ident_segs.is_empty()
+    // Invalid length with trailing '=' (len 17) is rejected
+    let bad_pad = "YWJjZGVmZ2hpamts="
+    let (_, bad_pad_segs) = decode_pass(bad_pad, [], 1u64)
+    assert bad_pad_segs.is_empty()
+}
+
+test "decode percent encoding and non-printable rejection" {
+    assert full_decode_str("secret%3D%22q%24%21%40%23%24%25%5E%26%2A%28%20asdf%22") == "secret=\"q$!@#$%^&*( asdf\""
+    // Greedy within a line, stops at newline
+    let (out, segs) = decode_pass("a%41b%42\nc%43", [], 1u64)
+    assert std.text.from_utf8_lossy(out) == "aAbB\ncC"
+    assert segs.len() == 2u64
+    assert segs[0].encoded == Range { start: 1u64, end: 8u64 }
+    assert segs[0].decoded == Range { start: 1u64, end: 4u64 }
+    assert segs[0].encodings == ENC_PERCENT
+    assert segs[1].encoded == Range { start: 10u64, end: 13u64 }
+    assert segs[1].decoded == Range { start: 6u64, end: 7u64 }
+    // Any non-printable %XX rejects the entire percent match on that line
+    let (rej_out, rej_segs) = decode_pass("x=%41%00%42", [], 1u64)
+    assert rej_segs.is_empty()
+    assert std.text.from_utf8_lossy(rej_out) == "x=%41%00%42"
+    // Literal %ZZ between valid %XX stays literal
+    let (lit_out, lit_segs) = decode_pass("%41%ZZ%42", [], 1u64)
+    assert lit_segs.len() == 1u64
+    assert std.text.from_utf8_lossy(lit_out) == "A%ZZB"
+}
+
+test "decode unicode code points and backslash escapes" {
+    assert full_decode_str("secret=U+0061 U+0062 U+0063 U+0064 U+0065 U+0066") == "secret=abcdef"
+    assert full_decode_str("secret=\\\\u0068\\\\u0065\\\\u006c\\\\u006c\\\\u006f\\\\u0020\\\\u0077\\\\u006f\\\\u0072\\\\u006c\\\\u0064\\\\u0020\\\\u0064\\\\u0075\\\\u0064\\\\u0065") == "secret=hello world dude"
+    assert full_decode_str("secret=\\u0068\\u0065\\u006c\\u006c\\u006f\\u0020\\u0077\\u006f\\u0072\\u006c\\u0064 6C6F76656C792070656F706C65206F66206561727468") == "secret=hello world lovely people of earth"
+    // Uppercase \UXXXX and \\UXXXX
+    let (up_out, up_segs) = decode_pass("\\U0041\\\\U0042", [], 1u64)
+    assert up_segs.len() == 1u64
+    assert up_segs[0].encodings == ENC_UNICODE
+    assert std.text.from_utf8_lossy(up_out) == "AB"
+    // Non-ASCII UTF-8 rune (2-byte and 3-byte) and surrogate -> U+FFFD
+    let (u_out, u_segs) = decode_pass("U+00E9 U+96EA U+D800", [], 1u64)
+    assert u_segs.len() == 1u64
+    assert std.text.from_utf8_lossy(u_out) == "é雪\u{FFFD}"
+    // U+XXXX with newline separator keeps the newline
+    let (nl_out, nl_segs) = decode_pass("U+0041\nU+0042", [], 1u64)
+    assert nl_segs.len() == 1u64
+    assert std.text.from_utf8_lossy(nl_out) == "A\nB"
+    // U+XXXX inside short alphabet run is NOT matched
+    let (_, no_u_segs) = decode_pass("abcU+0041 ", [], 1u64)
+    assert no_u_segs.is_empty()
+}
+
+test "decode hex encoding and constraints" {
+    assert full_decode_str("secret=\"466973684D617048756E6B79212121363334\"") == "secret=\"FishMapHunky!!!634\""
+    // Odd length hex >= 32 rejected (and NOT retried as base64)
+    let odd_hex = "466973684D617048756E6B79212121363"
+    let (_, odd_segs) = decode_pass(odd_hex, [], 1u64)
+    assert odd_segs.is_empty()
+    // All-letter hex >= 32 (no 0-9 digits) rejected
+    let no_digit = "abcdefABCDEFabcdefABCDEFabcdefAB"
+    let (_, no_digit_segs) = decode_pass(no_digit, [], 1u64)
+    assert no_digit_segs.is_empty()
+    // 32-char hex with non-printable byte 0x00 rejected
+    let bin_hex = "41414141414141414141414141414100"
+    let (_, bin_segs) = decode_pass(bin_hex, [], 1u64)
+    assert bin_segs.is_empty()
+}
+
+test "double nested base64 and hex plus base64 chaining" {
+    // plain: "nested-secret-value"
+    // b64_1: "bmVzdGVkLXNlY3JldC12YWx1ZQ=="
+    // b64_2: "Ym1WemRHVmtMWE5sWTNKbGRDMTJZV3gxWlE9PQ=="
+    let outer = "token=Ym1WemRHVmtMWE5sWTNKbGRDMTJZV3gxWlE9PQ=="
+    let (pass1, segs1) = decode_pass(outer, [], 1u64)
+    assert std.text.from_utf8_lossy(pass1) == "token=bmVzdGVkLXNlY3JldC12YWx1ZQ=="
+    assert segs1.len() == 1u64
+    assert segs1[0].depth == 1u64
+    assert segs1[0].encodings == ENC_BASE64
+
+    let (pass2, segs2) = decode_pass(pass1, segs1, 2u64)
+    assert std.text.from_utf8_lossy(pass2) == "token=nested-secret-value"
+    assert segs2.len() == 1u64
+    assert segs2[0].depth == 2u64
+    assert segs2[0].encodings == ENC_BASE64
+
+    let (_, segs3) = decode_pass(pass2, segs2, 3u64)
+    assert segs3.is_empty()
+
+    // Hex-encoded Base64: hex("dGVzdC1zZWNyZXQtdmFsdWU=")
+    let hex_of_b64 = "prefix:6447567a6443317a5a574e795a585174646d46736457553d"
+    let (h1, hs1) = decode_pass(hex_of_b64, [], 1u64)
+    assert std.text.from_utf8_lossy(h1) == "prefix:dGVzdC1zZWNyZXQtdmFsdWU="
+    assert hs1.len() == 1u64
+    assert hs1[0].encodings == ENC_HEX
+    assert hs1[0].depth == 1u64
+
+    let (h2, hs2) = decode_pass(h1, hs1, 2u64)
+    assert std.text.from_utf8_lossy(h2) == "prefix:test-secret-value"
+    assert hs2.len() == 1u64
+    assert hs2[0].encodings == (ENC_HEX | ENC_BASE64)
+    assert hs2[0].depth == 2u64
+
+    let names = decoding_names(hs2[0].encodings)
+    assert names.len() == 2u64
+    assert names[0] == "hex"
+    assert names[1] == "base64"
+}
+
+test "overlap precedence and failed higher-precedence suppression" {
+    // Percent (prec 4) suppresses adjacent Base64 (prec 1) on both sides
+    let (out1, segs1) = decode_pass("YWJjZGVmZ2hpamts%41", [], 1u64)
+    assert std.text.from_utf8_lossy(out1) == "YWJjZGVmZ2hpamtsA"
+    assert segs1.len() == 1u64
+    assert segs1[0].encodings == ENC_PERCENT
+
+    let (out2, segs2) = decode_pass("%41YWJjZGVmZ2hpamts", [], 1u64)
+    assert std.text.from_utf8_lossy(out2) == "AYWJjZGVmZ2hpamts"
+    assert segs2.len() == 1u64
+    assert segs2[0].encodings == ENC_PERCENT
+
+    // Failed higher-precedence candidate (%00) STILL suppresses adjacent Base64
+    let (f1, fs1) = decode_pass("%00YWJjZGVmZ2hpamts", [], 1u64)
+    assert fs1.is_empty()
+    assert std.text.from_utf8_lossy(f1) == "%00YWJjZGVmZ2hpamts"
+
+    let (f2, fs2) = decode_pass("YWJjZGVmZ2hpamts%00", [], 1u64)
+    assert fs2.is_empty()
+    assert std.text.from_utf8_lossy(f2) == "YWJjZGVmZ2hpamts%00"
+
+    // Separated encodings both survive
+    let (sep_out, sep_segs) = decode_pass("%41!YWJjZGVmZ2hpamts", [], 1u64)
+    assert sep_segs.len() == 2u64
+    assert sep_segs[0].encodings == ENC_PERCENT
+    assert sep_segs[1].encodings == ENC_BASE64
+    assert std.text.from_utf8_lossy(sep_out) == "A!abcdefghijkl"
+
+    // Unicode (prec 3) suppresses adjacent Base64 (prec 1)
+    let (u_out, u_segs) = decode_pass("\\u0041YWJjZGVmZ2hpamts", [], 1u64)
+    assert u_segs.len() == 1u64
+    assert u_segs[0].encodings == ENC_UNICODE
+    assert std.text.from_utf8_lossy(u_out) == "AYWJjZGVmZ2hpamts"
+
+    // Match boundary checks matching Go TestEncodingMatchBoundaries
+    let m: Vec<MatchCandidate> = Vec.new()
+    append_encoding_matches(mut m, "%41YWJjZGVmZ2hpamts=cXJzdHV2d3h5ekFC=!U+0041")
+    assert m.len() == 3u64
+    assert m[0].kind == ENC_PERCENT && m[0].start == 0u64 && m[0].end == 3u64
+    assert m[1].kind == ENC_BASE64 && m[1].start == 20u64 && m[1].end == 37u64
+    assert m[2].kind == ENC_UNICODE && m[2].start == 38u64 && m[2].end == 44u64
+}
+
+test "dirty-line pass 2+ optimization matches full scan" {
+    let inner = "bmVzdGVkLXNlY3JldC12YWx1ZQ=="
+    let outer = "Ym1WemRHVmtMWE5sWTNKbGRDMTJZV3gxWlE9PQ=="
+    let padding = repeat_bytes("clean line\n", 1024u64)
+
+    // Case 1: decoded newline exposes token on next line
+    let input = copy_slice_to_vec(padding)
+    input.push_str(outer)
+    input.push_str(" %0A")
+    input.push_str(inner)
+    input.push_str("\n")
+
+    let (p1, s1) = decode_pass(input, [], 1u64)
+    assert s1.len() == 2u64
+
+    let full_m: Vec<MatchCandidate> = Vec.new()
+    append_encoding_matches(mut full_m, p1)
+    let dirty_m: Vec<MatchCandidate> = Vec.new()
+    append_encoding_matches_after_pass(mut dirty_m, p1, s1)
+    assert full_m.len() == dirty_m.len()
+    for i in 0u64..full_m.len() {
+        assert full_m[i] == dirty_m[i]
+    }
+
+    let (p2, s2) = decode_pass(p1, s1, 2u64)
+    assert s2.len() == 2u64
+    let expected = copy_slice_to_vec(padding)
+    expected.push_str("nested-secret-value \nnested-secret-value\n")
+    assert std.bytes.cmp(p2, expected) is .Equal
+
+    // Case 2: separate dirty lines + EOF
+    let input2 = copy_slice_to_vec(padding)
+    input2.push_str(outer)
+    input2.push_str("\nclean\n")
+    input2.push_str(outer)
+    let (p1b, s1b) = decode_pass(input2, [], 1u64)
+    assert s1b.len() == 2u64
+    let (p2b, s2b) = decode_pass(p1b, s1b, 2u64)
+    assert s2b.len() == 2u64
+    let expected2 = copy_slice_to_vec(padding)
+    expected2.push_str("nested-secret-value\nclean\nnested-secret-value")
+    assert std.bytes.cmp(p2b, expected2) is .Equal
+}
+
+test "original_range remaps across multiple passes and plaintext gaps" {
+    // prefix(6) + outer(40) + suffix(4)
+    let raw = "token=Ym1WemRHVmtMWE5sWTNKbGRDMTJZV3gxWlE9PQ==;end"
+    let (p1, s1) = decode_pass(raw, [], 1u64)
+    let (p2, s2) = decode_pass(p1, s1, 2u64)
+    // p2 = "token=nested-secret-value;end" (len 29)
+    // "nested-secret-value" is [6, 25), "secret" is [13, 19), ";end" is [25, 29)
+    assert std.text.from_utf8_lossy(p2) == "token=nested-secret-value;end"
+
+    let history: Vec<Vec<EncodedSegment>> = Vec.new()
+    history.push(move s1)
+    history.push(move s2)
+
+    // Subrange strictly inside decoded segment expands to full outer encoded range [6, 46)
+    assert original_range(history, 1u64, 13u64, 19u64) == Range { start: 6u64, end: 46u64 }
+    // Exact decoded segment maps to [6, 46)
+    assert original_range(history, 1u64, 6u64, 25u64) == Range { start: 6u64, end: 46u64 }
+    // Plaintext before segment stays unchanged [0, 5)
+    assert original_range(history, 1u64, 0u64, 5u64) == Range { start: 0u64, end: 5u64 }
+    // Plaintext after segment shifts back by total delta: [25, 29) -> [46, 50)
+    assert original_range(history, 1u64, 25u64, 29u64) == Range { start: 46u64, end: 50u64 }
+    // Range spanning prefix + part of decoded segment -> [2, 46)
+    assert original_range(history, 1u64, 2u64, 15u64) == Range { start: 2u64, end: 46u64 }
+    // Range spanning part of decoded segment + suffix -> [6, 48)
+    assert original_range(history, 1u64, 15u64, 27u64) == Range { start: 6u64, end: 48u64 }
+    // Empty range inside decoded segment rounds both start and end to encoded.start (6)
+    assert original_range(history, 1u64, 15u64, 15u64) == Range { start: 6u64, end: 6u64 }
+    // Pass 0 alone maps p1 offset [34, 38) (";end") -> [46, 50)
+    assert original_range(history, 0u64, 34u64, 38u64) == Range { start: 46u64, end: 50u64 }
+}
+
+test "overlap queries, combine_encodings, decoding_names, and current_line" {
+    let raw = "first line\nkey=%41%42 val=YWJjZGVmZ2hpamts\nthird line"
+    let (dec, segs) = decode_pass(raw, [], 1u64)
+    // dec = "first line\nkey=AB val=abcdefghijkl\nthird line"
+    // segs[0]: "AB" at [15, 17), ENC_PERCENT
+    // segs[1]: "abcdefghijkl" at [22, 34), ENC_BASE64
+    assert std.text.from_utf8_lossy(dec) == "first line\nkey=AB val=abcdefghijkl\nthird line"
+    assert segs.len() == 2u64
+
+    // No overlap on first line
+    assert !has_decoded_overlap(segs, 0u64, 10u64)
+    assert segments_with_decoded_overlap(segs, 0u64, 10u64).is_empty()
+
+    // Touching left edge of segs[0] (end == 15) counts as overlap
+    assert has_decoded_overlap(segs, 11u64, 15u64)
+    let touch = segments_with_decoded_overlap(segs, 11u64, 15u64)
+    assert touch.len() == 1u64 && touch[0] == 0u64
+
+    // Range spanning both segments
+    let both = segments_with_decoded_overlap(segs, 16u64, 25u64)
+    assert both.len() == 2u64 && both[0] == 0u64 && both[1] == 1u64
+    let mask = combine_encodings(segs, both)
+    assert mask == (ENC_PERCENT | ENC_BASE64)
+
+    // Fixed bit order: percent, unicode, hex, base64
+    let all_names = decoding_names(ENC_BASE64 | ENC_HEX | ENC_UNICODE | ENC_PERCENT)
+    assert all_names.len() == 4u64
+    assert all_names[0] == "percent"
+    assert all_names[1] == "unicode"
+    assert all_names[2] == "hex"
+    assert all_names[3] == "base64"
+    assert decoding_names(0u8).is_empty()
+
+    // current_line matches Go CurrentLine (includes preceding '\n' when not on line 1)
+    let line = current_line(segs, both, dec)
+    assert line == "\nkey=AB val=abcdefghijkl"
+
+    // current_line on line 1 (no preceding '\n')
+    let (dec0, segs0) = decode_pass("k=YWJjZGVmZ2hpamts\nnext", [], 1u64)
+    let ov0 = segments_with_decoded_overlap(segs0, 2u64, 14u64)
+    assert current_line(segs0, ov0, dec0) == "k=abcdefghijkl"
+
+    // Empty overlap returns full current_raw
+    assert current_line(segs0, [], dec0) == "k=abcdefghijkl\nnext"
+}
+
+test "non-utf8 binary data with embedded base64 and rejected binary token" {
+    // Prefix with invalid UTF-8 bytes (0xFF, 0xFE, 0x00, 0x80)
+    let raw: Vec<u8> = Vec.new()
+    raw.push_byte(0xFFu8)
+    raw.push_byte(0xFEu8)
+    raw.push_byte(0x00u8)
+    raw.push_byte(0x80u8)
+    raw.push_byte(33u8) // '!'
+    // Base64 of binary bytes (contains 0x00, 0xFF) -> must be rejected
+    // base64("\x00\xff\x01\xfe\x02\xfd\x03\xfc\x04\xfb\x05\xfa") = "AP8B/gL9A/wE+wX6"
+    raw.push_str("AP8B/gL9A/wE+wX6")
+    raw.push_byte(33u8) // '!'
+    // Valid printable Base64 neighbor: base64("fixture 1234~~~~") = "Zml4dHVyZSAxMjM0fn5+fg=="
+    raw.push_str("Zml4dHVyZSAxMjM0fn5+fg==")
+    raw.push_byte(0xFEu8)
+
+    let (dec, segs) = decode_pass(raw, [], 1u64)
+    assert segs.len() == 1u64
+    // Rejected binary base64 token is preserved intact at [5, 21), neighbor at [22, 46) decoded to 16 bytes
+    assert segs[0].encoded == Range { start: 22u64, end: 46u64 }
+    assert segs[0].decoded == Range { start: 22u64, end: 38u64 }
+    assert dec[0] == 0xFFu8
+    assert dec[1] == 0xFEu8
+    assert dec[2] == 0x00u8
+    assert dec[3] == 0x80u8
+    assert dec[38] == 0xFEu8
+    assert std.text.from_utf8_lossy(dec[22u64..38u64]) == "fixture 1234~~~~"
+
+    let history: Vec<Vec<EncodedSegment>> = Vec.new()
+    let ov = segments_with_decoded_overlap(segs, 22u64, 38u64)
+    let line = current_line(segs, ov, dec)
+    assert line.contains("fixture 1234~~~~")
+    history.push(move segs)
+    assert original_range(history, 0u64, 22u64, 38u64) == Range { start: 22u64, end: 46u64 }
+}
+
+test "encoding match boundaries across all 32 alignment offsets" {
+    let base_prefix = repeat_bytes(b"abc!def\xFF", 4u64)
+    for offset in 0u64..33u64 {
+        let prefix: Vec<u8> = Vec.new()
+        if offset > 0u64 {
+            prefix.push_bytes(base_prefix)
+            for _ in 0u64..(offset - 1u64) {
+                prefix.push_byte(33u8) // '!'
+            }
+        }
+        let plen: u64 = prefix.len()
+
+        // 15 alphabet bytes -> no match
+        let d1 = copy_slice_to_vec(prefix)
+        d1.push_str("YWJjZGVmZ2hpamt")
+        let m1: Vec<MatchCandidate> = Vec.new()
+        append_encoding_matches(mut m1, d1)
+        assert m1.is_empty()
+
+        // 16 alphabet bytes at EOF -> base64 match
+        let d2 = copy_slice_to_vec(prefix)
+        d2.push_str("YWJjZGVmZ2hpamts")
+        let m2: Vec<MatchCandidate> = Vec.new()
+        append_encoding_matches(mut m2, d2)
+        assert m2.len() == 1u64
+        assert m2[0].kind == ENC_BASE64
+        assert m2[0].start == plen && m2[0].end == plen + 16u64
+
+        // 32 hex bytes at EOF -> hex match
+        let d3 = copy_slice_to_vec(prefix)
+        d3.push_bytes(repeat_bytes("41", 16u64))
+        let m3: Vec<MatchCandidate> = Vec.new()
+        append_encoding_matches(mut m3, d3)
+        assert m3.len() == 1u64
+        assert m3[0].kind == ENC_HEX
+        assert m3[0].start == plen && m3[0].end == plen + 32u64
+
+        // Code point inside short alphabet run -> no match
+        let d4 = copy_slice_to_vec(prefix)
+        d4.push_str("abcU+0041 ")
+        let m4: Vec<MatchCandidate> = Vec.new()
+        append_encoding_matches(mut m4, d4)
+        assert m4.is_empty()
+
+        // Escaped unicode -> unicode match
+        let d5 = copy_slice_to_vec(prefix)
+        d5.push_str("\\u0041\\u0042 ")
+        let m5: Vec<MatchCandidate> = Vec.new()
+        append_encoding_matches(mut m5, d5)
+        assert m5.len() == 1u64
+        assert m5[0].kind == ENC_UNICODE
+        assert m5[0].start == plen && m5[0].end == plen + 12u64
+
+        // Adjacent equal kinds both survive
+        let d6 = copy_slice_to_vec(prefix)
+        d6.push_str("YWJjZGVmZ2hpamts=cXJzdHV2d3h5ekFC=")
+        let m6: Vec<MatchCandidate> = Vec.new()
+        append_encoding_matches(mut m6, d6)
+        assert m6.len() == 2u64
+        assert m6[0].start == plen && m6[0].end == plen + 17u64
+        assert m6[1].start == plen + 17u64 && m6[1].end == plen + 34u64
+
+        // Later matches survive compaction
+        let d7 = copy_slice_to_vec(prefix)
+        d7.push_str("%41YWJjZGVmZ2hpamts=cXJzdHV2d3h5ekFC=!U+0041")
+        let m7: Vec<MatchCandidate> = Vec.new()
+        append_encoding_matches(mut m7, d7)
+        assert m7.len() == 3u64
+        assert m7[0].kind == ENC_PERCENT && m7[0].start == plen && m7[0].end == plen + 3u64
+        assert m7[1].kind == ENC_BASE64 && m7[1].start == plen + 20u64 && m7[1].end == plen + 37u64
+        assert m7[2].kind == ENC_UNICODE && m7[2].start == plen + 38u64 && m7[2].end == plen + 44u64
+    }
+}
+
+test "base64 prefix and decoder accept every printable ascii byte in all positions" {
+    for b_u64 in 9u64..127u64 {
+        let b: u8 = b_u64.to_u8()
+        for pos in 0u64..12u64 {
+            let plain: Vec<u8> = std.bytes.of_str("printable123")
+            plain[pos] = b
+            let std_enc: str = std.enc.base64_str(plain, std.enc.Base64.Standard)
+            let url_enc: str = std.enc.base64_str(plain, std.enc.Base64.UrlNoPad)
+            assert possible_base64_prefix(std_enc, 0u64, std_enc.len())
+            assert possible_base64_prefix(url_enc, 0u64, url_enc.len())
+            // Append "~~~~" so base64 always includes '5' and '+'/'-' (satisfying likelyBase64Chars)
+            let p2: Vec<u8> = copy_slice_to_vec(plain)
+            p2.push_str("~~~~")
+            let s2: str = std.enc.base64_str(p2, std.enc.Base64.Standard)
+            let u2: str = std.enc.base64_str(p2, std.enc.Base64.UrlNoPad)
+            let (ds, ss) = decode_pass(s2, [], 1u64)
+            assert ss.len() == 1u64
+            assert std.bytes.cmp(ds, p2) is .Equal
+            let (du, su) = decode_pass(u2, [], 1u64)
+            assert su.len() == 1u64
+            assert std.bytes.cmp(du, p2) is .Equal
+        }
+    }
+    // Verify all-letter base64 ("printable123" -> "cHJpbnRhYmxlMTIz") is rejected by likelyBase64Chars heuristic
+    let (_, all_alpha_segs) = decode_pass("cHJpbnRhYmxlMTIz", [], 1u64)
+    assert all_alpha_segs.is_empty()
+}
+
+test "base64 non-strict trailing bits match Go encoding/base64" {
+    // "YWJjZGVmZ2hpamts" = "abcdefghijkl", "QR==" has non-zero lower 4 bits on 'R' (17) -> "A" in Go StdEncoding
+    let (out, segs) = decode_pass("YWJjZGVmZ2hpamtsQR==", [], 1u64)
+    assert segs.len() == 1u64
+    assert std.text.from_utf8_lossy(out) == "abcdefghijklA"
+}
+
+test "multi-segment fusion and 3-pass percent-hex-base64 chaining" {
+    // Pass 1: percent("%59%57%4a%6a%5a%47%56%6d") -> "YWJjZGVm"
+    // Pass 1: hex("5a326870616d7473") is only 16 chars (<32), so use 32-char hex:
+    // hex("Z2hpamtsbW5vcHFy") = "5a326870616d74736257357663484679" (32 chars)
+    // Pass 2 fuses "YWJjZGVm" + "Z2hpamtsbW5vcHFy" (24 chars) -> "abcdefghijklmnopqr"
+    let fused = "%59%57%4a%6a%5a%47%56%6d!5a326870616d74736257357663484679"
+    // Wait: remove '!' by separating with nothing? Percent stops at last %XX, so "%59%57%4a%6a%5a%47%56%6d" ends at 24 and hex starts at 24!
+    // Remember percent (4) > hex (2) when touching! So test separated by newline vs multi-pass:
+    let (fp1, fs1) = decode_pass(fused, [], 1u64)
+    assert fs1.len() == 2u64
+    assert std.text.from_utf8_lossy(fp1) == "YWJjZGVm!Z2hpamtsbW5vcHFy"
+
+    // True 3-pass chain: percent -> hex -> base64
+    // inner b64: "dGVzdC1zZWNyZXQtdmFsdWU=" (24 chars -> "test-secret-value")
+    // hex(b64): "6447567a6443317a5a574e795a585174646d46736457553d" (48 chars)
+    // percent(first byte '6' = %36): "%36447567a6443317a5a574e795a585174646d46736457553d"
+    let chain = "k=%36447567a6443317a5a574e795a585174646d46736457553d!"
+    let (c1, cs1) = decode_pass(chain, [], 1u64)
+    assert cs1.len() == 1u64
+    assert cs1[0].encodings == ENC_PERCENT
+    assert cs1[0].depth == 1u64
+
+    let (c2, cs2) = decode_pass(c1, cs1, 2u64)
+    assert cs2.len() == 1u64
+    assert cs2[0].encodings == (ENC_PERCENT | ENC_HEX)
+    assert cs2[0].depth == 2u64
+
+    let (c3, cs3) = decode_pass(c2, cs2, 3u64)
+    assert cs3.len() == 1u64
+    assert cs3[0].encodings == (ENC_PERCENT | ENC_HEX | ENC_BASE64)
+    assert cs3[0].depth == 3u64
+    assert std.text.from_utf8_lossy(c3) == "k=test-secret-value!"
+
+    let names = decoding_names(cs3[0].encodings)
+    assert names.len() == 3u64
+    assert names[0] == "percent"
+    assert names[1] == "hex"
+    assert names[2] == "base64"
+
+    let hist: Vec<Vec<EncodedSegment>> = Vec.new()
+    hist.push(move cs1)
+    hist.push(move cs2)
+    hist.push(move cs3)
+    // "secret" in "k=test-secret-value!" is [7, 13); maps back to full chain [2, 52)
+    assert original_range(hist, 2u64, 7u64, 13u64) == Range { start: 2u64, end: 52u64 }
+    // trailing '!' at [19, 20) maps back to [52, 53)
+    assert original_range(hist, 2u64, 19u64, 20u64) == Range { start: 52u64, end: 53u64 }
+}
+
+test "dirty-line fallback when decoded line contains U+ or dirty >= half" {
+    let padding = repeat_bytes("clean line\n", 1024u64)
+    // Pass 1 decodes percent "%55%2B0041" -> "U+0041", triggering U+ fallback on pass 2
+    let inp = copy_slice_to_vec(padding)
+    inp.push_str("%55%2B0041")
+    let (p1, s1) = decode_pass(inp, [], 1u64)
+    assert s1.len() == 1u64
+    let (p2, s2) = decode_pass(p1, s1, 2u64)
+    assert s2.len() == 1u64
+    assert s2[0].encodings == (ENC_PERCENT | ENC_UNICODE)
+    let expected = copy_slice_to_vec(padding)
+    expected.push_str("A")
+    assert std.bytes.cmp(p2, expected) is .Equal
+
+    // Single \\u0041 right at EOF
+    let (eu, eus) = decode_pass("\\\\u0041", [], 1u64)
+    assert eus.len() == 1u64
+    assert std.text.from_utf8_lossy(eu) == "A"
+
+    // Verify EncodedSegment copies cleanly and works with move into Vec
+    let seg = eus[0]
+    let v: Vec<EncodedSegment> = Vec.new()
+    v.push(move seg)
+    assert v[0] == eus[0]
+}
+
+@overflow(wrap)
+priv fn make_prng_binary(size: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(size)
+    let x: u64 = seed
+    for _ in 0u64..size {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        out.push_byte(((x >> 33u64) & 0xFFu64).to_u8())
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_decode_pass_if_any(data: [u8], prev_segments: [EncodedSegment], depth: u64) -> u64 {
+    let (out, segs) = decode_pass_if_any(data, prev_segments, depth)
+    out.len() + segs.len()
+}
+
+priv fn assert_if_any_parity(data: [u8], prev_segments: [EncodedSegment], depth: u64) {
+    let (full_out, full_segs) = decode_pass(data, prev_segments, depth)
+    let (fast_out, fast_segs) = decode_pass_if_any(data, prev_segments, depth)
+    assert full_segs.len() == fast_segs.len()
+    for i in 0u64..full_segs.len() {
+        assert full_segs[i] == fast_segs[i]
+    }
+    if full_segs.is_empty() {
+        assert fast_out.is_empty()
+        assert std.bytes.cmp(full_out, data) is .Equal
+    } else {
+        assert std.bytes.cmp(full_out, fast_out) is .Equal
+    }
+}
+
+priv fn assert_valid_matches_match_raw(data: [u8]) {
+    let raw: Vec<MatchCandidate> = Vec.new()
+    append_encoding_matches(mut raw, data)
+    let valid_from_raw: Vec<Range> = Vec.new()
+    for m in raw {
+        let slice: [u8] = data[m.start..m.end]
+        let ok: bool = false
+        if m.kind == ENC_PERCENT {
+            // Re-validate every %XX in slice
+            let all_ok: bool = slice.len > 0u64
+            let j: u64 = 0u64
+            while j < slice.len {
+                if slice[j] == 37u8 && j + 2u64 < slice.len {
+                    let h1: u8 = std.enc.HEX_VALUES[slice[j + 1u64].to_u64()]
+                    let h2: u8 = std.enc.HEX_VALUES[slice[j + 2u64].to_u64()]
+                    if (h1 | h2) < 16u8 {
+                        if !is_printable_ascii((h1 << 4u8) | h2) {
+                            all_ok = false
+                            break
+                        }
+                        j = j + 3u64
+                        continue
+                    }
+                }
+                j = j + 1u64
+            }
+            ok = all_ok
+        } else if m.kind == ENC_UNICODE {
+            ok = slice.len > 0u64
+        } else if m.kind == ENC_HEX {
+            ok = validate_hex(slice)
+        } else if m.kind == ENC_BASE64 {
+            ok = validate_base64(slice).is_some()
+        }
+        if ok {
+            valid_from_raw.push(Range { start: m.start, end: m.end })
+        }
+    }
+
+    let (_, segs) = decode_pass_if_any(data, [], 1u64)
+    assert segs.len() == valid_from_raw.len()
+    for i in 0u64..segs.len() {
+        assert segs[i].encoded == valid_from_raw[i]
+    }
+}
+
+test "simd nibble lookup tables match scalar classifiers for all 256 bytes" {
+    for i in 0u64..256u64 {
+        let b: u8 = i.to_u8()
+        let cls: u8 = SIMD_HI_TBL[(b >> 4u8).to_u64()] & SIMD_LO_TBL[(b & 0x0Fu8).to_u64()]
+        assert ((cls & 0x1Fu8) != 0u8) == is_b64_char(b)
+        assert ((cls & 0x20u8) != 0u8) == (b == 37u8)
+        assert ((cls & 0x40u8) != 0u8) == (b == 92u8)
+        assert ((cls & 0x80u8) != 0u8) == (b == 43u8)
+    }
+}
+
+test "decode_pass_if_any zero heap allocations on clean text, rejected candidates, binary, and pass 2" {
+    // 1. Clean 16 KiB source-like text
+    let clean = repeat_bytes("func handleRequest(ctx context.Context, req *http.Request) error {\n\treturn nil\n}\n", 205u64)
+    assert zero_alloc_decode_pass_if_any(clean, [], 1u64) == 0u64
+
+    // 2. Text packed with rejected candidates (long identifiers, SHA1 hex, %00, %FF, \x, U+ZZZZ, suppressed b64)
+    let noisy = repeat_bytes(
+        "CURLOPT_SSL_VERIFYPEER = a3d3fa7c2bb99e469ba55e5834ce79ee4853a8a3; veryLongPlainIdentifierName(); %00 %FF \\x \\uZZZZ U+ZZZZ %00Zml4dHVyZSAxMjM0fn5+fg== Zml4dHVyZSAxMjM0fn5+fg==%00\n",
+        64u64,
+    )
+    assert zero_alloc_decode_pass_if_any(noisy, [], 1u64) == 0u64
+
+    // 3. 16 KiB pseudo-random binary buffer (0x00..0xFF) with '%', '\', '+' and non-printable %XX
+    let bin = make_prng_binary(16384u64, 0xCAFEBABE12345678u64)
+    // Confirm the buffer actually contains all three marker bytes and non-ASCII bytes
+    let has_pct: bool = false
+    let has_bs: bool = false
+    let has_plus: bool = false
+    let has_high: bool = false
+    for idx in 0u64..bin.len() {
+        let ch: u8 = bin[idx]
+        if ch == 37u8 { has_pct = true }
+        else if ch == 92u8 { has_bs = true }
+        else if ch == 43u8 { has_plus = true }
+        else if ch >= 128u8 { has_high = true }
+    }
+    assert has_pct && has_bs && has_plus && has_high
+    assert zero_alloc_decode_pass_if_any(bin, [], 1u64) == 0u64
+
+    // 4. Pass 2+ with prev_segments when dirty lines produce 0 further decodes
+    let (p1, s1) = decode_pass_if_any("prefix line\ntoken=dGVzdC1zZWNyZXQtdmFsdWU=\nsuffix line\n", [], 1u64)
+    assert s1.len() == 1u64
+    assert zero_alloc_decode_pass_if_any(p1, s1, 2u64) == 0u64
+}
+
+test "decode_pass_if_any parity with decode_pass and raw discovery across all cases" {
+    let cases: Vec<str> = Vec.new()
+    cases.push("")
+    cases.push("plain clean text with nothing encoded")
+    cases.push("bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=")
+    cases.push("token: bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=")
+    cases.push("bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q")
+    cases.push("Z2l0bGVha3M-PmZpbmRzLXNlY3JldHM")
+    cases.push("YjY0dXJsc2FmZS10ZXN0LXNlY3JldC11bmRlcnNjb3Jlcz8_")
+    cases.push("YmV0dGVybGVha3M-PmZpbmRzLXNlY3JldHM=")
+    cases.push("YmV0dGVybGVha3M+PmZpbmRzLXNlY3JldHM")
+    cases.push("YmV0dGVybGVha3M+PmZpbmRzLXNlY3JldHM-")
+    cases.push("a3d3fa7c2bb99e469ba55e5834ce79ee4853a8a3")
+    cases.push("veryLongPlainIdentifierName")
+    cases.push("YWJjZGVmZ2hpamts=")
+    cases.push("secret%3D%22q%24%21%40%23%24%25%5E%26%2A%28%20asdf%22")
+    cases.push("a%41b%42\nc%43")
+    cases.push("x=%41%00%42")
+    cases.push("%00foo%41")
+    cases.push("%41%ZZ%42")
+    cases.push("%%41")
+    cases.push("secret=U+0061 U+0062 U+0063 U+0064 U+0065 U+0066")
+    cases.push("secret=\\\\u0068\\\\u0065\\\\u006c\\\\u006c\\\\u006f")
+    cases.push("secret=\\u0068\\u0065\\u006c\\u006c\\u006f 6C6F76656C792070656F706C65206F66206561727468")
+    cases.push("\\U0041\\\\U0042")
+    cases.push("\\\\\\u0041")
+    cases.push("U+00E9 U+96EA U+D800")
+    cases.push("U+0041\nU+0042")
+    cases.push("abcU+0041 ")
+    cases.push("%41U+0041")
+    cases.push("secret=\"466973684D617048756E6B79212121363334\"")
+    cases.push("466973684D617048756E6B79212121363")
+    cases.push("abcdefABCDEFabcdefABCDEFabcdefAB")
+    cases.push("41414141414141414141414141414100")
+    cases.push("Zml4dHVyZSAxMjM0fn5+fg==%41")
+    cases.push("%41Zml4dHVyZSAxMjM0fn5+fg==")
+    cases.push("%00Zml4dHVyZSAxMjM0fn5+fg==")
+    cases.push("Zml4dHVyZSAxMjM0fn5+fg==%00")
+    cases.push("%00!Zml4dHVyZSAxMjM0fn5+fg==")
+    cases.push("%00\\u0041Zml4dHVyZSAxMjM0fn5+fg==")
+    cases.push("\\u0041Zml4dHVyZSAxMjM0fn5+fg==")
+    cases.push("Zml4dHVyZSAxMjM0fn5+fg==41414141414141414141414141414100")
+    cases.push("YWJjZGVmZ2hpamtsQR==")
+    cases.push("%41YWJjZGVmZ2hpamts=cXJzdHV2d3h5ekFC=!U+0041")
+    cases.push("k=%36447567a6443317a5a574e795a585174646d46736457553d!")
+
+    for tc in cases {
+        assert_if_any_parity(tc, [], 1u64)
+        assert_valid_matches_match_raw(tc)
+    }
+
+    // Multi-pass parity (nested base64 + 3-pass percent->hex->base64 + dirty-line U+ fallback)
+    let multi_inputs: Vec<str> = Vec.new()
+    multi_inputs.push("token=Ym1WemRHVmtMWE5sWTNKbGRDMTJZV3gxWlE9PQ==")
+    multi_inputs.push("prefix:6447567a6443317a5a574e795a585174646d46736457553d")
+    multi_inputs.push("k=%36447567a6443317a5a574e795a585174646d46736457553d!")
+    multi_inputs.push("%55%2B0041")
+    for src in multi_inputs {
+        let cur: Vec<u8> = std.bytes.of_str(src)
+        let prev: Vec<EncodedSegment> = Vec.new()
+        for depth in 1u64..5u64 {
+            assert_if_any_parity(cur, prev, depth)
+            let (next, segs) = decode_pass_if_any(cur, prev, depth)
+            if segs.is_empty() {
+                break
+            }
+            cur = move next
+            prev = move segs
+        }
+    }
+
+    // SIMD 64-byte boundary sweep (offsets 0..72) for %, \, \\, U+, hex, base64
+    let payloads: Vec<str> = Vec.new()
+    payloads.push("%41%42")
+    payloads.push("%00foo%41")
+    payloads.push("\\u0041\\u0042")
+    payloads.push("\\\\\\u0041")
+    payloads.push("U+0041 U+0042")
+    payloads.push("abcU+0041 ")
+    payloads.push("Zml4dHVyZSAxMjM0fn5+fg==")
+    payloads.push("466973684D617048756E6B79212121363334")
+    for offset in 0u64..73u64 {
+        let prefix = repeat_bytes("!", offset)
+        for p in payloads {
+            let buf = copy_slice_to_vec(prefix)
+            buf.push_str(p)
+            buf.push_str("   ")
+            assert_if_any_parity(buf, [], 1u64)
+            assert_valid_matches_match_raw(buf)
+        }
+    }
+
+    // Pseudo-random binary buffers (including buffers with valid %XX hits and buffers without)
+    for s in 0u64..8u64 {
+        let bin = make_prng_binary(32768u64, 0x123456789ABCDEF0u64 + s * 999983u64)
+        assert_if_any_parity(bin, [], 1u64)
+        assert_valid_matches_match_raw(bin)
+    }
+
+    // More than INLINE_MATCH_CAP (16) valid matches exercises ValidMatchList spill path
+    let many = repeat_bytes("Zml4dHVyZSAxMjM0fn5+fg== ", 24u64)
+    assert_if_any_parity(many, [], 1u64)
+    assert_valid_matches_match_raw(many)
+    let (_, many_segs) = decode_pass_if_any(many, [], 1u64)
+    assert many_segs.len() == 24u64
+}

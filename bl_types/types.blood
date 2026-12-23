@@ -1,0 +1,1043 @@
+namespace bl_types
+
+pub const SCHEMA_VERSION: str = "1"
+pub const VERSION: str = "2.0.0-blood"
+pub const CHUNK_BUFFER_SIZE: u64 = 100000
+pub const CHUNK_MAX_PEEK_SIZE: u64 = 25000
+pub const DEFAULT_DECODE_DEPTH: u64 = 5
+pub const DEFAULT_ARCHIVE_DEPTH: u64 = 8
+pub const MAX_COMPONENT_SETS: u64 = 100
+pub const INNER_PATH_SEPARATOR: str = "!"
+
+pub const ATTR_PATH: str = "path"
+pub const ATTR_URL: str = "url"
+pub const ATTR_RESOURCE: str = "resource"
+pub const ATTR_FS_SYMLINK: str = "fs.symlink"
+pub const ATTR_FS_FIRST_FRAGMENT: str = "fs.first_fragment"
+
+pub const RESOURCE_FS_CONTENT: str = "fs.content"
+pub const RESOURCE_GIT_PATCH_CONTENT: str = "git.patch_content"
+pub const RESOURCE_GIT_COMMIT_MESSAGE: str = "git.commit_message"
+pub const RESOURCE_GIT_TAG_MESSAGE: str = "git.tag_message"
+pub const RESOURCE_GIT_REFLOG_MESSAGE: str = "git.reflog_message"
+pub const RESOURCE_GIT_NOTE: str = "git.note"
+pub const RESOURCE_GIT_BLOB: str = "git.blob"
+
+pub const RESOURCE_CONTAINER_INDEX: str = "container.index"
+pub const RESOURCE_CONTAINER_MANIFEST: str = "container.manifest"
+pub const RESOURCE_CONTAINER_CONFIG: str = "container.config"
+pub const RESOURCE_CONTAINER_HISTORY: str = "container.history"
+pub const RESOURCE_CONTAINER_LAYER_METADATA: str = "container.layer_metadata"
+pub const RESOURCE_CONTAINER_FILE: str = "container.file"
+pub const RESOURCE_CONTAINER_ARTIFACT: str = "container.artifact"
+
+pub const ATTR_CONTAINER_IMAGE: str = "container.image"
+pub const ATTR_CONTAINER_DIGEST: str = "container.digest"
+pub const ATTR_CONTAINER_INDEX_DIGEST: str = "container.index_digest"
+pub const ATTR_CONTAINER_CONFIG_DIGEST: str = "container.config_digest"
+pub const ATTR_CONTAINER_PLATFORM: str = "container.platform"
+pub const ATTR_CONTAINER_TAGS: str = "container.tags"
+pub const ATTR_CONTAINER_AUTHORS: str = "container.authors"
+pub const ATTR_CONTAINER_SOURCE_URL: str = "container.source_url"
+pub const ATTR_CONTAINER_REVISION: str = "container.revision"
+pub const ATTR_CONTAINER_HISTORY_INDEX: str = "container.history_index"
+pub const ATTR_CONTAINER_LAYER_INDEX: str = "container.layer_index"
+pub const ATTR_CONTAINER_LAYER_DIGEST: str = "container.layer_digest"
+pub const ATTR_CONTAINER_DIFF_ID: str = "container.diff_id"
+pub const ATTR_CONTAINER_MEDIA_TYPE: str = "container.media_type"
+pub const ATTR_CONTAINER_REPRESENTATION: str = "container.representation"
+pub const ATTR_CONTAINER_PATH_STATE: str = "container.path_state"
+pub const ATTR_CONTAINER_HIDDEN_BY_LAYER: str = "container.hidden_by_layer"
+
+pub const ATTR_GIT_SHA: str = "git.sha"
+pub const ATTR_GIT_BLOB_SHA: str = "git.blob_sha"
+pub const ATTR_GIT_AUTHOR_NAME: str = "git.author_name"
+pub const ATTR_GIT_AUTHOR_EMAIL: str = "git.author_email"
+pub const ATTR_GIT_DATE: str = "git.date"
+pub const ATTR_GIT_COMMITTER_NAME: str = "git.committer_name"
+pub const ATTR_GIT_COMMITTER_EMAIL: str = "git.committer_email"
+pub const ATTR_GIT_COMMITTER_DATE: str = "git.committer_date"
+pub const ATTR_GIT_MESSAGE: str = "git.message"
+pub const ATTR_GIT_REMOTE_URL: str = "git.remote_url"
+pub const ATTR_GIT_PLATFORM: str = "git.platform"
+pub const ATTR_GIT_TAG_NAME: str = "git.tag_name"
+pub const ATTR_GIT_TAG_REF: str = "git.tag_ref"
+pub const ATTR_GIT_TAGGER_NAME: str = "git.tagger_name"
+pub const ATTR_GIT_TAGGER_EMAIL: str = "git.tagger_email"
+pub const ATTR_GIT_TAG_SHA: str = "git.tag_sha"
+pub const ATTR_GIT_TAG_TARGET: str = "git.tag_target"
+pub const ATTR_GIT_TAG_SOURCE_REF: str = "git.tag_source_ref"
+pub const ATTR_GIT_TAGGER_DATE: str = "git.tagger_date"
+pub const ATTR_GIT_NOTES_REF: str = "git.notes_ref"
+pub const ATTR_GIT_NOTE_TARGET: str = "git.note_target"
+pub const ATTR_GIT_REFLOG_SELECTOR: str = "git.reflog_selector"
+pub const ATTR_GIT_REFLOG_REF: str = "git.reflog_ref"
+pub const ATTR_GIT_REFLOG_ACTOR_NAME: str = "git.reflog_actor_name"
+pub const ATTR_GIT_REFLOG_ACTOR_EMAIL: str = "git.reflog_actor_email"
+pub const ATTR_GIT_REFLOG_DATE: str = "git.reflog_date"
+pub const ATTR_GIT_REFLOG_OLD_SHA: str = "git.reflog_old_sha"
+pub const ATTR_GIT_REFLOG_NEW_SHA: str = "git.reflog_new_sha"
+pub const ATTR_GIT_REFLOG_LOG: str = "git.reflog_log"
+pub const ATTR_GIT_REFLOG_LINE: str = "git.reflog_line"
+
+pub struct Component {
+    pub rule_id: str,
+    pub optional: bool = false,
+    pub within: str = "",
+}
+
+pub struct Rule {
+    pub id: str,
+    pub description: str = "",
+    pub regex: str = "",
+    pub path: str = "",
+    pub value_group: u64 = 0,
+    pub keywords: Vec<str>,
+    pub tags: Vec<str>,
+    pub specificity: i64 = 0,
+    pub confidence: str = "",
+    pub filter_expr: str = "",
+    pub skip_report: bool = false,
+    pub components: Vec<Component>,
+    pub validate_expr: str = "",
+    pub analyze_expr: str = "",
+    pub revoke_expr: str = "",
+}
+
+pub struct Config {
+    pub title: str = "",
+    pub description: str = "",
+    pub min_version: str = "",
+    pub prefilter_expr: str = "",
+    pub filter_expr: str = "",
+    pub rules: Vec<Rule>,
+    pub path: str = "",
+}
+
+@derive(std.Eq)
+pub struct Location {
+    pub path: str = "",
+    pub start_line: u64 = 0,
+    pub end_line: u64 = 0,
+    pub start_column: u64 = 0,
+    pub end_column: u64 = 0,
+}
+
+pub struct Match {
+    pub full: str = "",
+    pub value: str = "",
+    pub entropy_str: str = "",
+    pub fingerprint: str = "",
+    pub captures: Map<str, str>,
+    pub context: str = "",
+    pub line: str = "",
+    pub line_column_offset: u64 = 0,
+    pub value_offset: u64 = 0,
+}
+
+pub fn Match.empty() -> Match {
+    Match {
+        full: "",
+        value: "",
+        entropy_str: "",
+        fingerprint: "",
+        captures: Map.new<str, str>(),
+        context: "",
+        line: "",
+        line_column_offset: 0,
+        value_offset: 0,
+    }
+}
+
+pub struct ComponentFinding {
+    pub rule_id: str,
+    pub rule_hash: str = "",
+    pub optional: bool = false,
+    pub match_info: Match,
+    pub location: Location,
+    pub encodings: Vec<str>,
+    pub decode_depth: u64 = 0,
+}
+
+pub const STATUS_NONE: str = ""
+pub const STATUS_VALID: str = "valid"
+pub const STATUS_NEEDS_VALIDATION: str = "needs_validation"
+pub const STATUS_INVALID: str = "invalid"
+pub const STATUS_REVOKED: str = "revoked"
+pub const STATUS_UNKNOWN: str = "unknown"
+pub const STATUS_ERROR: str = "error"
+
+pub const SEVERITY_NONE: str = ""
+pub const SEVERITY_UNKNOWN: str = "unknown"
+pub const SEVERITY_MEDIUM: str = "medium"
+pub const SEVERITY_HIGH: str = "high"
+
+pub const CAP_READ: str = "read"
+pub const CAP_WRITE: str = "write"
+pub const CAP_READ_SECRETS: str = "read_secrets"
+pub const CAP_CREATE_CREDENTIALS: str = "create_credentials"
+pub const CAP_MANAGE_USERS: str = "manage_users"
+pub const CAP_ADMIN: str = "admin"
+
+pub fn known_capabilities() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(6u64)
+    out.push(CAP_READ.clone())
+    out.push(CAP_WRITE.clone())
+    out.push(CAP_READ_SECRETS.clone())
+    out.push(CAP_CREATE_CREDENTIALS.clone())
+    out.push(CAP_MANAGE_USERS.clone())
+    out.push(CAP_ADMIN.clone())
+    out
+}
+
+pub fn is_known_capability(cap: str) -> bool {
+    cap == CAP_READ
+        || cap == CAP_WRITE
+        || cap == CAP_READ_SECRETS
+        || cap == CAP_CREATE_CREDENTIALS
+        || cap == CAP_MANAGE_USERS
+        || cap == CAP_ADMIN
+}
+
+pub fn is_valid_status(status: str) -> bool {
+    status == STATUS_VALID
+        || status == STATUS_NEEDS_VALIDATION
+        || status == STATUS_INVALID
+        || status == STATUS_REVOKED
+        || status == STATUS_UNKNOWN
+        || status == STATUS_ERROR
+}
+
+/// Derives provider-neutral severity lower bound from positive capability evidence.
+pub fn analysis_severity(caps: Vec<str>) -> str {
+    let sev: str = SEVERITY_UNKNOWN
+    for i in 0u64..caps.len() {
+        let c = caps[i]
+        if c == CAP_ADMIN || c == CAP_CREATE_CREDENTIALS || c == CAP_MANAGE_USERS || c == CAP_READ_SECRETS || c == CAP_WRITE {
+            return SEVERITY_HIGH
+        }
+        if c == CAP_READ && sev == SEVERITY_UNKNOWN {
+            sev = SEVERITY_MEDIUM
+        }
+    }
+    sev
+}
+
+/// Dynamic JSON value tree used for structured validation/analysis metadata and debug output.
+pub enum JsonVal {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    Array { items: Vec<JsonVal> },
+    Object { entries: Vec<(str, JsonVal)> },
+}
+
+pub fn json_val_clone(v: JsonVal) -> JsonVal {
+    match v {
+        .Null => JsonVal.Null,
+        .Bool { v: b } => JsonVal.Bool { v: b },
+        .Int { v: n } => JsonVal.Int { v: n },
+        .Float { v: f } => JsonVal.Float { v: f },
+        .Str { v: s } => JsonVal.Str { v: s.clone() },
+        .Array { items } => {
+            let out: Vec<JsonVal> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(json_val_clone(items[i]))
+            }
+            JsonVal.Array { items: move out }
+        },
+        .Object { entries } => {
+            let out: Vec<(str, JsonVal)> = Vec.with_capacity(entries.len())
+            for i in 0u64..entries.len() {
+                out.push((entries[i].0.clone(), json_val_clone(entries[i].1)))
+            }
+            JsonVal.Object { entries: move out }
+        },
+    }
+}
+
+pub fn json_entries_clone(entries: Vec<(str, JsonVal)>) -> Vec<(str, JsonVal)> {
+    let out: Vec<(str, JsonVal)> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        out.push((entries[i].0.clone(), json_val_clone(entries[i].1)))
+    }
+    out
+}
+
+pub fn json_entries_has_key(entries: Vec<(str, JsonVal)>, key: str) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].0 == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats a finite `f64` as JSON matching Go `encoding/json` (integral floats emit without `.0`).
+pub fn push_json_f64(mut out: std.bytes.Bytes, f: f64) {
+    if std.f64.is_nan(f) || std.f64.is_infinite(f) {
+        out.push_str("0")
+        return
+    }
+    if f == 0.0 {
+        out.push_str("0")
+        return
+    }
+    // Integral floats within exact IEEE-754 integer range [-2^53, 2^53] emit as integers.
+    let abs_f: f64 = if f < 0.0 { 0.0 - f } else { f }
+    if abs_f < 9_007_199_254_740_992.0 {
+        let tr: i64 = f.to_i64()
+        if tr.to_f64() == f {
+            out.push_i64(tr)
+            return
+        }
+    }
+    out.push_str(std.text.show(f))
+}
+
+/// Serializes `JsonVal` as compact canonical RFC 8259 JSON with sorted object keys.
+pub fn push_json_val(mut out: std.bytes.Bytes, v: JsonVal) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { v: b } => if b { out.push_str("true") } else { out.push_str("false") },
+        .Int { v: n } => out.push_i64(n),
+        .Float { v: f } => push_json_f64(mut out, f),
+        .Str { v: s } => std.json.push_str(mut out, s),
+        .Array { items } => {
+            out.push_byte(91u8) // '['
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_val(mut out, items[i])
+            }
+            out.push_byte(93u8) // ']'
+        },
+        .Object { entries } => {
+            push_json_entries_sorted(mut out, entries)
+        },
+    }
+}
+
+pub fn push_json_entries_sorted(mut out: std.bytes.Bytes, entries: Vec<(str, JsonVal)>) {
+    let n: u64 = entries.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    // Insertion sort by key ASC (metadata/debug objects are small).
+    let i: u64 = 1u64
+    while i < n {
+        let idx = order[i]
+        let k = entries[idx].0
+        let j: u64 = i
+        while j > 0u64 && std.bytes.cmp(entries[order[j - 1u64]].0, k) == std.Ordering.Greater {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = idx
+        i += 1u64
+    }
+    out.push_byte(123u8) // '{'
+    for k_i in 0u64..n {
+        if k_i > 0u64 { out.push_byte(44u8) }
+        let idx = order[k_i]
+        std.json.push_str(mut out, entries[idx].0)
+        out.push_byte(58u8) // ':'
+        push_json_val(mut out, entries[idx].1)
+    }
+    out.push_byte(125u8) // '}'
+}
+
+pub struct AnalysisAccount {
+    pub id: str = "",
+    pub name: str = "",
+    pub domains: Vec<str>,
+}
+
+pub fn AnalysisAccount.dup(a: AnalysisAccount) -> AnalysisAccount {
+    AnalysisAccount {
+        id: a.id.clone(),
+        name: a.name.clone(),
+        domains: a.domains.clone(),
+    }
+}
+
+pub struct AnalysisIdentity {
+    pub id: str = "",
+    pub username: str = "",
+    pub name: str = "",
+    pub email: str = "",
+    pub account: Option<AnalysisAccount> = .None,
+}
+
+pub fn AnalysisIdentity.dup(id: AnalysisIdentity) -> AnalysisIdentity {
+    let acc: Option<AnalysisAccount> = match id.account {
+        .Some(a) => .Some(a.dup()),
+        .None => .None,
+    }
+    AnalysisIdentity {
+        id: id.id.clone(),
+        username: id.username.clone(),
+        name: id.name.clone(),
+        email: id.email.clone(),
+        account: move acc,
+    }
+}
+
+pub struct Analysis {
+    pub status: str = "",
+    pub status_reason: str = "",
+    pub status_metadata: Vec<(str, JsonVal)>,
+    pub severity: str = "",
+    pub identity: Option<AnalysisIdentity> = .None,
+    pub capabilities: Vec<str>,
+    pub metadata: Vec<(str, JsonVal)>,
+    pub debug: Vec<(str, JsonVal)>,
+}
+
+pub fn Analysis.empty() -> Analysis {
+    Analysis {
+        status: "",
+        status_reason: "",
+        status_metadata: Vec.new(),
+        severity: "",
+        identity: .None,
+        capabilities: Vec.new(),
+        metadata: Vec.new(),
+        debug: Vec.new(),
+    }
+}
+
+pub fn Analysis.is_zero(a: Analysis) -> bool {
+    a.status.is_empty()
+        && a.status_reason.is_empty()
+        && a.status_metadata.is_empty()
+        && a.severity.is_empty()
+        && a.identity.is_none()
+        && a.capabilities.is_empty()
+        && a.metadata.is_empty()
+        && a.debug.is_empty()
+}
+
+pub fn Analysis.dup(a: Analysis) -> Analysis {
+    let id_c: Option<AnalysisIdentity> = match a.identity {
+        .Some(id) => .Some(id.dup()),
+        .None => .None,
+    }
+    Analysis {
+        status: a.status.clone(),
+        status_reason: a.status_reason.clone(),
+        status_metadata: json_entries_clone(a.status_metadata),
+        severity: a.severity.clone(),
+        identity: move id_c,
+        capabilities: a.capabilities.clone(),
+        metadata: json_entries_clone(a.metadata),
+        debug: json_entries_clone(a.debug),
+    }
+}
+
+pub struct ComponentSet {
+    pub components: Vec<ComponentFinding>,
+    pub analysis: Analysis = Analysis.empty(),
+}
+
+pub struct Finding {
+    pub rule_id: str,
+    pub rule_hash: str = "",
+    pub description: str = "",
+    pub confidence: str = "",
+    pub encodings: Vec<str>,
+    pub decode_depth: u64 = 0,
+    pub match_info: Match,
+    pub attributes: Map<str, str>,
+    pub location: Location,
+    pub analysis: Analysis = Analysis.empty(),
+    pub component_sets: Vec<ComponentSet>,
+    pub component_sets_truncated: bool = false,
+    pub tags: Vec<str>,
+}
+
+pub fn match_dup(m: Match) -> Match {
+    Match {
+        full: m.full.clone(),
+        value: m.value.clone(),
+        entropy_str: m.entropy_str.clone(),
+        fingerprint: m.fingerprint.clone(),
+        captures: m.captures.clone(),
+        context: m.context.clone(),
+        line: m.line.clone(),
+        line_column_offset: m.line_column_offset,
+        value_offset: m.value_offset,
+    }
+}
+
+pub fn location_dup(l: Location) -> Location {
+    Location {
+        path: l.path.clone(),
+        start_line: l.start_line,
+        end_line: l.end_line,
+        start_column: l.start_column,
+        end_column: l.end_column,
+    }
+}
+
+pub fn component_set_dup(cs: ComponentSet) -> ComponentSet {
+    let comps: Vec<ComponentFinding> = Vec.with_capacity(cs.components.len())
+    for i in 0u64..cs.components.len() {
+        let c = cs.components[i]
+        comps.push(ComponentFinding {
+            rule_id: c.rule_id.clone(),
+            rule_hash: c.rule_hash.clone(),
+            optional: c.optional,
+            match_info: match_dup(c.match_info),
+            location: location_dup(c.location),
+            encodings: c.encodings.clone(),
+            decode_depth: c.decode_depth,
+        })
+    }
+    ComponentSet {
+        components: move comps,
+        analysis: cs.analysis.dup(),
+    }
+}
+
+pub fn finding_dup(f: Finding) -> Finding {
+    let sets: Vec<ComponentSet> = Vec.with_capacity(f.component_sets.len())
+    for i in 0u64..f.component_sets.len() {
+        sets.push(component_set_dup(f.component_sets[i]))
+    }
+    Finding {
+        rule_id: f.rule_id.clone(),
+        rule_hash: f.rule_hash.clone(),
+        description: f.description.clone(),
+        confidence: f.confidence.clone(),
+        encodings: f.encodings.clone(),
+        decode_depth: f.decode_depth,
+        match_info: match_dup(f.match_info),
+        attributes: f.attributes.clone(),
+        location: location_dup(f.location),
+        analysis: f.analysis.dup(),
+        component_sets: move sets,
+        component_sets_truncated: f.component_sets_truncated,
+        tags: f.tags.clone(),
+    }
+}
+
+/// Collects primary + component secret values and captures for sanitization.
+pub fn finding_credential_values(f: Finding) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if !f.match_info.value.is_empty() {
+        out.push(f.match_info.value.clone())
+    }
+    for k in f.match_info.captures.keys_view() {
+        if f.match_info.captures.get_view(k) is .Some(v) && !v.is_empty() {
+            out.push(v.to_owned())
+        }
+    }
+    for si in 0u64..f.component_sets.len() {
+        let cs = f.component_sets[si]
+        for ci in 0u64..cs.components.len() {
+            let c = cs.components[ci]
+            if !c.match_info.value.is_empty() {
+                out.push(c.match_info.value.clone())
+            }
+            for k in c.match_info.captures.keys_view() {
+                if c.match_info.captures.get_view(k) is .Some(v) && !v.is_empty() {
+                    out.push(v.to_owned())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn dedup_sort_secrets_desc(secrets: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..secrets.len() {
+        let s = secrets[i]
+        if s.is_empty() { continue }
+        if seen.insert(s.clone()) {
+            out.push(s.clone())
+        }
+    }
+    // Stable sort longest first so longer secrets are redacted before substrings.
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = out[i].clone()
+        let cur_len = cur.len()
+        let j: u64 = i
+        while j > 0u64 && out[j - 1u64].len() < cur_len {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = move cur
+        i += 1u64
+    }
+    out
+}
+
+priv fn url_query_escape_for_redact(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len + 16u64)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        {
+            out.push_byte(c)
+        } else if c == 32u8 {
+            out.push_byte(43u8) // '+'
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_upper((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 0x0fu8).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn url_path_escape_for_redact(s: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, s, std.enc.PercentSet.Path)
+    out
+}
+
+priv fn debug_secret_variants(secrets: Vec<str>) -> Vec<str> {
+    let raw: Vec<str> = Vec.with_capacity(secrets.len() * 8u64)
+    for i in 0u64..secrets.len() {
+        let s = secrets[i]
+        if s.is_empty() { continue }
+        raw.push(s.clone())
+        let jb = std.bytes.Bytes.new()
+        std.json.push_str(mut jb, s)
+        let js = std.bytes.Bytes.into_str(move jb) ?? ""
+        if js.len() >= 2u64 {
+            let inner: view str = js[1u64..js.len() - 1u64]
+            raw.push(inner.to_owned())
+        }
+        raw.push(url_query_escape_for_redact(s))
+        raw.push(url_path_escape_for_redact(s))
+        let sb: [u8] = s
+        raw.push(std.enc.base64_str(sb, std.enc.Base64.Standard))
+        raw.push(std.enc.base64_str(sb, std.enc.Base64.StandardNoPad))
+        raw.push(std.enc.base64_str(sb, std.enc.Base64.Url))
+        raw.push(std.enc.base64_str(sb, std.enc.Base64.UrlNoPad))
+    }
+    dedup_sort_secrets_desc(raw)
+}
+
+pub fn sanitize_secret_string(s: str, secrets: Vec<str>) -> str {
+    let cur = s.clone()
+    for i in 0u64..secrets.len() {
+        let sec = secrets[i]
+        if !sec.is_empty() && cur.contains(sec) {
+            cur = cur.replace(sec, "[redacted]")
+        }
+    }
+    cur
+}
+
+priv fn sanitize_json_val(v: JsonVal, secrets: Vec<str>) -> JsonVal {
+    match v {
+        .Null => JsonVal.Null,
+        .Bool { v: b } => JsonVal.Bool { v: b },
+        .Int { v: n } => JsonVal.Int { v: n },
+        .Float { v: f } => JsonVal.Float { v: f },
+        .Str { v: s } => JsonVal.Str { v: sanitize_secret_string(s, secrets) },
+        .Array { items } => {
+            let out: Vec<JsonVal> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(sanitize_json_val(items[i], secrets))
+            }
+            JsonVal.Array { items: move out }
+        },
+        .Object { entries } => {
+            let out: Vec<(str, JsonVal)> = Vec.with_capacity(entries.len())
+            for i in 0u64..entries.len() {
+                out.push((
+                    sanitize_secret_string(entries[i].0, secrets),
+                    sanitize_json_val(entries[i].1, secrets),
+                ))
+            }
+            JsonVal.Object { entries: move out }
+        },
+    }
+}
+
+priv fn sanitize_metadata_entries(
+    entries: Vec<(str, JsonVal)>,
+    secrets: Vec<str>,
+    include_empty: bool,
+) -> Vec<(str, JsonVal)> {
+    let out: Vec<(str, JsonVal)> = Vec.new()
+    for i in 0u64..entries.len() {
+        if !include_empty {
+            match entries[i].1 {
+                .Null => continue,
+                .Str { v } => if v.is_empty() { continue },
+                _ => {},
+            }
+        }
+        out.push((
+            sanitize_secret_string(entries[i].0, secrets),
+            sanitize_json_val(entries[i].1, secrets),
+        ))
+    }
+    out
+}
+
+/// Removes credential material from all provider-controlled strings before analysis enters a report.
+pub fn sanitize_analysis(a: Analysis, raw_secrets: Vec<str>) -> Analysis {
+    let secrets = dedup_sort_secrets_desc(raw_secrets)
+    let debug_out: Vec<(str, JsonVal)> = if a.debug.is_empty() {
+        Vec.new()
+    } else {
+        let dsecs = debug_secret_variants(secrets)
+        sanitize_metadata_entries(a.debug, dsecs, true)
+    }
+    let id_out: Option<AnalysisIdentity> = match a.identity {
+        .Some(id) => {
+            let acc_out: Option<AnalysisAccount> = match id.account {
+                .Some(acc) => {
+                    let doms: Vec<str> = Vec.with_capacity(acc.domains.len())
+                    for di in 0u64..acc.domains.len() {
+                        doms.push(sanitize_secret_string(acc.domains[di], secrets))
+                    }
+                    .Some(AnalysisAccount {
+                        id: sanitize_secret_string(acc.id, secrets),
+                        name: sanitize_secret_string(acc.name, secrets),
+                        domains: move doms,
+                    })
+                },
+                .None => .None,
+            }
+            .Some(AnalysisIdentity {
+                id: sanitize_secret_string(id.id, secrets),
+                username: sanitize_secret_string(id.username, secrets),
+                name: sanitize_secret_string(id.name, secrets),
+                email: sanitize_secret_string(id.email, secrets),
+                account: move acc_out,
+            })
+        },
+        .None => .None,
+    }
+    Analysis {
+        status: a.status.clone(),
+        status_reason: sanitize_secret_string(a.status_reason, secrets),
+        status_metadata: sanitize_metadata_entries(a.status_metadata, secrets, false),
+        severity: a.severity.clone(),
+        identity: move id_out,
+        capabilities: a.capabilities.clone(),
+        metadata: sanitize_metadata_entries(a.metadata, secrets, false),
+        debug: move debug_out,
+    }
+}
+
+pub struct Fragment {
+    pub raw: Vec<u8>,
+    pub path: str,
+    pub start_line: u64 = 1,
+    pub start_column_offset: u64 = 0,
+    pub first_fragment: bool = true,
+    pub symlink: str = "",
+    pub resource: str = "fs.content",
+}
+
+pub struct ScanOptions {
+    pub max_decode_depth: u64 = 5,
+    pub redact_percent: u64 = 0,
+    pub min_confidence: str = "",
+    pub allow_signatures: Vec<str>,
+    pub match_context: str = "",
+    pub hmac_key: Option<Vec<u8>> = .None,
+    pub ignored_fingerprints: Set<str>,
+}
+
+pub fn ScanOptions.default() -> ScanOptions {
+    let sigs: Vec<str> = Vec.new()
+    sigs.push("betterleaks:allow")
+    sigs.push("gitleaks:allow")
+    ScanOptions {
+        max_decode_depth: DEFAULT_DECODE_DEPTH,
+        redact_percent: 0,
+        min_confidence: "",
+        allow_signatures: move sigs,
+        match_context: "",
+        hmac_key: .None,
+        ignored_fingerprints: Set.new<str>(),
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct ConfidenceCounts {
+    pub high: u64 = 0,
+    pub medium: u64 = 0,
+    pub low: u64 = 0,
+    pub none: u64 = 0,
+    pub other: u64 = 0,
+}
+
+@derive(Copy, std.Eq)
+pub struct SeverityCounts {
+    pub high: u64 = 0,
+    pub medium: u64 = 0,
+    pub unknown: u64 = 0,
+    pub none: u64 = 0,
+}
+
+@derive(Copy, std.Eq)
+pub struct StatusCounts {
+    pub valid: u64 = 0,
+    pub invalid: u64 = 0,
+    pub revoked: u64 = 0,
+    pub needs_validation: u64 = 0,
+    pub unknown: u64 = 0,
+    pub error: u64 = 0,
+    pub none: u64 = 0,
+}
+
+pub struct SourceMetadata {
+    pub source_type: str = "filesystem",
+    pub targets: Vec<str>,
+    pub files_scanned: u64 = 0,
+    pub files_skipped: u64 = 0,
+    pub commits_scanned: u64 = 0,
+    pub skipped_content: u64 = 0,
+    pub partial_clone: bool = false,
+    pub shallow: bool = false,
+}
+
+pub struct ScanMetadata {
+    pub state: str = "complete",
+    pub error_msg: str = "",
+    pub source: SourceMetadata,
+    pub started: str = "",
+    pub finished: str = "",
+    pub betterleaks_version: str = VERSION,
+    pub config_hash: str = "",
+    pub bytes_scanned: u64 = 0,
+    pub num_findings: u64 = 0,
+    pub confidence_counts: ConfidenceCounts,
+    pub severity_counts: SeverityCounts,
+    pub status_counts: StatusCounts,
+}
+
+pub fn confidence_rank(level: str) -> u64 {
+    if level == "low" { return 1 }
+    if level == "medium" { return 2 }
+    if level == "high" { return 3 }
+    0
+}
+
+pub fn confidence_valid(level: str) -> bool {
+    confidence_rank(level) > 0
+}
+
+pub fn confidence_meets(val: str, min: str) -> bool {
+    if min.is_empty() { return true }
+    let min_rank = confidence_rank(min)
+    if min_rank == 0 { return true }
+    let val_rank = confidence_rank(val)
+    if val_rank == 0 { return true }
+    val_rank >= min_rank
+}
+
+pub fn fingerprint_value(value: [u8], hmac_key: Option<Vec<u8>>) -> str {
+    if value.len == 0 { return "" }
+    match hmac_key {
+        .Some(key) => {
+            let digest = std.crypto.hmac_sha256(key, value)
+            let hex = std.enc.hex_32(digest)
+            let out = std.bytes.Bytes.with_capacity(76)
+            out.push_str("hmac-sha256:")
+            out.push_str(hex)
+            out.to_str() ?? ""
+        },
+        .None => {
+            let digest = std.crypto.sha256(value)
+            std.enc.hex_32(digest)
+        },
+    }
+}
+
+/// Byte-level Shannon entropy matching Go `exprruntime.ShannonEntropy`.
+pub fn shannon_entropy_bytes(data: [u8]) -> f64 {
+    if data.len == 0 { return 0.0 }
+    let counts: [u64; 256] = [0u64; 256]
+    for i in 0..data.len {
+        let b = data[i].to_u64()
+        counts[b] = counts[b] + 1u64
+    }
+    let inv_n: f64 = 1.0 / data.len.to_f64()
+    let h: f64 = 0.0
+    for c in 0..256 {
+        let cnt = counts[c]
+        if cnt > 0 {
+            let p = cnt.to_f64() * inv_n
+            h = h - p * std.f64.log2(p)
+        }
+    }
+    if h == -0.0 { 0.0 } else { h }
+}
+
+/// Format non-negative entropy `h` (typically 0.0..8.0) matching Go `fmt.Sprintf("%#.3g", h)`.
+pub fn format_entropy_3g(h: f64) -> str {
+    if h <= 0.0 || std.f64.is_nan(h) { return "0.00" }
+    let scaled: f64 = 0.0
+    let decimals: u64 = 0
+    if h >= 100.0 {
+        scaled = std.f64.round_ties_even(h)
+        decimals = 0
+    } else if h >= 10.0 {
+        scaled = std.f64.round_ties_even(h * 10.0)
+        decimals = 1
+    } else if h >= 1.0 {
+        scaled = std.f64.round_ties_even(h * 100.0)
+        decimals = 2
+    } else if h >= 0.1 {
+        scaled = std.f64.round_ties_even(h * 1000.0)
+        decimals = 3
+    } else if h >= 0.01 {
+        scaled = std.f64.round_ties_even(h * 10000.0)
+        decimals = 4
+    } else if h >= 0.001 {
+        scaled = std.f64.round_ties_even(h * 100000.0)
+        decimals = 5
+    } else {
+        return "0.00"
+    }
+    let n: u64 = scaled.to_u64()
+    // Handle carry across power-of-10 boundary (e.g., 9.996 -> 1000 -> "10.0").
+    if decimals > 0 && n >= 1000 {
+        let adjusted = n / 10u64
+        let rem = n % 10u64
+        let rounded = if rem >= 5 { adjusted + 1u64 } else { adjusted }
+        n = rounded
+        decimals = decimals - 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(12)
+    if decimals == 0 {
+        out.push_u64(n)
+        out.push_byte('.')
+        return out.to_str() ?? "0.00"
+    }
+    let pow10: u64 = 1
+    for _ in 0..decimals { pow10 = pow10 * 10u64 }
+    let int_part = n / pow10
+    let frac_part = n % pow10
+    out.push_u64(int_part)
+    out.push_byte('.')
+    // Zero-pad fractional part to `decimals` digits.
+    let div = pow10 / 10u64
+    while div > 0 {
+        let d = (frac_part / div) % 10u64
+        out.push_byte((48u64 + d).to_u8())
+        div = div / 10u64
+    }
+    out.to_str() ?? "0.00"
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Finding Sink (Zero-Cap Linear Channel Handle)
+// ---------------------------------------------------------------------------
+
+/// Optional streaming sink for real-time finding delivery from parallel scan workers
+/// (`fs`, `git`, `container`, and nested archives). When constructed with `FindingSink.none()`,
+/// `emit_or_push` appends to the caller's local `Vec<Finding>` with zero overhead.
+pub linear struct FindingSink {
+    priv sink: Option<std.sync.Sink<Finding>>,
+}
+
+pub fn FindingSink.none() -> FindingSink {
+    FindingSink { sink: .None }
+}
+
+pub fn FindingSink.from_channel(ch: std.sync.Channel<Finding>) -> FindingSink {
+    FindingSink { sink: .Some(ch.sink()) }
+}
+
+pub fn FindingSink.share(s: FindingSink) -> FindingSink {
+    match s.sink {
+        .Some(sk) => FindingSink { sink: .Some(sk.share()) },
+        .None => FindingSink { sink: .None },
+    }
+}
+
+pub fn FindingSink.is_streaming(s: FindingSink) -> bool {
+    s.sink is .Some
+}
+
+pub fn FindingSink.emit_or_push(s: FindingSink, move f: Finding, mut dst: Vec<Finding>) {
+    match s.sink {
+        .Some(sk) => {
+            let _ = sk.send(move f)
+        },
+        .None => {
+            dst.push(move f)
+        },
+    }
+}
+
+pub fn FindingSink.release(move s: FindingSink) {
+    let FindingSink { sink } = move s
+    match move sink {
+        .Some(sk) => std.sync.Sink.release(move sk),
+        .None => {},
+    }
+}
+
+test "format_entropy_3g matches Go" {
+    assert format_entropy_3g(0.0) == "0.00"
+    assert format_entropy_3g(3.5) == "3.50"
+    assert format_entropy_3g(4.126) == "4.13"
+    assert format_entropy_3g(3.999) == "4.00"
+    assert format_entropy_3g(0.5) == "0.500"
+    assert format_entropy_3g(0.1234) == "0.123"
+    assert format_entropy_3g(1.0) == "1.00"
+}
+
+test "shannon_entropy_bytes computes expected values" {
+    assert shannon_entropy_bytes("") == 0.0
+    assert shannon_entropy_bytes("aaaa") == 0.0
+    let h = shannon_entropy_bytes("ab")
+    assert h > 0.99 && h < 1.01
+}
+
+test "analysis_severity and sanitize_analysis match Go contract" {
+    let empty_caps: Vec<str> = Vec.new()
+    assert analysis_severity(empty_caps) == SEVERITY_UNKNOWN
+
+    let read_only: Vec<str> = Vec.new()
+    read_only.push(CAP_READ.clone())
+    assert analysis_severity(read_only) == SEVERITY_MEDIUM
+
+    let rw: Vec<str> = Vec.new()
+    rw.push(CAP_READ.clone())
+    rw.push(CAP_WRITE.clone())
+    assert analysis_severity(rw) == SEVERITY_HIGH
+
+    let a = Analysis.empty()
+    a.status = STATUS_VALID
+    a.status_reason = "rejected tok=super_secret_123!"
+    a.metadata.push(("note", JsonVal.Str { v: "leaked super_secret_123!" }))
+    a.metadata.push(("empty_dropped", JsonVal.Str { v: "" }))
+    a.debug.push(("req_url", JsonVal.Str { v: "https://api.example.com/?k=super_secret_123%21" }))
+    let secs: Vec<str> = Vec.new()
+    secs.push("super_secret_123!")
+    let clean = sanitize_analysis(a, secs)
+    assert clean.status_reason == "rejected tok=[redacted]"
+    assert clean.metadata.len() == 1u64
+    if clean.metadata[0].1 is .Str { v } {
+        assert v == "leaked [redacted]"
+    } else {
+        assert false
+    }
+    if clean.debug[0].1 is .Str { v } {
+        assert v == "https://api.example.com/?k=[redacted]"
+    } else {
+        assert false
+    }
+}

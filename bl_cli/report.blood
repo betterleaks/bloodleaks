@@ -1,0 +1,1729 @@
+namespace bloodleaks
+
+priv const MAX_SCAN_ERROR_BYTES: u64 = 4096u64
+priv const SHA256_HEX_LEN: u64 = 64u64
+priv const HMAC_PREFIX: str = "hmac-sha256:"
+
+@derive(std.Eq, std.Show)
+pub struct IgnoreError {
+    pub msg: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct IgnoreDiagnostic {
+    pub line: u64,
+    pub reason: str,
+}
+
+pub struct IgnoreLoadResult {
+    pub hashes: Vec<str>,
+    pub diagnostics: Vec<IgnoreDiagnostic>,
+    pub has_hmac: bool,
+    pub has_plain: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Ignore-File Fingerprint Loader (matches Go fingerprint/fingerprint.go)
+// ---------------------------------------------------------------------------
+
+priv fn hex_lower_byte(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b + 32u8)
+    }
+    .None
+}
+
+/// Parses a single ignore-file fingerprint entry: either 64 hex chars (case-insensitive)
+/// or lowercase `hmac-sha256:` followed by 64 hex chars. Rejects `sha256:` prefix.
+/// Returns the canonical lowercase formatted fingerprint.
+pub fn parse_fingerprint(s: str) -> str fails { IgnoreError } {
+    let keyed = s.starts_with(HMAC_PREFIX)
+    let start: u64 = if keyed { HMAC_PREFIX.len() } else { 0u64 }
+    let raw: [u8] = s
+    if raw.len - start != SHA256_HEX_LEN {
+        fail IgnoreError { msg: "SHA-256 digest must be exactly 64 hexadecimal characters" }
+    }
+    let out = std.bytes.Bytes.with_capacity(if keyed { 76u64 } else { 64u64 })
+    if keyed {
+        out.push_str(HMAC_PREFIX)
+    }
+    for i in start..raw.len {
+        match hex_lower_byte(raw[i]) {
+            .Some(ch) => out.push_byte(ch),
+            .None => fail IgnoreError { msg: "invalid SHA-256 digest: non-hexadecimal character" },
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => fail IgnoreError { msg: "invalid SHA-256 digest" },
+    }
+}
+
+/// Parses the contents of a `.betterleaksignore` file, skipping blank and `#` comment lines,
+/// deduplicating valid hashes in input order, and collecting line diagnostics for invalid lines.
+pub fn parse_ignore_content(text: str) -> IgnoreLoadResult {
+    let hashes: Vec<str> = Vec.new()
+    let diagnostics: Vec<IgnoreDiagnostic> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let has_hmac = false
+    let has_plain = false
+
+    let raw: [u8] = text
+    let n = raw.len
+    let pos: u64 = 0u64
+    let line_num: u64 = 1u64
+    while pos < n {
+        let nl = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line_end = nl
+        if line_end > pos && raw[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+        let line_str: view str = text[pos..line_end]
+        let entry = line_str.trim()
+        if !entry.is_empty() && !entry.starts_with("#") {
+            let parsed_res: Result<str, IgnoreError> = try parse_fingerprint(entry)
+            match move parsed_res {
+                .Ok(fp) => {
+                    if fp.starts_with(HMAC_PREFIX) {
+                        has_hmac = true
+                    } else {
+                        has_plain = true
+                    }
+                    if seen.insert(fp.clone()) {
+                        hashes.push(move fp)
+                    }
+                },
+                .Err(err) => {
+                    diagnostics.push(IgnoreDiagnostic { line: line_num, reason: err.msg })
+                },
+            }
+        }
+        if nl >= n {
+            break
+        }
+        pos = nl + 1u64
+        line_num += 1u64
+    }
+
+    IgnoreLoadResult {
+        hashes: move hashes,
+        diagnostics: move diagnostics,
+        has_hmac,
+        has_plain,
+    }
+}
+
+/// Enforces HMAC mode consistency between loaded ignore hashes and scanner fingerprint key mode.
+pub fn validate_ignore_hmac_mode(res: IgnoreLoadResult, has_hmac_key: bool) fails { IgnoreError } {
+    if res.has_hmac && !has_hmac_key {
+        fail IgnoreError { msg: "HMAC ignore fingerprints require a fingerprint key" }
+    }
+    if res.has_plain && has_hmac_key {
+        fail IgnoreError { msg: "plain SHA-256 ignore fingerprints cannot be used with a fingerprint key" }
+    }
+}
+
+/// Reads and parses an ignore file from disk, printing diagnostics to stderr and enforcing HMAC mode.
+pub fn load_ignore_file(path: str, has_hmac_key: bool) -> IgnoreLoadResult needs { std.sys.Fs, std.sys.Stdio } fails { IgnoreError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail IgnoreError { msg: "open \"$path\": unable to read ignore file" },
+        std.Malformed { .. } => fail IgnoreError { msg: "read \"$path\": invalid UTF-8" },
+    }
+    let res = parse_ignore_content(text)
+    for diag in res.diagnostics {
+        std.sys.Stdio.eprintln("warning: $path:${diag.line}: ${diag.reason}; entry ignored")
+    }
+    validate_ignore_hmac_mode(res, has_hmac_key)?
+    res
+}
+
+// ---------------------------------------------------------------------------
+// ScanMetadata Breakdown Counting
+// ---------------------------------------------------------------------------
+
+pub fn count_status_into(mut sc: bl_types.StatusCounts, status: str) {
+    if status == bl_types.STATUS_VALID {
+        sc.valid += 1u64
+    } else if status == bl_types.STATUS_INVALID {
+        sc.invalid += 1u64
+    } else if status == bl_types.STATUS_REVOKED {
+        sc.revoked += 1u64
+    } else if status == bl_types.STATUS_NEEDS_VALIDATION {
+        sc.needs_validation += 1u64
+    } else if status == bl_types.STATUS_UNKNOWN {
+        sc.unknown += 1u64
+    } else if status == bl_types.STATUS_ERROR {
+        sc.error += 1u64
+    } else {
+        sc.none += 1u64
+    }
+}
+
+pub fn count_finding_into(mut meta: bl_types.ScanMetadata, f: bl_types.Finding) {
+    meta.num_findings += 1u64
+    if f.confidence == "high" {
+        meta.confidence_counts.high += 1u64
+    } else if f.confidence == "medium" {
+        meta.confidence_counts.medium += 1u64
+    } else if f.confidence == "low" {
+        meta.confidence_counts.low += 1u64
+    } else if f.confidence.is_empty() {
+        meta.confidence_counts.none += 1u64
+    } else {
+        meta.confidence_counts.other += 1u64
+    }
+    if f.analysis.severity == bl_types.SEVERITY_HIGH {
+        meta.severity_counts.high += 1u64
+    } else if f.analysis.severity == bl_types.SEVERITY_MEDIUM {
+        meta.severity_counts.medium += 1u64
+    } else if f.analysis.severity == bl_types.SEVERITY_UNKNOWN {
+        meta.severity_counts.unknown += 1u64
+    } else {
+        meta.severity_counts.none += 1u64
+    }
+    count_status_into(mut meta.status_counts, f.analysis.status)
+}
+
+// ---------------------------------------------------------------------------
+// JSON & JSONL Serialization (matches docs/schemas/findings.schema.json)
+// ---------------------------------------------------------------------------
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte(91u8) // '['
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_byte(44u8) // ','
+        }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(93u8) // ']'
+}
+
+priv fn push_json_str_map_sorted(mut out: std.bytes.Bytes, m: Map<str, str>) {
+    let keys: Vec<str> = Vec.with_capacity(m.len())
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    out.push_byte(123u8) // '{'
+    for i in 0u64..keys.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let k = keys[i]
+        std.json.push_str(mut out, k)
+        out.push_byte(58u8) // ':'
+        let v = m.lookup(k) ?? ""
+        std.json.push_str(mut out, v)
+    }
+    out.push_byte(125u8) // '}'
+}
+
+priv fn push_json_number_str(mut out: std.bytes.Bytes, num: str) {
+    let b: [u8] = num
+    if b.len == 0u64 {
+        out.push_str("0")
+        return
+    }
+    out.push_bytes(b)
+    if b[b.len - 1u64] == 46u8 {
+        out.push_byte(48u8) // '0' so "100." stays valid RFC 8259 JSON
+    }
+}
+
+priv fn push_match_json(mut out: std.bytes.Bytes, m: bl_types.Match) {
+    out.push_str("{\"full\":")
+    std.json.push_str(mut out, m.full)
+    out.push_str(",\"value\":")
+    std.json.push_str(mut out, m.value)
+    if !m.entropy_str.is_empty() {
+        out.push_str(",\"entropy\":")
+        push_json_number_str(mut out, m.entropy_str)
+    }
+    if !m.fingerprint.is_empty() {
+        out.push_str(",\"fingerprint\":")
+        std.json.push_str(mut out, m.fingerprint)
+    }
+    if !m.captures.is_empty() {
+        out.push_str(",\"captures\":")
+        push_json_str_map_sorted(mut out, m.captures)
+    }
+    if !m.context.is_empty() {
+        out.push_str(",\"context\":")
+        std.json.push_str(mut out, m.context)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn push_location_json(mut out: std.bytes.Bytes, loc: bl_types.Location) {
+    out.push_byte(123u8)
+    let first = true
+    if !loc.path.is_empty() {
+        out.push_str("\"path\":")
+        std.json.push_str(mut out, loc.path)
+        first = false
+    }
+    if loc.start_line > 0u64 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"start_line\":")
+        out.push_u64(loc.start_line)
+        first = false
+    }
+    if loc.end_line > 0u64 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"end_line\":")
+        out.push_u64(loc.end_line)
+        first = false
+    }
+    if loc.start_column > 0u64 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"start_column\":")
+        out.push_u64(loc.start_column)
+        first = false
+    }
+    if loc.end_column > 0u64 {
+        if !first { out.push_byte(44u8) }
+        out.push_str("\"end_column\":")
+        out.push_u64(loc.end_column)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn push_component_finding_json(mut out: std.bytes.Bytes, c: bl_types.ComponentFinding) {
+    out.push_str("{\"rule_id\":")
+    std.json.push_str(mut out, c.rule_id)
+    if !c.rule_hash.is_empty() {
+        out.push_str(",\"rule_hash\":")
+        std.json.push_str(mut out, c.rule_hash)
+    }
+    if c.optional {
+        out.push_str(",\"optional\":true")
+    }
+    out.push_str(",\"match\":")
+    push_match_json(mut out, c.match_info)
+    out.push_str(",\"location\":")
+    push_location_json(mut out, c.location)
+    if !c.encodings.is_empty() {
+        out.push_str(",\"encodings\":")
+        push_json_str_array(mut out, c.encodings)
+    }
+    if c.decode_depth > 0u64 {
+        out.push_str(",\"decode_depth\":")
+        out.push_u64(c.decode_depth)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn push_component_set_json(mut out: std.bytes.Bytes, set: bl_types.ComponentSet) {
+    out.push_str("{\"components\":[")
+    for i in 0u64..set.components.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_component_finding_json(mut out, set.components[i])
+    }
+    out.push_byte(93u8)
+    if !set.analysis.status.is_empty() || !set.analysis.severity.is_empty() {
+        out.push_str(",\"analysis\":")
+        bl_analyze.push_analysis_json(mut out, set.analysis, true)
+    }
+    out.push_byte(125u8)
+}
+
+priv fn format_report_attribute_val(key: str, val: str) -> str {
+    if key == "git.message" {
+        let b: [u8] = val
+        let line_end = std.bytes.find_byte2(b, 0u64, b.len, 10u8, 13u8)
+        if line_end < b.len {
+            let head: view str = val[0u64..line_end]
+            let tail: view str = val[line_end..b.len]
+            if !tail.trim().is_empty() {
+                return std.text.concat(head, "...")
+            }
+            return head.to_owned()
+        }
+    }
+    val.clone()
+}
+
+priv fn filter_report_attributes(attrs: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in attrs.keys_view() {
+        if k == bl_types.ATTR_PATH || k == bl_types.ATTR_FS_FIRST_FRAGMENT {
+            continue
+        }
+        let v = attrs.lookup(k) ?? ""
+        out.insert(k.clone(), format_report_attribute_val(k, v))
+    }
+    out
+}
+
+/// Serializes one `bl_types.Finding` matching `docs/schemas/finding.schema.json`.
+pub fn format_finding_json_into(mut out: std.bytes.Bytes, f: bl_types.Finding) {
+    out.push_str("{\"rule_id\":")
+    std.json.push_str(mut out, f.rule_id)
+    if !f.rule_hash.is_empty() {
+        out.push_str(",\"rule_hash\":")
+        std.json.push_str(mut out, f.rule_hash)
+    }
+    out.push_str(",\"description\":")
+    std.json.push_str(mut out, f.description)
+    out.push_str(",\"confidence\":")
+    std.json.push_str(mut out, f.confidence)
+    if !f.encodings.is_empty() {
+        out.push_str(",\"encodings\":")
+        push_json_str_array(mut out, f.encodings)
+    }
+    if f.decode_depth > 0u64 {
+        out.push_str(",\"decode_depth\":")
+        out.push_u64(f.decode_depth)
+    }
+    out.push_str(",\"match\":")
+    push_match_json(mut out, f.match_info)
+
+    let visible_attrs = filter_report_attributes(f.attributes)
+    if !visible_attrs.is_empty() {
+        out.push_str(",\"attributes\":")
+        push_json_str_map_sorted(mut out, visible_attrs)
+    }
+
+    out.push_str(",\"location\":")
+    push_location_json(mut out, f.location)
+
+    if !f.analysis.is_zero() {
+        out.push_str(",\"analysis\":")
+        bl_analyze.push_analysis_json(mut out, f.analysis, false)
+    }
+
+    if !f.component_sets.is_empty() {
+        out.push_str(",\"component_sets\":[")
+        for i in 0u64..f.component_sets.len() {
+            if i > 0u64 {
+                out.push_byte(44u8)
+            }
+            push_component_set_json(mut out, f.component_sets[i])
+        }
+        out.push_byte(93u8)
+    }
+    if f.component_sets_truncated {
+        out.push_str(",\"component_sets_truncated\":true")
+    }
+    if !f.tags.is_empty() {
+        out.push_str(",\"tags\":")
+        push_json_str_array(mut out, f.tags)
+    }
+    out.push_byte(125u8)
+}
+
+/// Appends one JSONL finding envelope (`{"schema_version":"1","finding":{...}}\n`).
+pub fn format_finding_jsonl_into(mut out: std.bytes.Bytes, f: bl_types.Finding) {
+    out.push_str("{\"schema_version\":\"")
+    out.push_str(bl_types.SCHEMA_VERSION)
+    out.push_str("\",\"finding\":")
+    format_finding_json_into(mut out, f)
+    out.push_str("}\n")
+}
+
+priv fn truncate_scan_error(msg: str) -> str {
+    if msg.len() <= MAX_SCAN_ERROR_BYTES {
+        return msg.clone()
+    }
+    let marker = "... (truncated)"
+    let budget = MAX_SCAN_ERROR_BYTES - marker.len()
+    let cut = msg.floor_char_boundary(budget)
+    let prefix: view str = msg[0u64..cut]
+    std.text.concat(prefix, marker)
+}
+
+/// Serializes `bl_types.ScanMetadata` matching `docs/schemas/findings.schema.json#/$defs/scan`.
+pub fn format_scan_metadata_json_into(mut out: std.bytes.Bytes, meta: bl_types.ScanMetadata) {
+    out.push_str("{\"state\":")
+    std.json.push_str(mut out, meta.state)
+    if !meta.error_msg.is_empty() {
+        out.push_str(",\"error\":")
+        std.json.push_str(mut out, truncate_scan_error(meta.error_msg))
+    }
+    out.push_str(",\"source\":{\"type\":")
+    std.json.push_str(mut out, meta.source.source_type)
+    if !meta.source.targets.is_empty() {
+        out.push_str(",\"targets\":")
+        push_json_str_array(mut out, meta.source.targets)
+    }
+    if meta.source.source_type == "git" {
+        let has_git_meta = meta.source.commits_scanned > 0u64
+            || meta.source.partial_clone
+            || meta.source.shallow
+            || meta.source.skipped_content > 0u64
+        if has_git_meta {
+            out.push_str(",\"metadata\":{")
+            let first = true
+            if meta.source.commits_scanned > 0u64 {
+                out.push_str("\"git.commits_scanned\":")
+                out.push_u64(meta.source.commits_scanned)
+                first = false
+            }
+            if meta.source.partial_clone {
+                if !first { out.push_byte(44u8) }
+                out.push_str("\"git.partial_clone\":true")
+                first = false
+            }
+            if meta.source.shallow {
+                if !first { out.push_byte(44u8) }
+                out.push_str("\"git.shallow\":true")
+                first = false
+            }
+            if meta.source.skipped_content > 0u64 {
+                if !first { out.push_byte(44u8) }
+                out.push_str("\"git.skipped_content\":")
+                out.push_u64(meta.source.skipped_content)
+            }
+            out.push_byte(125u8)
+        }
+        out.push_byte(125u8)
+    } else if meta.source.source_type == "container" {
+        out.push_byte(125u8)
+    } else {
+        out.push_str(",\"metadata\":{\"fs.files_scanned\":")
+        out.push_u64(meta.source.files_scanned)
+        out.push_str(",\"fs.files_skipped\":")
+        out.push_u64(meta.source.files_skipped)
+        out.push_str("}}")
+    }
+
+    out.push_str(",\"started\":")
+    std.json.push_str(mut out, meta.started)
+    out.push_str(",\"finished\":")
+    std.json.push_str(mut out, meta.finished)
+    out.push_str(",\"betterleaks_version\":")
+    std.json.push_str(mut out, meta.betterleaks_version)
+    out.push_str(",\"config_hash\":")
+    std.json.push_str(mut out, meta.config_hash)
+    out.push_str(",\"bytes_scanned\":")
+    out.push_u64(meta.bytes_scanned)
+    out.push_str(",\"num_findings\":")
+    out.push_u64(meta.num_findings)
+
+    out.push_str(",\"confidence_counts\":{\"high\":")
+    out.push_u64(meta.confidence_counts.high)
+    out.push_str(",\"medium\":")
+    out.push_u64(meta.confidence_counts.medium)
+    out.push_str(",\"low\":")
+    out.push_u64(meta.confidence_counts.low)
+    out.push_str(",\"none\":")
+    out.push_u64(meta.confidence_counts.none)
+    out.push_str(",\"other\":")
+    out.push_u64(meta.confidence_counts.other)
+    out.push_byte(125u8)
+
+    out.push_str(",\"severity_counts\":{\"high\":")
+    out.push_u64(meta.severity_counts.high)
+    out.push_str(",\"medium\":")
+    out.push_u64(meta.severity_counts.medium)
+    out.push_str(",\"unknown\":")
+    out.push_u64(meta.severity_counts.unknown)
+    out.push_str(",\"none\":")
+    out.push_u64(meta.severity_counts.none)
+    out.push_byte(125u8)
+
+    out.push_str(",\"status_counts\":{\"valid\":")
+    out.push_u64(meta.status_counts.valid)
+    out.push_str(",\"invalid\":")
+    out.push_u64(meta.status_counts.invalid)
+    out.push_str(",\"revoked\":")
+    out.push_u64(meta.status_counts.revoked)
+    out.push_str(",\"needs_validation\":")
+    out.push_u64(meta.status_counts.needs_validation)
+    out.push_str(",\"unknown\":")
+    out.push_u64(meta.status_counts.unknown)
+    out.push_str(",\"error\":")
+    out.push_u64(meta.status_counts.error)
+    out.push_str(",\"none\":")
+    out.push_u64(meta.status_counts.none)
+    out.push_str("}}")
+}
+
+/// Appends the final JSONL scan metadata trailer (`{"schema_version":"1","scan":{...}}\n`).
+pub fn format_scan_jsonl_into(mut out: std.bytes.Bytes, meta: bl_types.ScanMetadata) {
+    out.push_str("{\"schema_version\":\"")
+    out.push_str(bl_types.SCHEMA_VERSION)
+    out.push_str("\",\"scan\":")
+    format_scan_metadata_json_into(mut out, meta)
+    out.push_str("}\n")
+}
+
+pub fn push_json_report_header_into(mut out: std.bytes.Bytes) {
+    out.push_str("{\n \"schema_version\": \"")
+    out.push_str(bl_types.SCHEMA_VERSION)
+    out.push_str("\",\n \"findings\": [")
+}
+
+pub fn push_json_report_footer_into(mut out: std.bytes.Bytes, has_findings: bool, meta: bl_types.ScanMetadata) {
+    if has_findings {
+        out.push_str("\n ")
+    }
+    out.push_str("],\n \"scan\": ")
+    format_scan_metadata_json_into(mut out, meta)
+    out.push_str("\n}\n")
+}
+
+/// Formats a complete Betterleaks v2 JSON report (`{"schema_version":"1","findings":[...],"scan":{...}}`).
+priv fn format_json_report(findings: Vec<bl_types.Finding>, meta: bl_types.ScanMetadata) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64 + findings.len() * 256u64)
+    push_json_report_header_into(mut out)
+    for i in 0u64..findings.len() {
+        if i == 0u64 {
+            out.push_str("\n  ")
+        } else {
+            out.push_str(",\n  ")
+        }
+        format_finding_json_into(mut out, findings[i])
+    }
+    push_json_report_footer_into(mut out, !findings.is_empty(), meta)
+    out
+}
+
+/// Formats a complete Betterleaks v2 JSONL report (one finding line per finding + scan trailer line).
+priv fn format_jsonl_report(findings: Vec<bl_types.Finding>, meta: bl_types.ScanMetadata) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64 + findings.len() * 256u64)
+    for f in findings {
+        format_finding_jsonl_into(mut out, f)
+    }
+    format_scan_jsonl_into(mut out, meta)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pretty Terminal Formatter (Exact Port of Go report/print_pretty.go)
+// ---------------------------------------------------------------------------
+
+priv const PRETTY_DEFAULT_COLS: u64 = 100u64
+priv const PRETTY_MIN_COLS: u64 = 60u64
+priv const PRETTY_TAB_STOP: u64 = 8u64
+priv const PRETTY_MAX_HEAD_LINES: u64 = 3u64
+priv const PRETTY_MAX_TAIL_LINES: u64 = 1u64
+priv const WINDOW_ELLIPSIS: str = "…"
+
+/// Decodes one UTF-8 scalar at `b[pos]`. Returns `(codepoint, byte_len, valid)`.
+priv fn decode_utf8_at(b: [u8], pos: u64) -> (u32, u64, bool) {
+    let b0 = b[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64, true)
+    }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if pos + 1u64 < b.len {
+            let b1 = b[pos + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+                return (cp, 2u64, true)
+            }
+        }
+        return (0xFFFDu32, 1u64, false)
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if pos + 2u64 < b.len {
+            let b1 = b[pos + 1u64]
+            let b2 = b[pos + 2u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                    | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                    | (b2 & 0x3Fu8).to_u32()
+                if cp >= 0x800u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                    return (cp, 3u64, true)
+                }
+            }
+        }
+        return (0xFFFDu32, 1u64, false)
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if pos + 3u64 < b.len {
+            let b1 = b[pos + 1u64]
+            let b2 = b[pos + 2u64]
+            let b3 = b[pos + 3u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                    | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                    | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                    | (b3 & 0x3Fu8).to_u32()
+                if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                    return (cp, 4u64, true)
+                }
+            }
+        }
+        return (0xFFFDu32, 1u64, false)
+    }
+    (0xFFFDu32, 1u64, false)
+}
+
+priv fn is_printable_cp(cp: u32) -> bool {
+    if cp < 0x20u32 || cp == 0x7Fu32 { return false }
+    if cp < 0x7Fu32 { return true }
+    if cp <= 0x9Fu32 || cp == 0xADu32 || cp == 0x061Cu32 || cp == 0x180Eu32 { return false }
+    if cp >= 0x200Bu32 && cp <= 0x200Fu32 { return false }
+    if cp >= 0x2028u32 && cp <= 0x202Fu32 { return false }
+    if cp >= 0x2060u32 && cp <= 0x206Fu32 { return false }
+    if cp == 0xFEFFu32 || (cp >= 0xFFF9u32 && cp <= 0xFFFBu32) { return false }
+    true
+}
+
+priv fn push_escaped_unit(
+    mut out: std.bytes.Bytes,
+    b: [u8],
+    pos: u64,
+    size: u64,
+    cp: u32,
+    valid: bool,
+    quote_mode: bool,
+) {
+    if !valid {
+        out.push_str("\\x")
+        out.push_hex(b[pos].to_u64(), 2u64, std.enc.Case.Lower)
+        return
+    }
+    if cp == 7u32 { out.push_str("\\a"); return }
+    if cp == 8u32 { out.push_str("\\b"); return }
+    if cp == 12u32 { out.push_str("\\f"); return }
+    if cp == 10u32 { out.push_str("\\n"); return }
+    if cp == 13u32 { out.push_str("\\r"); return }
+    if cp == 9u32 { out.push_str("\\t"); return }
+    if cp == 11u32 { out.push_str("\\v"); return }
+    if quote_mode && cp == 34u32 { out.push_str("\\\""); return }
+    if quote_mode && cp == 92u32 { out.push_str("\\\\"); return }
+    if is_printable_cp(cp) {
+        out.push_bytes(b[pos..(pos + size)])
+        return
+    }
+    if cp < 0x100u32 {
+        out.push_str("\\x")
+        out.push_hex(cp.to_u64(), 2u64, std.enc.Case.Lower)
+    } else if cp < 0x10000u32 {
+        out.push_str("\\u")
+        out.push_hex(cp.to_u64(), 4u64, std.enc.Case.Lower)
+    } else {
+        out.push_str("\\U")
+        out.push_hex(cp.to_u64(), 8u64, std.enc.Case.Lower)
+    }
+}
+
+/// Escapes binary bytes and terminal controls while preserving `\t` and `\n` for layout.
+priv fn escape_snippet_bytes(b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let (cp, size, valid) = decode_utf8_at(b, pos)
+        if !valid || (cp != 9u32 && cp != 10u32 && !is_printable_cp(cp)) {
+            push_escaped_unit(mut out, b, pos, size, cp, valid, false)
+        } else {
+            out.push_bytes(b[pos..(pos + size)])
+        }
+        pos += size
+    }
+    out.into_vec()
+}
+
+/// Escapes untrusted metadata for single-line terminal display (matches Go `escapeInline`).
+priv fn escape_inline_text(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let (cp, size, valid) = decode_utf8_at(b, pos)
+        if !valid || !is_printable_cp(cp) {
+            push_escaped_unit(mut out, b, pos, size, cp, valid, false)
+        } else {
+            out.push_bytes(b[pos..(pos + size)])
+        }
+        pos += size
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Matches Go `strconv.QuoteToGraphic(s)` inner content (without surrounding quotes when `with_quotes == false`).
+priv fn quote_to_graphic_bytes(b: [u8], with_quotes: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.len + 2u64)
+    if with_quotes { out.push_byte(34u8) }
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let (cp, size, valid) = decode_utf8_at(b, pos)
+        if !valid || !is_printable_cp(cp) || cp == 34u32 || cp == 92u32 {
+            push_escaped_unit(mut out, b, pos, size, cp, valid, true)
+        } else {
+            out.push_bytes(b[pos..(pos + size)])
+        }
+        pos += size
+    }
+    if with_quotes { out.push_byte(34u8) }
+    out.into_vec()
+}
+
+priv fn has_binary_bytes(b: [u8]) -> bool {
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let (cp, size, valid) = decode_utf8_at(b, pos)
+        if !valid { return true }
+        if cp != 10u32 && cp != 13u32 && cp != 9u32 && !is_printable_cp(cp) {
+            return true
+        }
+        pos += size
+    }
+    false
+}
+
+priv fn readable_context_bytes(b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let in_binary = false
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let (cp, size, valid) = decode_utf8_at(b, pos)
+        if valid && (cp == 10u32 || cp == 13u32 || cp == 9u32) {
+            out.push_byte(32u8)
+            in_binary = false
+        } else if !valid || !is_printable_cp(cp) {
+            if !in_binary {
+                out.push_str(" ⟨binary⟩ ")
+            }
+            in_binary = true
+        } else {
+            out.push_bytes(b[pos..(pos + size)])
+            in_binary = false
+        }
+        pos += size
+    }
+    out.into_vec()
+}
+
+priv fn display_width_bytes(b: [u8]) -> u64 {
+    let n: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let (_, size, _) = decode_utf8_at(b, pos)
+        n += 1u64
+        pos += size
+    }
+    n
+}
+
+priv fn rune_prefix_width_bytes(b: [u8], byte_end: u64) -> u64 {
+    let lim = if byte_end < b.len { byte_end } else { b.len }
+    display_width_bytes(b[0u64..lim])
+}
+
+priv fn byte_at_col_bytes(b: [u8], target_col: u64) -> u64 {
+    let col: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < b.len {
+        if col == target_col {
+            return pos
+        }
+        let (_, size, _) = decode_utf8_at(b, pos)
+        col += 1u64
+        pos += size
+    }
+    b.len
+}
+
+priv fn expand_tabs_for_body(b: [u8], gutter_cols: u64) -> (Vec<u8>, Vec<u64>) {
+    let mapping: Vec<u64> = Vec.with_capacity(b.len + 1u64)
+    for _ in 0u64..(b.len + 1u64) { mapping.push(0u64) }
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let col = gutter_cols
+    let pos: u64 = 0u64
+    while pos < b.len {
+        mapping[pos] = out.len()
+        let (cp, size, valid) = decode_utf8_at(b, pos)
+        if valid && cp == 9u32 {
+            let w = PRETTY_TAB_STOP - (col % PRETTY_TAB_STOP)
+            for _ in 0u64..w { out.push_byte(32u8) }
+            col += w
+        } else {
+            out.push_bytes(b[pos..(pos + size)])
+            col += 1u64
+        }
+        pos += size
+    }
+    mapping[b.len] = out.len()
+    (out.into_vec(), move mapping)
+}
+
+priv fn trim_right_crlf(b: [u8]) -> [u8] {
+    let end = b.len
+    while end > 0u64 && (b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    b[0u64..end]
+}
+
+priv fn trim_right_space_cr(b: [u8]) -> [u8] {
+    let end = b.len
+    while end > 0u64 && (b[end - 1u64] == 32u8 || b[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    b[0u64..end]
+}
+
+priv fn split_lines_bytes(b: [u8]) -> Vec<Vec<u8>> {
+    let lines: Vec<Vec<u8>> = Vec.new()
+    let pos: u64 = 0u64
+    loop {
+        let nl = std.bytes.find_byte(b, pos, b.len, 10u8)
+        let end = nl
+        while end > pos && b[end - 1u64] == 13u8 {
+            end -= 1u64
+        }
+        lines.push(b[pos..end].to_vec())
+        if nl >= b.len { break }
+        pos = nl + 1u64
+    }
+    move lines
+}
+
+priv fn bytes_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn find_subbytes_from(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.len == 0u64 {
+        return if from <= hay.len { .Some(from) } else { .None }
+    }
+    if from + needle.len > hay.len { return .None }
+    let first = needle[0]
+    let limit = hay.len - needle.len + 1u64
+    let pos = from
+    while pos < limit {
+        let hit = std.bytes.find_byte(hay, pos, limit, first)
+        if hit >= limit { return .None }
+        if bytes_slice_eq(hay[hit..(hit + needle.len)], needle) {
+            return .Some(hit)
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn rfind_subbytes_before(hay: [u8], end_excl: u64, needle: [u8]) -> Option<u64> {
+    let lim = if end_excl < hay.len { end_excl } else { hay.len }
+    if needle.len == 0u64 { return .Some(lim) }
+    if needle.len > lim { return .None }
+    let pos = lim - needle.len
+    loop {
+        if bytes_slice_eq(hay[pos..(pos + needle.len)], needle) {
+            return .Some(pos)
+        }
+        if pos == 0u64 { break }
+        pos -= 1u64
+    }
+    .None
+}
+
+priv fn locate_match_bytes(raw_line: [u8], raw_match: [u8], start_col_1: u64) -> Option<u64> {
+    if raw_line.len == 0u64 || raw_match.len == 0u64 {
+        return .None
+    }
+    if start_col_1 > 0u64 {
+        let idx = start_col_1 - 1u64
+        if idx + raw_match.len <= raw_line.len && bytes_slice_eq(raw_line[idx..(idx + raw_match.len)], raw_match) {
+            return .Some(idx)
+        }
+        let clamped = if idx > raw_line.len { raw_line.len } else { idx }
+        if find_subbytes_from(raw_line, clamped, raw_match) is .Some(pos) {
+            return .Some(pos)
+        }
+        if rfind_subbytes_before(raw_line, clamped, raw_match) is .Some(pos) {
+            return .Some(pos)
+        }
+    }
+    find_subbytes_from(raw_line, 0u64, raw_match)
+}
+
+priv fn secret_byte_bounds(
+    line: [u8],
+    match_full: [u8],
+    secret: [u8],
+    start_col_1: u64,
+    value_offset_1: u64,
+) -> Option<(u64, u64)> {
+    if secret.len > 0u64 && value_offset_1 > 0u64 {
+        let off = value_offset_1 - 1u64
+        if off + secret.len <= line.len && bytes_slice_eq(line[off..(off + secret.len)], secret) {
+            return .Some((off, secret.len))
+        }
+    }
+    if secret.len == 0u64 {
+        let mi = match locate_match_bytes(line, match_full, start_col_1) {
+            .Some(i) => i,
+            .None => match find_subbytes_from(line, 0u64, match_full) {
+                .Some(i) => i,
+                .None => return .None,
+            },
+        }
+        return .Some((mi, match_full.len))
+    }
+    if locate_match_bytes(line, match_full, start_col_1) is .Some(mi) {
+        if find_subbytes_from(match_full, 0u64, secret) is .Some(rel) {
+            let s = mi + rel
+            if s + secret.len <= line.len && bytes_slice_eq(line[s..(s + secret.len)], secret) {
+                return .Some((s, secret.len))
+            }
+        }
+    }
+    if find_subbytes_from(line, 0u64, secret) is .Some(si) {
+        return .Some((si, secret.len))
+    }
+    if start_col_1 > 0u64 {
+        let b = start_col_1 - 1u64
+        if b + secret.len <= line.len && bytes_slice_eq(line[b..(b + secret.len)], secret) {
+            return .Some((b, secret.len))
+        }
+    }
+    .None
+}
+
+priv fn segment_for_secret(text: [u8], secret_start_byte: u64) -> (u64, u64) {
+    let lim = if secret_start_byte < text.len { secret_start_byte } else { text.len }
+    let seg_idx: u64 = 0u64
+    let line_start: u64 = 0u64
+    for i in 0u64..lim {
+        if text[i] == 10u8 {
+            seg_idx += 1u64
+            line_start = i + 1u64
+        }
+    }
+    (seg_idx, lim - line_start)
+}
+
+priv fn window_line_bytes(
+    line: [u8],
+    secret_start_byte_in: u64,
+    secret_len_byte: u64,
+    budget_cols_in: u64,
+) -> (Vec<u8>, u64, u64, bool) {
+    let budget_cols = if budget_cols_in < 10u64 { 10u64 } else { budget_cols_in }
+    let secret_start_byte = if secret_start_byte_in < line.len { secret_start_byte_in } else { line.len }
+    let end_sum = secret_start_byte + secret_len_byte
+    let secret_end_byte = if end_sum < line.len { end_sum } else { line.len }
+
+    let full_cols = display_width_bytes(line)
+    let secret_start_col_abs = rune_prefix_width_bytes(line, secret_start_byte)
+    if full_cols <= budget_cols {
+        let rendered_cols = display_width_bytes(line[secret_start_byte..secret_end_byte])
+        return (line.to_vec(), secret_start_col_abs, rendered_cols, false)
+    }
+
+    let qtr = budget_cols / 4u64
+    let context_before = if qtr > 6u64 { qtr } else { 6u64 }
+    let win_start_col = if secret_start_col_abs > context_before { secret_start_col_abs - context_before } else { 0u64 }
+    let inner_budget = if budget_cols >= 6u64 { budget_cols - 2u64 } else { budget_cols - 1u64 }
+    let win_end_col = win_start_col + inner_budget
+    if win_end_col > full_cols {
+        win_end_col = full_cols
+        win_start_col = if win_end_col > inner_budget { win_end_col - inner_budget } else { 0u64 }
+    }
+
+    let win_start_byte = byte_at_col_bytes(line, win_start_col)
+    let win_end_raw = byte_at_col_bytes(line, win_end_col)
+    let win_end_byte = if win_end_raw > win_start_byte { win_end_raw } else { win_start_byte }
+
+    let has_lead = win_start_byte > 0u64
+    let has_trail = win_end_byte < line.len
+    let disp = std.bytes.Bytes.with_capacity((win_end_byte - win_start_byte) + 8u64)
+    if has_lead { disp.push_str(WINDOW_ELLIPSIS) }
+    disp.push_bytes(line[win_start_byte..win_end_byte])
+    if has_trail { disp.push_str(WINDOW_ELLIPSIS) }
+    let lead_cols: u64 = if has_lead { 1u64 } else { 0u64 }
+
+    let win_start_col_actual = rune_prefix_width_bytes(line, win_start_byte)
+    let secret_start_col = if secret_start_byte >= win_start_byte {
+        lead_cols + (secret_start_col_abs - win_start_col_actual)
+    } else {
+        lead_cols
+    }
+
+    let vis_start = if secret_start_byte > win_start_byte { secret_start_byte } else { win_start_byte }
+    let vis_end_raw = if secret_end_byte < win_end_byte { secret_end_byte } else { win_end_byte }
+    let vis_end = if vis_end_raw > vis_start { vis_end_raw } else { vis_start }
+    let secret_rendered_len_col = display_width_bytes(line[vis_start..vis_end])
+    let secret_truncated = vis_start != secret_start_byte || vis_end != secret_end_byte
+    (disp.into_vec(), secret_start_col, secret_rendered_len_col, secret_truncated)
+}
+
+priv fn fit_to_budget_bytes(s: [u8], budget_cols: u64) -> Vec<u8> {
+    let trimmed = trim_right_space_cr(s)
+    if display_width_bytes(trimmed) <= budget_cols {
+        return trimmed.to_vec()
+    }
+    let keep_cols = if budget_cols > 1u64 { budget_cols - 1u64 } else { 0u64 }
+    let cut = byte_at_col_bytes(trimmed, keep_cols)
+    let out = std.bytes.Bytes.with_capacity(cut + 4u64)
+    out.push_bytes(trimmed[0u64..cut])
+    out.push_str(WINDOW_ELLIPSIS)
+    out.into_vec()
+}
+
+priv fn truncate_runes_str(s: str, max_runes: u64) -> (str, bool) {
+    let b: [u8] = s
+    if max_runes == 0u64 { return ("", true) }
+    let n: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < b.len {
+        if n == max_runes {
+            return (std.text.from_utf8_lossy(b[0u64..pos]), true)
+        }
+        let (_, size, _) = decode_utf8_at(b, pos)
+        n += 1u64
+        pos += size
+    }
+    (s.clone(), false)
+}
+
+priv fn push_repeat_byte(mut out: std.bytes.Bytes, b: u8, count: u64) {
+    for _ in 0u64..count {
+        out.push_byte(b)
+    }
+}
+
+priv fn push_dot_leader(mut out: std.bytes.Bytes, key: str, value: str, max_key: u64) {
+    out.push_str("│   ")
+    out.push_str(key)
+    out.push_byte(32u8)
+    let dots = if max_key + 6u64 > key.len() { max_key + 6u64 - key.len() } else { 6u64 }
+    push_repeat_byte(mut out, 46u8, dots)
+    out.push_byte(32u8)
+    out.push_str(value)
+    out.push_byte(10u8)
+}
+
+priv fn u64_digits(n: u64) -> u64 {
+    if n < 10u64 { return 1u64 }
+    let v = n
+    let d: u64 = 0u64
+    while v > 0u64 {
+        d += 1u64
+        v = v / 10u64
+    }
+    d
+}
+
+priv fn line_num_width(start_line: u64, line_count: u64) -> u64 {
+    let max_line = if start_line + line_count > 1u64 { start_line + line_count - 1u64 } else { 1u64 }
+    u64_digits(max_line)
+}
+
+priv fn write_pretty_header(mut out: std.bytes.Bytes, rule_id: str) {
+    out.push_str("┌─")
+    out.push_str(rule_id)
+    out.push_str("──○\n│\n")
+}
+
+priv fn write_pretty_row(mut out: std.bytes.Bytes, line_num: u64, pad: u64, body: [u8]) {
+    out.push_str("│ ")
+    let d = u64_digits(line_num)
+    out.push_u64(line_num)
+    if pad > d {
+        push_repeat_byte(mut out, 32u8, pad - d)
+    }
+    out.push_str(" │ ")
+    out.push_bytes(body)
+    out.push_byte(10u8)
+}
+
+priv fn write_pretty_caret_row(
+    mut out: std.bytes.Bytes,
+    pad: u64,
+    pad_cols: u64,
+    ptr_cols: u64,
+    ptr_truncated: bool,
+    label: str,
+    no_color: bool,
+) {
+    out.push_str("│ ")
+    push_repeat_byte(mut out, 32u8, pad)
+    out.push_str(" │ ")
+    if !no_color {
+        out.push_str("\x1b[1;38;2;239;68;68m")
+    }
+    push_repeat_byte(mut out, 32u8, pad_cols)
+    if ptr_truncated && ptr_cols >= 1u64 {
+        push_repeat_byte(mut out, 94u8, ptr_cols - 1u64)
+        out.push_byte(46u8)
+    } else {
+        push_repeat_byte(mut out, 94u8, ptr_cols)
+    }
+    out.push_str(label)
+    if !no_color {
+        out.push_str("\x1b[0m")
+    }
+    out.push_byte(10u8)
+}
+
+priv fn write_pretty_more_lines_row(mut out: std.bytes.Bytes, pad: u64, hidden: u64) {
+    out.push_str("│ ")
+    push_repeat_byte(mut out, 32u8, pad)
+    out.push_str(" │ ")
+    out.push_str(WINDOW_ELLIPSIS)
+    out.push_str(" (")
+    out.push_u64(hidden)
+    out.push_str(" more lines)\n")
+}
+
+priv fn render_line_with_caret(
+    mut out: std.bytes.Bytes,
+    secret_line: [u8],
+    line_num: u64,
+    secret_byte_in_seg: u64,
+    bytes_in_seg: u64,
+    full_secret_len: u64,
+    budget: u64,
+    pad: u64,
+    no_color: bool,
+) {
+    let (display, secret_start_col, secret_len_col, win_trunc) =
+        window_line_bytes(secret_line, secret_byte_in_seg, bytes_in_seg, budget)
+    write_pretty_row(mut out, line_num, pad, display.view_of())
+    let ptr_trunc = win_trunc || bytes_in_seg < full_secret_len
+    let label = if ptr_trunc { " (${full_secret_len} bytes)" } else { "" }
+    write_pretty_caret_row(mut out, pad, secret_start_col, secret_len_col, ptr_trunc, label, no_color)
+}
+
+priv fn render_binary_snippet(
+    mut out: std.bytes.Bytes,
+    line_in: [u8],
+    full_in: [u8],
+    val_in: [u8],
+    start_line: u64,
+    start_col_1: u64,
+    val_off_1: u64,
+    width: u64,
+    no_color: bool,
+) {
+    let line = line_in
+    let (start, length): (u64, u64) = match secret_byte_bounds(line, full_in, val_in, start_col_1, val_off_1) {
+        .Some(pair) => pair,
+        .None => {
+            line = full_in
+            match secret_byte_bounds(line, full_in, val_in, 1u64, 0u64) {
+                .Some(pair) => pair,
+                .None => {
+                    line = val_in
+                    (0u64, val_in.len)
+                },
+            }
+        },
+    }
+    let prefix = readable_context_bytes(line[0u64..start])
+    let secret = quote_to_graphic_bytes(line[start..(start + length)], false)
+    let suffix = readable_context_bytes(line[(start + length)..line.len])
+    let text = std.bytes.Bytes.with_capacity(prefix.len() + secret.len() + suffix.len())
+    text.push_bytes(prefix.view_of())
+    text.push_bytes(secret.view_of())
+    text.push_bytes(suffix.view_of())
+    let pad = line_num_width(start_line, 1u64)
+    let raw_budget = if width > pad + 5u64 { width - pad - 5u64 } else { 0u64 }
+    let budget = if raw_budget > PRETTY_MIN_COLS - 10u64 { raw_budget } else { PRETTY_MIN_COLS - 10u64 }
+    render_line_with_caret(mut out, text.view_of(), start_line, prefix.len(), secret.len(), length, budget, pad, no_color)
+}
+
+priv fn render_lines_only(mut out: std.bytes.Bytes, lines: Vec<Vec<u8>>, start_line: u64, pad: u64, budget: u64) {
+    let n = lines.len()
+    let mark: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n { mark.push(false) }
+    let head = if PRETTY_MAX_HEAD_LINES < n { PRETTY_MAX_HEAD_LINES } else { n }
+    for i in 0u64..head { mark[i] = true }
+    if n > 0u64 {
+        let tail_start = if n > PRETTY_MAX_TAIL_LINES { n - PRETTY_MAX_TAIL_LINES } else { 0u64 }
+        for i in tail_start..n { mark[i] = true }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if mark[i] {
+            let fitted = fit_to_budget_bytes(lines[i].view_of(), budget)
+            write_pretty_row(mut out, start_line + i, pad, fitted.view_of())
+            i += 1u64
+        } else {
+            let j = i
+            while j < n && !mark[j] { j += 1u64 }
+            write_pretty_more_lines_row(mut out, pad, j - i)
+            i = j
+        }
+    }
+}
+
+priv fn render_multi_line(
+    mut out: std.bytes.Bytes,
+    lines: Vec<Vec<u8>>,
+    start_line: u64,
+    seg_idx: u64,
+    secret_byte_in_seg: u64,
+    bytes_in_seg: u64,
+    full_secret_len: u64,
+    budget: u64,
+    pad: u64,
+    no_color: bool,
+) {
+    let n = lines.len()
+    let mark: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n { mark.push(false) }
+    let head = if PRETTY_MAX_HEAD_LINES < n { PRETTY_MAX_HEAD_LINES } else { n }
+    for i in 0u64..head { mark[i] = true }
+    if n > 0u64 {
+        let tail_start = if n > PRETTY_MAX_TAIL_LINES { n - PRETTY_MAX_TAIL_LINES } else { 0u64 }
+        for i in tail_start..n { mark[i] = true }
+    }
+    if seg_idx < n { mark[seg_idx] = true }
+
+    let i: u64 = 0u64
+    while i < n {
+        if mark[i] {
+            if i == seg_idx {
+                render_line_with_caret(
+                    mut out,
+                    lines[i].view_of(),
+                    start_line + i,
+                    secret_byte_in_seg,
+                    bytes_in_seg,
+                    full_secret_len,
+                    budget,
+                    pad,
+                    no_color,
+                )
+            } else {
+                let fitted = fit_to_budget_bytes(lines[i].view_of(), budget)
+                write_pretty_row(mut out, start_line + i, pad, fitted.view_of())
+            }
+            i += 1u64
+        } else {
+            let j = i
+            while j < n && !mark[j] { j += 1u64 }
+            write_pretty_more_lines_row(mut out, pad, j - i)
+            i = j
+        }
+    }
+}
+
+priv fn pretty_set_icon(status: str, no_color: bool) -> str {
+    let low = std.text.lower(status.trim())
+    let icon: str = if low == "valid" {
+        "✓"
+    } else if low == "invalid" || low == "error" {
+        "✗"
+    } else if low == "needs_validation" {
+        "?"
+    } else if low == "revoked" {
+        "!"
+    } else if low.is_empty() {
+        "-"
+    } else {
+        "?"
+    }
+    if no_color { return icon }
+    if low == "valid" { return "\x1b[38;2;0;210;106m${icon}\x1b[0m" }
+    if low == "invalid" || low == "error" { return "\x1b[38;2;136;136;136m${icon}\x1b[0m" }
+    if low == "needs_validation" { return "\x1b[38;2;96;165;250m${icon}\x1b[0m" }
+    if low == "revoked" { return "\x1b[38;2;245;212;69m${icon}\x1b[0m" }
+    "\x1b[38;2;192;192;192m${icon}\x1b[0m"
+}
+
+priv fn format_component_display_val(val: str) -> str {
+    let trimmed = val.trim()
+    let (trunc, did) = truncate_runes_str(trimmed, 40u64)
+    if did { "${trunc}..." } else { trunc }
+}
+
+priv fn write_pretty_meta(mut out: std.bytes.Bytes, f: bl_types.Finding, no_color: bool) {
+    let has_path = !f.location.path.is_empty()
+    let has_conf = !f.confidence.is_empty()
+    let has_enc = !f.encodings.is_empty()
+    if has_path || has_conf || has_enc {
+        let max_key: u64 = 4u64 // len("path")
+        if has_enc { max_key = 8u64 } // len("encoding")
+        if has_conf { max_key = 10u64 } // len("confidence")
+        out.push_str("│\n")
+        if has_path {
+            push_dot_leader(mut out, "path", escape_inline_text(f.location.path), max_key)
+        }
+        if has_conf {
+            push_dot_leader(mut out, "confidence", escape_inline_text(std.text.upper(f.confidence)), max_key)
+        }
+        if has_enc {
+            push_dot_leader(mut out, "encoding", escape_inline_text(std.text.join(f.encodings, ", ")), max_key)
+        }
+    }
+
+    let visible_attrs = filter_report_attributes(f.attributes)
+    let res_attr = visible_attrs.lookup(bl_types.ATTR_RESOURCE) ?? ""
+    let url_attr = visible_attrs.lookup(bl_types.ATTR_URL) ?? ""
+    if res_attr.starts_with("git.") && url_attr.is_empty() {
+        visible_attrs.insert(bl_types.ATTR_URL.clone(), "local only")
+    }
+    if !visible_attrs.is_empty() {
+        if !has_path && !has_conf && !has_enc {
+            out.push_str("│\n")
+        }
+        out.push_str("│ attributes:\n")
+        let keys: Vec<str> = Vec.with_capacity(visible_attrs.len())
+        let attr_max_k: u64 = 0u64
+        for k in visible_attrs.keys_view() {
+            let ek = escape_inline_text(k)
+            if ek.len() > attr_max_k {
+                attr_max_k = ek.len()
+            }
+            keys.push(k.clone())
+        }
+        keys.sort()
+        for k in keys {
+            let v = visible_attrs.lookup(k) ?? ""
+            push_dot_leader(mut out, escape_inline_text(k), escape_inline_text(v), attr_max_k)
+        }
+    }
+
+    if !f.analysis.is_zero() {
+        out.push_str("│ analysis:\n")
+        let kv = bl_analyze.format_analysis_display_kv(f.analysis, no_color)
+        let an_max_k: u64 = 0u64
+        for i in 0u64..kv.len() {
+            let (k, v) = kv[i]
+            if !v.is_empty() && k.len() > an_max_k { an_max_k = k.len() }
+        }
+        for i in 0u64..kv.len() {
+            let (k, v) = kv[i]
+            if v.is_empty() { continue }
+            push_dot_leader(mut out, k, v, an_max_k)
+        }
+    }
+
+    if f.component_sets_truncated {
+        out.push_str("│ components: combination limit reached; additional combinations omitted\n")
+    }
+    if !f.component_sets.is_empty() {
+        let has_valid: bool = for si in 0u64..f.component_sets.len() {
+            if f.component_sets[si].analysis.status == bl_types.STATUS_VALID { break true }
+        } else { false }
+
+        // Stable order: valid sets first, then non-valid sets.
+        let ordered_idx: Vec<u64> = Vec.with_capacity(f.component_sets.len())
+        let invalid_count: u64 = 0u64
+        for si in 0u64..f.component_sets.len() {
+            if f.component_sets[si].analysis.status == bl_types.STATUS_VALID {
+                ordered_idx.push(si)
+            }
+        }
+        for si in 0u64..f.component_sets.len() {
+            if f.component_sets[si].analysis.status != bl_types.STATUS_VALID {
+                if has_valid {
+                    invalid_count += 1u64
+                } else {
+                    ordered_idx.push(si)
+                }
+            }
+        }
+
+        let comp_max_k: u64 = 0u64
+        for oi in 0u64..ordered_idx.len() {
+            let set = f.component_sets[ordered_idx[oi]]
+            for ci in 0u64..set.components.len() {
+                let comp = set.components[ci]
+                let klen = comp.rule_id.len() + 1u64 + u64_digits(comp.location.start_line)
+                if klen > comp_max_k { comp_max_k = klen }
+            }
+        }
+
+        out.push_str("│ components:\n")
+        for oi in 0u64..ordered_idx.len() {
+            let set = f.component_sets[ordered_idx[oi]]
+            let icon = pretty_set_icon(set.analysis.status, no_color)
+            for j in 0u64..set.components.len() {
+                let comp = set.components[j]
+                let key = "${comp.rule_id}:${comp.location.start_line}"
+                let dots = if comp_max_k + 6u64 > key.len() { comp_max_k + 6u64 - key.len() } else { 6u64 }
+                let val = format_component_display_val(comp.match_info.value)
+                if j == 0u64 {
+                    out.push_str("│   ${icon}  ${key} ")
+                } else {
+                    out.push_str("│      ${key} ")
+                }
+                push_repeat_byte(mut out, 46u8, dots)
+                out.push_str(" ${val}\n")
+            }
+        }
+        if invalid_count > 0u64 {
+            let suffix = if invalid_count > 1u64 { "s" } else { "" }
+            let summary = "+ ${invalid_count} invalid set${suffix}"
+            if no_color {
+                out.push_str("│   ${summary}\n")
+            } else {
+                out.push_str("│   \x1b[38;2;136;136;136m${summary}\x1b[0m\n")
+            }
+        }
+    }
+}
+
+/// Formats one finding for human-readable terminal display with an explicit column width
+/// (`0` defaults to 100; values `< 60` clamp to 60), matching Go `report.WritePretty`.
+pub fn format_pretty_finding_into(
+    mut out: std.bytes.Bytes,
+    f: bl_types.Finding,
+    no_color: bool,
+    width_in: u64,
+) {
+    let eff_w = if width_in == 0u64 {
+        PRETTY_DEFAULT_COLS
+    } else if width_in < PRETTY_MIN_COLS {
+        PRETTY_MIN_COLS
+    } else {
+        width_in
+    }
+
+    if f.match_info.full.trim().starts_with("file detected:") {
+        write_pretty_header(mut out, f.rule_id)
+        write_pretty_meta(mut out, f, no_color)
+        out.push_str("└○\n\n\n")
+        return
+    }
+
+    let start_col = f.location.start_column
+    let lco = f.match_info.line_column_offset
+    if lco > 0u64 && start_col > lco {
+        start_col -= lco
+    }
+    let val_off = f.match_info.value_offset
+    let decoded = !f.encodings.is_empty()
+    let work_line_raw: Vec<u8> = if decoded {
+        start_col = 1u64
+        val_off = 0u64
+        if !f.match_info.full.is_empty() {
+            let b: [u8] = f.match_info.full
+            b.to_vec()
+        } else {
+            let b: [u8] = f.match_info.value
+            b.to_vec()
+        }
+    } else {
+        let b: [u8] = f.match_info.line
+        b.to_vec()
+    }
+    let work_full_raw: [u8] = f.match_info.full
+    let work_val_raw: [u8] = f.match_info.value
+
+    if !f.match_info.value.is_empty() && (decoded || has_binary_bytes(work_line_raw.view_of())) {
+        write_pretty_header(mut out, f.rule_id)
+        render_binary_snippet(
+            mut out,
+            work_line_raw.view_of(),
+            work_full_raw,
+            work_val_raw,
+            f.location.start_line,
+            start_col,
+            val_off,
+            eff_w,
+            no_color,
+        )
+        write_pretty_meta(mut out, f, no_color)
+        out.push_str("└○\n\n\n")
+        return
+    }
+
+    // normalizeSnippet: strip trailing \r\n, strip leading \r\n (rebasing hints), escapeSnippet
+    let line_tr = trim_right_crlf(work_line_raw.view_of())
+    let full_tr = trim_right_crlf(work_full_raw)
+    let val_tr = trim_right_crlf(work_val_raw)
+    let lead_n: u64 = 0u64
+    while lead_n < line_tr.len && (line_tr[lead_n] == 10u8 || line_tr[lead_n] == 13u8) {
+        lead_n += 1u64
+    }
+    let line_stripped = line_tr[lead_n..line_tr.len]
+    if lead_n > 0u64 {
+        start_col = if start_col > lead_n { start_col - lead_n } else { 0u64 }
+        val_off = if val_off > lead_n { val_off - lead_n } else { 0u64 }
+    }
+    if start_col > 0u64 {
+        let p_end = if start_col - 1u64 < line_stripped.len { start_col - 1u64 } else { line_stripped.len }
+        start_col = escape_snippet_bytes(line_stripped[0u64..p_end]).len() + 1u64
+    }
+    if val_off > 0u64 {
+        let p_end = if val_off - 1u64 < line_stripped.len { val_off - 1u64 } else { line_stripped.len }
+        val_off = escape_snippet_bytes(line_stripped[0u64..p_end]).len() + 1u64
+    }
+    let esc_line = escape_snippet_bytes(line_stripped)
+    let esc_full = escape_snippet_bytes(full_tr)
+    let esc_val = escape_snippet_bytes(val_tr)
+
+    write_pretty_header(mut out, f.rule_id)
+
+    let raw_lines = split_lines_bytes(esc_line.view_of())
+    let pad = line_num_width(f.location.start_line, raw_lines.len())
+    let gutter_cols = pad + 5u64
+    let raw_budget = if eff_w > gutter_cols { eff_w - gutter_cols } else { 0u64 }
+    let budget = if raw_budget > PRETTY_MIN_COLS - 10u64 { raw_budget } else { PRETTY_MIN_COLS - 10u64 }
+
+    let lines: Vec<Vec<u8>> = Vec.with_capacity(raw_lines.len())
+    let mappings: Vec<Vec<u64>> = Vec.with_capacity(raw_lines.len())
+    for i in 0u64..raw_lines.len() {
+        let (exp, mp) = expand_tabs_for_body(raw_lines[i].view_of(), gutter_cols)
+        lines.push(move exp)
+        mappings.push(move mp)
+    }
+
+    match secret_byte_bounds(esc_line.view_of(), esc_full.view_of(), esc_val.view_of(), start_col, val_off) {
+        .None => {
+            if f.match_info.value.is_empty() {
+                render_lines_only(mut out, lines, f.location.start_line, pad, budget)
+            } else {
+                let q = quote_to_graphic_bytes(work_val_raw, true)
+                let val_budget = if eff_w > 9u64 { eff_w - 9u64 } else { 10u64 }
+                let fitted = fit_to_budget_bytes(q.view_of(), val_budget)
+                out.push_str("│ value: ")
+                out.push_bytes(fitted.view_of())
+                out.push_byte(10u8)
+                out.push_str("│ source: line ")
+                out.push_u64(f.location.start_line)
+                out.push_str(", column ")
+                out.push_u64(f.location.start_column)
+                out.push_byte(10u8)
+            }
+            write_pretty_meta(mut out, f, no_color)
+            out.push_str("└○\n\n\n")
+            return
+        },
+        .Some((start_byte, len_byte)) => {
+            let (seg_idx_raw, secret_byte_in_seg_raw) = segment_for_secret(esc_line.view_of(), start_byte)
+            let seg_idx = if seg_idx_raw < lines.len() { seg_idx_raw } else { lines.len() - 1u64 }
+            let mp = mappings[seg_idx].view_of()
+            let mp_idx = if secret_byte_in_seg_raw < mp.len { secret_byte_in_seg_raw } else { mp.len - 1u64 }
+            let secret_byte_in_seg = mp[mp_idx]
+            let seg_raw_len = raw_lines[seg_idx].len()
+            let seg_avail = if seg_raw_len > secret_byte_in_seg_raw { seg_raw_len - secret_byte_in_seg_raw } else { 0u64 }
+            let raw_bytes_in_seg = if len_byte < seg_avail { len_byte } else { seg_avail }
+            let mp_end_idx = if secret_byte_in_seg_raw + raw_bytes_in_seg < mp.len {
+                secret_byte_in_seg_raw + raw_bytes_in_seg
+            } else {
+                mp.len - 1u64
+            }
+            let bytes_in_seg = mp[mp_end_idx] - secret_byte_in_seg
+
+            if lines.len() == 1u64 {
+                render_line_with_caret(
+                    mut out,
+                    lines[seg_idx].view_of(),
+                    f.location.start_line,
+                    secret_byte_in_seg,
+                    bytes_in_seg,
+                    len_byte,
+                    budget,
+                    pad,
+                    no_color,
+                )
+            } else {
+                render_multi_line(
+                    mut out,
+                    lines,
+                    f.location.start_line,
+                    seg_idx,
+                    secret_byte_in_seg,
+                    bytes_in_seg,
+                    len_byte,
+                    budget,
+                    pad,
+                    no_color,
+                )
+            }
+        },
+    }
+
+    write_pretty_meta(mut out, f, no_color)
+    out.push_str("└○\n\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Config TOML Renderer (for `config show`)
+// ---------------------------------------------------------------------------
+
+priv fn push_toml_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+priv fn push_toml_str_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    if value.is_empty() { return }
+    out.push_str(key)
+    out.push_str(" = ")
+    push_toml_escaped_str(mut out, value)
+    out.push_byte(10u8)
+}
+
+priv fn push_toml_str_list_field(mut out: std.bytes.Bytes, key: str, values: Vec<str>) {
+    if values.is_empty() { return }
+    out.push_str(key)
+    out.push_str(" = [")
+    for i in 0u64..values.len() {
+        if i > 0u64 { out.push_str(", ") }
+        push_toml_escaped_str(mut out, values[i])
+    }
+    out.push_str("]\n")
+}
+
+pub fn format_config_toml(cfg: bl_types.Config) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    push_toml_str_field(mut out, "title", cfg.title)
+    push_toml_str_field(mut out, "description", cfg.description)
+    push_toml_str_field(mut out, "minVersion", cfg.min_version)
+    push_toml_str_field(mut out, "prefilter", cfg.prefilter_expr)
+    push_toml_str_field(mut out, "filter", cfg.filter_expr)
+
+    for rule in cfg.rules {
+        if !out.is_empty() {
+            out.push_byte(10u8)
+        }
+        out.push_str("[[rules]]\n")
+        push_toml_str_field(mut out, "id", rule.id)
+        push_toml_str_field(mut out, "description", rule.description)
+        push_toml_str_field(mut out, "path", rule.path)
+        push_toml_str_field(mut out, "regex", rule.regex)
+        if rule.value_group > 0u64 {
+            out.push_str("valueGroup = ")
+            out.push_u64(rule.value_group)
+            out.push_byte(10u8)
+        }
+        push_toml_str_list_field(mut out, "keywords", rule.keywords)
+        push_toml_str_list_field(mut out, "tags", rule.tags)
+        if rule.specificity != 0i64 {
+            out.push_str("specificity = ")
+            out.push_i64(rule.specificity)
+            out.push_byte(10u8)
+        }
+        push_toml_str_field(mut out, "confidence", rule.confidence)
+        push_toml_str_field(mut out, "validate", rule.validate_expr)
+        push_toml_str_field(mut out, "analyze", rule.analyze_expr)
+        push_toml_str_field(mut out, "revoke", rule.revoke_expr)
+        if rule.skip_report {
+            out.push_str("skipReport = true\n")
+        }
+        push_toml_str_field(mut out, "filter", rule.filter_expr)
+        if !rule.components.is_empty() {
+            out.push_str("components = [\n")
+            for comp in rule.components {
+                out.push_str("  { id = ")
+                push_toml_escaped_str(mut out, comp.rule_id)
+                if comp.optional {
+                    out.push_str(", optional = true")
+                }
+                if !comp.within.is_empty() {
+                    out.push_str(", within = ")
+                    push_toml_escaped_str(mut out, comp.within)
+                }
+                out.push_str(" },\n")
+            }
+            out.push_str("]\n")
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

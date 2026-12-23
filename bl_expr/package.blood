@@ -1,0 +1,11 @@
+Package {
+    name: "bl_expr"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "bl_types" }
+        Dep { name: "bl_assets" }
+        Dep { name: "bl_aho" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

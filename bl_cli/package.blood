@@ -1,0 +1,21 @@
+Package {
+    name: "bloodleaks"
+    version: "0.1.0"
+    entry: "bloodleaks.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler, .Net, .Random, .Process]
+    deps: [
+        Dep { name: "bl_assets" }
+        Dep { name: "bl_types" }
+        Dep { name: "bl_aho" }
+        Dep { name: "bl_codec" }
+        Dep { name: "bl_expr" }
+        Dep { name: "bl_config" }
+        Dep { name: "bl_archive" }
+        Dep { name: "bl_scan" }
+        Dep { name: "bl_redact" }
+        Dep { name: "bl_analyze", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bl_git", caps: [.Fs, .Env, .Scheduler] }
+        Dep { name: "bl_container", caps: [.Fs, .Env, .Scheduler] }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

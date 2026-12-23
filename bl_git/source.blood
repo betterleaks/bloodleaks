@@ -1,0 +1,2278 @@
+namespace bl_git
+
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 67_108_864u64
+pub const MAX_BLOB_BYTES_LIMIT: u64 = 4_294_967_296u64
+
+priv const MAX_GIT_WORKERS: u64 = 16u64
+priv const COMMIT_CHANNEL_CAP: u64 = 256u64
+priv const PATCH_CACHE_SHARDS: u64 = 8u64
+priv const PATCH_CACHE_SHARD_BUDGET: u64 = 524_288u64     // 512 KiB * 8 = 4 MiB total
+priv const PATCH_CACHE_MAX_ENTRY: u64 = 262_144u64        // 256 KiB
+priv const PATCH_CACHE_OVERHEAD: u64 = 384u64
+priv const LRU_NIL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const MAX_TAG_CHAIN_DEPTH: u64 = 32u64
+
+@derive(std.Eq, std.Show)
+pub struct GitError {
+    pub msg: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct GitResources {
+    pub history: bool = true,
+    pub merges: bool = false,
+    pub objects: bool = false,
+    pub unreachable_objects: bool = false,
+    pub commit_messages: bool = false,
+    pub notes: bool = false,
+    pub tag_messages: bool = false,
+    pub reflogs: bool = false,
+}
+
+pub fn GitResources.default() -> GitResources {
+    GitResources {
+        history: true,
+        merges: false,
+        objects: false,
+        unreachable_objects: false,
+        commit_messages: false,
+        notes: false,
+        tag_messages: false,
+        reflogs: false,
+    }
+}
+
+pub fn GitResources.is_empty(r: GitResources) -> bool {
+    !r.history
+        && !r.merges
+        && !r.objects
+        && !r.unreachable_objects
+        && !r.commit_messages
+        && !r.notes
+        && !r.tag_messages
+        && !r.reflogs
+}
+
+priv fn apply_resource_selector(mut r: GitResources, raw_name: str, val: bool) fails { GitError } {
+    let name = std.text.lower(raw_name.trim())
+    if name == "history" {
+        r.history = val
+    } else if name == "merges" {
+        r.merges = val
+    } else if name == "objects" {
+        r.objects = val
+    } else if name == "unreachable-objects" {
+        r.unreachable_objects = val
+    } else if name == "commit-messages" {
+        r.commit_messages = val
+    } else if name == "notes" {
+        r.notes = val
+    } else if name == "tag-messages" {
+        r.tag_messages = val
+    } else if name == "reflogs" {
+        r.reflogs = val
+    } else {
+        fail GitError { msg: "unknown git resource selector \"$raw_name\"" }
+    }
+}
+
+/// Resolves `--include` and `--exclude` resource selectors matching Go `sources/git_resources.go`.
+pub fn parse_git_resources(
+    include: Vec<str>,
+    exclude: Vec<str>,
+    has_commit_list: bool,
+) -> GitResources fails { GitError } {
+    let inc_seen: Set<str> = Set.new()
+    let exc_seen: Set<str> = Set.new()
+    let res = GitResources.default()
+
+    for raw in include {
+        let norm = std.text.lower(raw.trim())
+        apply_resource_selector(mut res, raw, true)?
+        inc_seen.insert(move norm)
+    }
+    for raw in exclude {
+        let norm = std.text.lower(raw.trim())
+        if inc_seen.contains(norm) {
+            fail GitError { msg: "git resource \"$raw\" cannot be both included and excluded" }
+        }
+        apply_resource_selector(mut res, raw, false)?
+        exc_seen.insert(move norm)
+    }
+    let _ = exc_seen
+
+    if res.merges && !res.history {
+        fail GitError { msg: "including merges requires history" }
+    }
+    if res.is_empty() {
+        fail GitError { msg: "no git resources selected" }
+    }
+    if has_commit_list && res.reflogs {
+        fail GitError { msg: "--commit-list-file cannot be combined with reflogs" }
+    }
+    res
+}
+
+pub struct GitScanOptions {
+    pub revision: str = "",
+    pub commits: Option<Vec<str>> = .None,
+    pub max_commits: u64 = 0u64,
+    pub since_unix: Option<i64> = .None,
+    pub until_unix: Option<i64> = .None,
+    pub author_pattern: str = "",
+    pub committer_pattern: str = "",
+    pub platform: str = "",
+    pub allow_external_objects: bool = false,
+    pub max_blob_bytes: u64 = DEFAULT_MAX_BLOB_BYTES,
+    pub max_archive_depth: u64 = bl_types.DEFAULT_ARCHIVE_DEPTH,
+    pub resources: GitResources = GitResources.default(),
+    pub prefilter_expr: str = "",
+    pub jobs: u64 = 0u64,
+    pub log_level: u64 = 2u64,
+}
+
+pub fn GitScanOptions.default() -> GitScanOptions {
+    GitScanOptions {
+        revision: "",
+        commits: .None,
+        max_commits: 0u64,
+        since_unix: .None,
+        until_unix: .None,
+        author_pattern: "",
+        committer_pattern: "",
+        platform: "",
+        allow_external_objects: false,
+        max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
+        max_archive_depth: bl_types.DEFAULT_ARCHIVE_DEPTH,
+        resources: GitResources.default(),
+        prefilter_expr: "",
+        jobs: 0u64,
+        log_level: 2u64,
+    }
+}
+
+pub struct GitScanResult {
+    pub findings: Vec<bl_types.Finding>,
+    pub bytes_scanned: u64,
+    pub commits_scanned: u64,
+    pub skipped_content: u64,
+    pub partial_clone: bool,
+    pub shallow: bool,
+    pub errors: Vec<str>,
+}
+
+// ---------------------------------------------------------------------------
+// Git Source Prefilter (compiles once, evaluates with commit/resource attrs)
+// ---------------------------------------------------------------------------
+
+pub struct GitPrefilter {
+    priv expr: Option<bl_expr.CompiledExpr>,
+}
+
+pub fn GitPrefilter.compile(expr_source: str) -> GitPrefilter fails { GitError } {
+    if expr_source.trim().is_empty() {
+        return GitPrefilter { expr: .None }
+    }
+    match (try bl_expr.compile_prefilter(expr_source)) {
+        .Ok(compiled) => GitPrefilter { expr: .Some(move compiled) },
+        .Err(err) => fail GitError { msg: "invalid prefilter expression: ${err.msg}" },
+    }
+}
+
+pub fn GitPrefilter.should_skip(
+    pf: GitPrefilter,
+    path: str,
+    attributes: Map<str, str>,
+    mut scratch: regex.Scratch,
+) -> bool {
+    match pf.expr {
+        .Some(compiled) => compiled.eval_prefilter(path, attributes, mut scratch),
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream Boundary Chunking (matches Go sources/internal/stream & fs_source.blood)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_chunk_boundary_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn git_next_chunk_end(data: [u8], pos: u64, buf_size: u64, max_peek: u64) -> u64 {
+    let n = data.len
+    if pos >= n {
+        return n
+    }
+    let rem = n - pos
+    let initial_len = if rem < buf_size { rem } else { buf_size }
+    let chunk_end = pos + initial_len
+    if chunk_end >= n || initial_len == 0u64 {
+        return chunk_end
+    }
+
+    let last_char = data[chunk_end - 1u64]
+    if is_chunk_boundary_ws(last_char) {
+        let nl_count: u64 = 0u64
+        let i = chunk_end
+        while i > pos {
+            i -= 1u64
+            let c = data[i]
+            if c == 10u8 {
+                nl_count += 1u64
+                if nl_count >= 2u64 {
+                    return chunk_end
+                }
+            } else if !is_chunk_boundary_ws(c) {
+                break
+            }
+        }
+    }
+
+    if max_peek == 0u64 {
+        return chunk_end
+    }
+
+    let peek_limit = if n - chunk_end < max_peek { n } else { chunk_end + max_peek }
+    let nl_count: u64 = if last_char == 10u8 { 1u64 } else { 0u64 }
+    let cur = chunk_end
+    while cur < peek_limit {
+        if nl_count == 0u64 {
+            let next_nl = std.bytes.find_byte(data, cur, peek_limit, 10u8)
+            if next_nl >= peek_limit {
+                return peek_limit
+            }
+            cur = next_nl + 1u64
+            nl_count = 1u64
+            continue
+        }
+        let b = data[cur]
+        cur += 1u64
+        if b == 10u8 {
+            return cur
+        }
+        if !is_chunk_boundary_ws(b) {
+            nl_count = 0u64
+        }
+    }
+    peek_limit
+}
+
+priv fn git_advance_chunk_cursor(chunk: [u8], mut next_line: u64, mut next_col_off: u64) {
+    let lines = std.bytes.count_byte(chunk, 10u8)
+    if lines > 0u64 {
+        next_line += lines
+        match std.bytes.rfind_byte(chunk, 10u8) {
+            .Some(last_nl) => {
+                next_col_off = chunk.len - last_nl - 1u64
+            },
+            .None => {
+                next_col_off += chunk.len
+            },
+        }
+    } else {
+        next_col_off += chunk.len
+    }
+}
+
+priv fn map_set_move(mut m: Map<str, str>, k: str, move v: str) {
+    m.insert(k.clone(), move v)
+}
+
+priv fn map_set_copy(mut m: Map<str, str>, k: str, v: str) {
+    m.insert(k.clone(), v.clone())
+}
+
+priv fn scan_chunked_bytes_with_attrs(
+    data: [u8],
+    path: str,
+    mut attrs: Map<str, str>,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    finding_sink: bl_types.FindingSink,
+    mut ws: bl_scan.WorkerScratch,
+    mut local_bytes: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) {
+    let n = data.len
+    if n == 0u64 {
+        return
+    }
+    let pos: u64 = 0u64
+    let next_line: u64 = 1u64
+    let next_col_off: u64 = 0u64
+    let is_first = true
+    while pos < n {
+        let end = git_next_chunk_end(
+            data,
+            pos,
+            bl_types.CHUNK_BUFFER_SIZE,
+            bl_types.CHUNK_MAX_PEEK_SIZE,
+        )
+        let chunk = data[pos..end]
+        let chunk_line = next_line
+        let chunk_col_off = next_col_off
+        let chunk_first = is_first
+        if end < n {
+            git_advance_chunk_cursor(chunk, mut next_line, mut next_col_off)
+        }
+        is_first = false
+
+        map_set_copy(
+            mut attrs,
+            bl_types.ATTR_FS_FIRST_FRAGMENT,
+            if chunk_first { "true" } else { "false" },
+        )
+        local_bytes += chunk.len
+        let found = std.sync.Shared.with(shared_scanner, { s =>
+            s.scan_bytes_with_attrs(
+                chunk,
+                path,
+                chunk_line,
+                chunk_col_off,
+                chunk_first,
+                attrs,
+                mut ws,
+            )
+        })
+        for f in move found {
+            finding_sink.emit_or_push(move f, mut local_findings)
+        }
+        pos = end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared 4 MiB 8-Shard Exact-LRU PatchCache (matches sources/gogit/cache.go)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Hash)
+priv struct PatchKey {
+    from_hash: bl_git_core.Hash,
+    to_hash: bl_git_core.Hash,
+}
+
+priv fn patch_key_copy(k: PatchKey) -> PatchKey {
+    PatchKey { from_hash: k.from_hash, to_hash: k.to_hash }
+}
+
+priv struct CachedAddition {
+    raw: Vec<u8>,
+    line: u64,
+}
+
+priv linear struct PatchEntry {
+    key: PatchKey,
+    additions: std.sync.Shared<Vec<CachedAddition>>,
+    cost: u64,
+}
+
+priv linear struct PatchCacheShard {
+    index: Map<PatchKey, u64>,
+    slots: Vec<PatchEntry>,
+    prev: Vec<u64>,
+    next: Vec<u64>,
+    head: u64,
+    tail: u64,
+    bytes: u64,
+    max_bytes: u64,
+}
+
+priv linear struct PatchCache {
+    shards: std.sync.Shared<Vec<std.sync.Shared<std.sync.Mutex<PatchCacheShard>>>>,
+}
+
+priv fn drop_patch_shard(move sh: PatchCacheShard) {
+    let PatchCacheShard {
+        index: _,
+        slots,
+        prev: _,
+        next: _,
+        head: _,
+        tail: _,
+        bytes: _,
+        max_bytes: _,
+    } = move sh
+    slots.drain_with({ move e =>
+        let PatchEntry { key: _, additions, cost: _ } = move e
+        std.sync.Shared.release(move additions)
+    })
+}
+
+priv fn patch_cache_new() -> PatchCache {
+    let shards: Vec<std.sync.Shared<std.sync.Mutex<PatchCacheShard>>> =
+        Vec.with_capacity(PATCH_CACHE_SHARDS)
+    for _ in 0u64..PATCH_CACHE_SHARDS {
+        let sh = PatchCacheShard {
+            index: Map.new<PatchKey, u64>(),
+            slots: Vec.new<PatchEntry>(),
+            prev: Vec.new<u64>(),
+            next: Vec.new<u64>(),
+            head: LRU_NIL,
+            tail: LRU_NIL,
+            bytes: 0u64,
+            max_bytes: PATCH_CACHE_SHARD_BUDGET,
+        }
+        shards.push(std.sync.Shared.new_mutex(move sh))
+    }
+    PatchCache { shards: std.sync.Shared.new(move shards) }
+}
+
+priv fn patch_cache_release(move pc: PatchCache) {
+    let PatchCache { shards } = move pc
+    std.sync.Shared.release_with(move shards, { move vec =>
+        vec.drain_with({ move sh =>
+            std.sync.Shared.release_mutex_with(move sh, { move inner =>
+                drop_patch_shard(move inner)
+            })
+        })
+    })
+}
+
+priv fn patch_shard_unlink(mut sh: PatchCacheShard, idx: u64) {
+    let p = sh.prev[idx]
+    let nx = sh.next[idx]
+    if p != LRU_NIL {
+        sh.next[p] = nx
+    } else {
+        sh.head = nx
+    }
+    if nx != LRU_NIL {
+        sh.prev[nx] = p
+    } else {
+        sh.tail = p
+    }
+    sh.prev[idx] = LRU_NIL
+    sh.next[idx] = LRU_NIL
+}
+
+priv fn patch_shard_push_front(mut sh: PatchCacheShard, idx: u64) {
+    let old_head = sh.head
+    sh.prev[idx] = LRU_NIL
+    sh.next[idx] = old_head
+    if old_head != LRU_NIL {
+        sh.prev[old_head] = idx
+    } else {
+        sh.tail = idx
+    }
+    sh.head = idx
+}
+
+priv fn patch_shard_evict_tail(mut sh: PatchCacheShard) {
+    let victim = sh.tail
+    if victim == LRU_NIL || sh.slots.is_empty() {
+        return
+    }
+    patch_shard_unlink(mut sh, victim)
+
+    let last = sh.slots.len() - 1u64
+    let evicted_res: Result<PatchEntry, std.NotFound> = try sh.slots.swap_remove(victim)
+    match move evicted_res {
+        .Ok(evicted) => {
+            let PatchEntry { key: ev_key, additions: ev_adds, cost: ev_cost } = move evicted
+            let _ = sh.index.remove(ev_key)
+            sh.bytes -= ev_cost
+            std.sync.Shared.release(move ev_adds)
+        },
+        .Err(_) => return,
+    }
+
+    if victim < last {
+        let moved_prev = sh.prev[last]
+        let moved_next = sh.next[last]
+        sh.prev[victim] = moved_prev
+        sh.next[victim] = moved_next
+        sh.prev.truncate(last)
+        sh.next.truncate(last)
+
+        let moved_key = patch_key_copy(sh.slots[victim].key)
+        sh.index.insert(move moved_key, victim)
+        if moved_prev != LRU_NIL {
+            sh.next[moved_prev] = victim
+        } else {
+            sh.head = victim
+        }
+        if moved_next != LRU_NIL {
+            sh.prev[moved_next] = victim
+        } else {
+            sh.tail = victim
+        }
+    } else {
+        sh.prev.truncate(last)
+        sh.next.truncate(last)
+    }
+}
+
+@inline
+priv fn patch_shard_idx(key: PatchKey) -> u64 {
+    ((key.from_hash.bytes[0] ^ key.to_hash.bytes[0]) & 7u8).to_u64()
+}
+
+priv fn patch_shard_get(
+    shard: std.sync.Shared<std.sync.Mutex<PatchCacheShard>>,
+    key: PatchKey,
+) -> Option<std.sync.Shared<Vec<CachedAddition>>> {
+    std.sync.Shared.with_mutex(shard, { mut sh =>
+        match sh.index.lookup(key) {
+            .Some(pos) => {
+                if sh.head != pos {
+                    patch_shard_unlink(mut sh, pos)
+                    patch_shard_push_front(mut sh, pos)
+                }
+                .Some(std.sync.Shared.share(sh.slots[pos].additions))
+            },
+            .None => .None,
+        }
+    })
+}
+
+priv fn patch_cache_get(
+    pc: PatchCache,
+    from_hash: bl_git_core.Hash,
+    to_hash: bl_git_core.Hash,
+) -> Option<std.sync.Shared<Vec<CachedAddition>>> {
+    let key = PatchKey { from_hash: from_hash, to_hash: to_hash }
+    let sidx = patch_shard_idx(key)
+    std.sync.Shared.with(pc.shards, { shards =>
+        patch_shard_get(shards[sidx], key)
+    })
+}
+
+priv fn patch_cache_put(
+    pc: PatchCache,
+    from_hash: bl_git_core.Hash,
+    to_hash: bl_git_core.Hash,
+    move additions: Vec<CachedAddition>,
+    cost: u64,
+) {
+    if cost > PATCH_CACHE_MAX_ENTRY || cost > PATCH_CACHE_SHARD_BUDGET {
+        return
+    }
+    let key = PatchKey { from_hash: from_hash, to_hash: to_hash }
+    let sidx = patch_shard_idx(key)
+    let shared_adds = std.sync.Shared.new(move additions)
+    let shard = std.sync.Shared.with(pc.shards, { shards =>
+        std.sync.Shared.share(shards[sidx])
+    })
+    std.sync.Shared.with_mutex(shard, { mut sh =>
+        if sh.index.contains(key) {
+            std.sync.Shared.release(move shared_adds)
+            return
+        }
+        while sh.bytes + cost > sh.max_bytes && !sh.slots.is_empty() {
+            patch_shard_evict_tail(mut sh)
+        }
+        if sh.bytes + cost > sh.max_bytes {
+            std.sync.Shared.release(move shared_adds)
+            return
+        }
+        let pos = sh.slots.len()
+        sh.slots.push(PatchEntry {
+            key: patch_key_copy(key),
+            additions: move shared_adds,
+            cost: cost,
+        })
+        sh.prev.push(LRU_NIL)
+        sh.next.push(LRU_NIL)
+        sh.index.insert(move key, pos)
+        patch_shard_push_front(mut sh, pos)
+        sh.bytes += cost
+    })
+    std.sync.Shared.release_mutex_with(move shard, { move inner =>
+        drop_patch_shard(move inner)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Attribute Builders & Archive Delegation
+// ---------------------------------------------------------------------------
+
+priv fn build_commit_attrs(
+    c: bl_git_core.Commit,
+    remote: bl_git_core.RemoteInfo,
+    include_remote: bool,
+) -> Map<str, str> {
+    let attrs: Map<str, str> = Map.new()
+    map_set_move(mut attrs, bl_types.ATTR_GIT_SHA, bl_git_core.Hash.to_hex(c.hash))
+    map_set_copy(mut attrs, bl_types.ATTR_GIT_AUTHOR_NAME, c.author.name)
+    map_set_copy(mut attrs, bl_types.ATTR_GIT_AUTHOR_EMAIL, c.author.email)
+    map_set_move(mut attrs, bl_types.ATTR_GIT_DATE, bl_git_core.format_utc_rfc3339(c.author.when_unix))
+    map_set_copy(mut attrs, bl_types.ATTR_GIT_MESSAGE, c.message)
+    map_set_copy(mut attrs, bl_types.ATTR_GIT_COMMITTER_NAME, c.committer.name)
+    map_set_copy(mut attrs, bl_types.ATTR_GIT_COMMITTER_EMAIL, c.committer.email)
+    map_set_move(
+        mut attrs,
+        bl_types.ATTR_GIT_COMMITTER_DATE,
+        bl_git_core.format_utc_rfc3339(c.committer.when_unix),
+    )
+    if include_remote && !remote.url.is_empty() {
+        map_set_copy(mut attrs, bl_types.ATTR_GIT_REMOTE_URL, remote.url)
+        map_set_copy(mut attrs, bl_types.ATTR_GIT_PLATFORM, remote.platform)
+    }
+    attrs
+}
+
+priv fn scan_archive_bytes_with_attrs(
+    data: [u8],
+    outer_path: str,
+    outer_attrs: Map<str, str>,
+    max_archive_depth: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    finding_sink: bl_types.FindingSink,
+    mut ws: bl_scan.WorkerScratch,
+    mut pf_scratch: regex.Scratch,
+    mut local_bytes: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) -> bool {
+    if max_archive_depth == 0u64 || data.len == 0u64 {
+        return false
+    }
+    let head_len = if data.len < 512u64 { data.len } else { 512u64 }
+    let kind = bl_archive.probe_magic(data[0u64..head_len], outer_path, false)
+    if kind is bl_archive.ProbeKind.None {
+        return false
+    }
+    let pf_attrs = outer_attrs.clone()
+    let scan_attrs = outer_attrs.clone()
+    bl_archive.extract_recursive(
+        data,
+        outer_path,
+        0u64,
+        max_archive_depth,
+        false,
+        { inner_path =>
+            map_set_copy(mut pf_attrs, bl_types.ATTR_PATH, inner_path)
+            std.sync.Shared.with(shared_pf, { pf =>
+                pf.should_skip(inner_path, pf_attrs, mut pf_scratch)
+            })
+        },
+        { inner_path, inner_bytes =>
+            map_set_copy(mut scan_attrs, bl_types.ATTR_PATH, inner_path)
+            scan_chunked_bytes_with_attrs(
+                inner_bytes.view_of(),
+                inner_path,
+                mut scan_attrs,
+                shared_scanner,
+                finding_sink,
+                mut ws,
+                mut local_bytes,
+                mut local_findings,
+            )
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Per-Change Content Diffing & Scanning (matches sources/gogit/content.go)
+// ---------------------------------------------------------------------------
+
+priv fn scan_whole_patch_bytes(
+    data: [u8],
+    path: str,
+    attrs: Map<str, str>,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    finding_sink: bl_types.FindingSink,
+    mut ws: bl_scan.WorkerScratch,
+    mut local_bytes: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) {
+    local_bytes += data.len
+    let found = std.sync.Shared.with(shared_scanner, { s =>
+        s.scan_bytes_with_attrs(data, path, 1u64, 0u64, true, attrs, mut ws)
+    })
+    for f in move found {
+        finding_sink.emit_or_push(move f, mut local_findings)
+    }
+}
+
+priv fn scan_diff_slices(
+    src_view: [u8],
+    dst_view: [u8],
+    path: str,
+    attrs: Map<str, str>,
+    from_hash: bl_git_core.Hash,
+    to_hash: bl_git_core.Hash,
+    cacheable: bool,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    finding_sink: bl_types.FindingSink,
+    patch_cache: PatchCache,
+    mut differ: bl_git_diff.LineDiffer,
+    mut spans: Vec<bl_git_diff.AdditionSpan>,
+    mut ws: bl_scan.WorkerScratch,
+    mut local_bytes: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) {
+    if bl_git_core.is_binary(src_view) {
+        scan_whole_patch_bytes(
+            dst_view,
+            path,
+            attrs,
+            shared_scanner,
+            finding_sink,
+            mut ws,
+            mut local_bytes,
+            mut local_findings,
+        )
+        return
+    }
+
+    spans.clear()
+    differ.additions_into(src_view, dst_view, mut spans)
+
+    let cache_cost: u64 = PATCH_CACHE_OVERHEAD
+    let can_cache = cacheable
+    let cached_adds: Vec<CachedAddition> = if can_cache {
+        Vec.with_capacity(spans.len())
+    } else {
+        Vec.new()
+    }
+
+    for sp in spans {
+        let slice = dst_view[sp.start..sp.end]
+        local_bytes += slice.len
+        let found = std.sync.Shared.with(shared_scanner, { s =>
+            s.scan_bytes_with_attrs(slice, path, sp.line, 0u64, true, attrs, mut ws)
+        })
+        for f in move found {
+            finding_sink.emit_or_push(move f, mut local_findings)
+        }
+        if can_cache {
+            let aligned = (slice.len + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+            cache_cost += 24u64 + aligned
+            if cache_cost <= PATCH_CACHE_MAX_ENTRY {
+                let raw_copy: Vec<u8> = Vec.with_capacity_u8(slice.len)
+                raw_copy.push_bytes(slice)
+                cached_adds.push(CachedAddition { raw: move raw_copy, line: sp.line })
+            } else {
+                can_cache = false
+                cached_adds.clear()
+            }
+        }
+    }
+
+    if can_cache {
+        patch_cache_put(patch_cache, from_hash, to_hash, move cached_adds, cache_cost)
+    }
+}
+
+priv fn process_dst_slice(
+    store: ObjectStore,
+    dst_view: [u8],
+    change: bl_git_diff.RawChange,
+    path: str,
+    attrs: Map<str, str>,
+    from_hash: bl_git_core.Hash,
+    to_hash: bl_git_core.Hash,
+    kind_changed: bool,
+    cacheable: bool,
+    path_maybe_arc: bool,
+    max_archive_depth: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    finding_sink: bl_types.FindingSink,
+    patch_cache: PatchCache,
+    mut store_scratch: StoreScratch,
+    mut differ: bl_git_diff.LineDiffer,
+    mut spans: Vec<bl_git_diff.AdditionSpan>,
+    mut ws: bl_scan.WorkerScratch,
+    mut pf_scratch: regex.Scratch,
+    mut local_bytes: u64,
+    mut local_skipped: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) needs { std.sys.Fs } fails { GitError } {
+    if change.to.mode != bl_git_core.MODE_SUBMODULE && bl_git_core.is_binary(dst_view) {
+        if max_archive_depth > 0u64 && (path_maybe_arc || maybe_archive_magic(dst_view)) {
+            let _ = scan_archive_bytes_with_attrs(
+                dst_view,
+                path,
+                attrs,
+                max_archive_depth,
+                shared_scanner,
+                shared_pf,
+                finding_sink,
+                mut ws,
+                mut pf_scratch,
+                mut local_bytes,
+                mut local_findings,
+            )
+        }
+        return
+    }
+
+    // Added text file or file-kind change: emit whole dst as 1 fragment (NO 100 KB chunking).
+    if !change.has_from || kind_changed {
+        scan_whole_patch_bytes(
+            dst_view,
+            path,
+            attrs,
+            shared_scanner,
+            finding_sink,
+            mut ws,
+            mut local_bytes,
+            mut local_findings,
+        )
+        return
+    }
+
+    // Modified text file: read predecessor content zero-copy.
+    if change.from.mode == bl_git_core.MODE_SUBMODULE {
+        let src_sub = bl_git_core.submodule_content(from_hash)
+        scan_diff_slices(
+            src_sub.view_of(),
+            dst_view,
+            path,
+            attrs,
+            from_hash,
+            to_hash,
+            cacheable,
+            shared_scanner,
+            finding_sink,
+            patch_cache,
+            mut differ,
+            mut spans,
+            mut ws,
+            mut local_bytes,
+            mut local_findings,
+        )
+        return
+    }
+
+    let src_ref = ObjectStore.read_blob_ref(store, from_hash, false, false, mut store_scratch)?
+    match move src_ref {
+        .TooLarge { .. } => {
+            local_skipped += 1u64
+        },
+        .SkippedBinary => {
+            scan_whole_patch_bytes(
+                dst_view,
+                path,
+                attrs,
+                shared_scanner,
+                finding_sink,
+                mut ws,
+                mut local_bytes,
+                mut local_findings,
+            )
+        },
+        .Owned { data } => {
+            scan_diff_slices(
+                data.view_of(),
+                dst_view,
+                path,
+                attrs,
+                from_hash,
+                to_hash,
+                cacheable,
+                shared_scanner,
+                finding_sink,
+                patch_cache,
+                mut differ,
+                mut spans,
+                mut ws,
+                mut local_bytes,
+                mut local_findings,
+            )
+        },
+        .Cached { data } => {
+            defer std.sync.Shared.release(move data)
+            std.sync.Shared.with(data, { sv =>
+                scan_diff_slices(
+                    sv.view_of(),
+                    dst_view,
+                    path,
+                    attrs,
+                    from_hash,
+                    to_hash,
+                    cacheable,
+                    shared_scanner,
+                    finding_sink,
+                    patch_cache,
+                    mut differ,
+                    mut spans,
+                    mut ws,
+                    mut local_bytes,
+                    mut local_findings,
+                )
+            })
+        },
+    }
+}
+
+priv fn scan_tree_change(
+    store: ObjectStore,
+    change: bl_git_diff.RawChange,
+    mut attrs: Map<str, str>,
+    max_archive_depth: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    finding_sink: bl_types.FindingSink,
+    patch_cache: PatchCache,
+    mut store_scratch: StoreScratch,
+    mut differ: bl_git_diff.LineDiffer,
+    mut spans: Vec<bl_git_diff.AdditionSpan>,
+    mut ws: bl_scan.WorkerScratch,
+    mut pf_scratch: regex.Scratch,
+    mut local_bytes: u64,
+    mut local_skipped: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) needs { std.sys.Fs } fails { GitError } {
+    if !change.has_to {
+        return
+    }
+    let to_hash = bl_git_core.Hash {
+        bytes: change.to.hash_bytes,
+        len: change.to.hash_len,
+    }
+    let path = change.to.name
+    map_set_copy(mut attrs, bl_types.ATTR_PATH, path)
+    map_set_move(mut attrs, bl_types.ATTR_GIT_BLOB_SHA, bl_git_core.Hash.to_hex(to_hash))
+
+    // Run prefilter BEFORE reading/diffing blobs!
+    let skipped_by_pf = std.sync.Shared.with(shared_pf, { pf =>
+        pf.should_skip(path, attrs, mut pf_scratch)
+    })
+    if skipped_by_pf {
+        return
+    }
+
+    let from_hash = bl_git_core.Hash {
+        bytes: change.from.hash_bytes,
+        len: change.from.hash_len,
+    }
+    let kind_changed = change.has_from
+        && (bl_git_core.mode_file_type(change.from.mode) != bl_git_core.mode_file_type(change.to.mode))
+
+    // Exact rename with same file kind: 0 bytes, 0 fragments.
+    if change.has_from && from_hash == to_hash && !kind_changed {
+        return
+    }
+
+    let cacheable = change.has_from
+        && !kind_changed
+        && change.from.mode != bl_git_core.MODE_SUBMODULE
+        && change.to.mode != bl_git_core.MODE_SUBMODULE
+
+    if cacheable {
+        if patch_cache_get(patch_cache, from_hash, to_hash) is .Some(cached) {
+            defer std.sync.Shared.release(move cached)
+            std.sync.Shared.with(cached, { adds =>
+                for a in adds {
+                    let slice = a.raw.view_of()
+                    local_bytes += slice.len
+                    let found = std.sync.Shared.with(shared_scanner, { s =>
+                        s.scan_bytes_with_attrs(slice, path, a.line, 0u64, true, attrs, mut ws)
+                    })
+                    for f in move found {
+                        finding_sink.emit_or_push(move f, mut local_findings)
+                    }
+                }
+            })
+            return
+        }
+    }
+
+    // Read destination blob zero-copy (or synthesize submodule text).
+    if change.to.mode == bl_git_core.MODE_SUBMODULE {
+        let dst_sub = bl_git_core.submodule_content(to_hash)
+        process_dst_slice(
+            store,
+            dst_sub.view_of(),
+            change,
+            path,
+            attrs,
+            from_hash,
+            to_hash,
+            kind_changed,
+            cacheable,
+            false,
+            max_archive_depth,
+            shared_scanner,
+            shared_pf,
+            finding_sink,
+            patch_cache,
+            mut store_scratch,
+            mut differ,
+            mut spans,
+            mut ws,
+            mut pf_scratch,
+            mut local_bytes,
+            mut local_skipped,
+            mut local_findings,
+        )?
+        return
+    }
+
+    let path_maybe_arc = max_archive_depth > 0u64 && maybe_archive_path(path)
+    let dst_ref = ObjectStore.read_blob_ref(store, to_hash, true, path_maybe_arc, mut store_scratch)?
+    let dst_res: Result<(), GitError> = match move dst_ref {
+        .TooLarge { .. } => {
+            local_skipped += 1u64
+            .Ok(())
+        },
+        .SkippedBinary => .Ok(()),
+        .Owned { data } => {
+            try process_dst_slice(
+                store,
+                data.view_of(),
+                change,
+                path,
+                attrs,
+                from_hash,
+                to_hash,
+                kind_changed,
+                cacheable,
+                path_maybe_arc,
+                max_archive_depth,
+                shared_scanner,
+                shared_pf,
+                finding_sink,
+                patch_cache,
+                mut store_scratch,
+                mut differ,
+                mut spans,
+                mut ws,
+                mut pf_scratch,
+                mut local_bytes,
+                mut local_skipped,
+                mut local_findings,
+            )
+        },
+        .Cached { data } => {
+            defer std.sync.Shared.release(move data)
+            std.sync.Shared.with(data, { dv =>
+                try process_dst_slice(
+                    store,
+                    dv.view_of(),
+                    change,
+                    path,
+                    attrs,
+                    from_hash,
+                    to_hash,
+                    kind_changed,
+                    cacheable,
+                    path_maybe_arc,
+                    max_archive_depth,
+                    shared_scanner,
+                    shared_pf,
+                    finding_sink,
+                    patch_cache,
+                    mut store_scratch,
+                    mut differ,
+                    mut spans,
+                    mut ws,
+                    mut pf_scratch,
+                    mut local_bytes,
+                    mut local_skipped,
+                    mut local_findings,
+                )
+            })
+        },
+    }
+    if dst_res is .Err(err) {
+        fail err
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parallel Commit History Scanner
+// ---------------------------------------------------------------------------
+
+priv struct CommitWorkItem {
+    commit: bl_git_core.Commit,
+    first_parent: Option<bl_git_core.Hash>,
+    first_parent_tree: Option<bl_git_core.Hash>,
+    scan_patch: bool,
+    scan_message: bool,
+}
+
+priv struct CommitWorkerOutput {
+    findings: Vec<bl_types.Finding>,
+    bytes_scanned: u64,
+    commits_scanned: u64,
+    skipped_content: u64,
+    errors: Vec<str>,
+}
+
+priv fn process_commit_item(
+    store: ObjectStore,
+    item: CommitWorkItem,
+    remote: bl_git_core.RemoteInfo,
+    eff_max_blob: u64,
+    max_archive_depth: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    finding_sink: bl_types.FindingSink,
+    patch_cache: PatchCache,
+    mut store_scratch: StoreScratch,
+    mut differ: bl_git_diff.LineDiffer,
+    mut spans: Vec<bl_git_diff.AdditionSpan>,
+    mut ws: bl_scan.WorkerScratch,
+    mut pf_scratch: regex.Scratch,
+    mut local_bytes: u64,
+    mut local_skipped: u64,
+    mut local_findings: Vec<bl_types.Finding>,
+) needs { std.sys.Fs } fails { GitError } {
+    let base_attrs: Option<Map<str, str>> = .None
+
+    if item.scan_message && !item.commit.message.is_empty() {
+        let msg_attrs = build_commit_attrs(item.commit, remote, true)
+        map_set_copy(mut msg_attrs, bl_types.ATTR_RESOURCE, bl_types.RESOURCE_GIT_COMMIT_MESSAGE)
+        let skipped = std.sync.Shared.with(shared_pf, { pf =>
+            pf.should_skip("", msg_attrs, mut pf_scratch)
+        })
+        if !skipped {
+            let msg_bytes: [u8] = item.commit.message
+            local_bytes += msg_bytes.len
+            let found = std.sync.Shared.with(shared_scanner, { s =>
+                s.scan_bytes_with_attrs(msg_bytes, "", 1u64, 0u64, true, msg_attrs, mut ws)
+            })
+            for f in move found {
+                finding_sink.emit_or_push(move f, mut local_findings)
+            }
+        }
+        base_attrs = .Some(move msg_attrs)
+    }
+
+    if !item.scan_patch {
+        return
+    }
+
+    let diff_outcome = match item.first_parent_tree {
+        .Some(pt) => diff_commit_trees(store, .Some(pt), item.commit.tree_hash, eff_max_blob, mut store_scratch)?,
+        .None => match item.first_parent {
+            .Some(_) => diff_commit_against_parent(
+                store,
+                item.commit,
+                item.first_parent,
+                eff_max_blob,
+                mut store_scratch,
+            )?,
+            .None => diff_commit_trees(store, .None, item.commit.tree_hash, eff_max_blob, mut store_scratch)?,
+        },
+    }
+
+    let changes = match move diff_outcome {
+        .LimitExceeded { .. } => {
+            local_skipped += 1u64
+            return
+        },
+        .Changes { changes } => move changes,
+    }
+
+    if changes.is_empty() {
+        return
+    }
+
+    let patch_attrs: Map<str, str> = match move base_attrs {
+        .Some(a) => move a,
+        .None => build_commit_attrs(item.commit, remote, true),
+    }
+    map_set_copy(mut patch_attrs, bl_types.ATTR_RESOURCE, bl_types.RESOURCE_GIT_PATCH_CONTENT)
+
+    for ch in move changes {
+        scan_tree_change(
+            store,
+            ch,
+            mut patch_attrs,
+            max_archive_depth,
+            shared_scanner,
+            shared_pf,
+            finding_sink,
+            patch_cache,
+            mut store_scratch,
+            mut differ,
+            mut spans,
+            mut ws,
+            mut pf_scratch,
+            mut local_bytes,
+            mut local_skipped,
+            mut local_findings,
+        )?
+    }
+}
+
+priv fn compute_worker_count(requested_jobs: u64) -> u64 needs { std.tasks.Tasks } {
+    let pool_width = std.tasks.Tasks.width()
+    let carrier_cap = std.tasks.Tasks.carrier_limit()
+    let default_workers = if pool_width > 0u64 { pool_width } else { 1u64 }
+    let w = if requested_jobs > 0u64 { requested_jobs } else { default_workers }
+    if w > MAX_GIT_WORKERS {
+        w = MAX_GIT_WORKERS
+    }
+    let max_w = if carrier_cap > 0u64 { carrier_cap } else { 1u64 }
+    if w > max_w {
+        w = max_w
+    }
+    if w == 0u64 {
+        w = 1u64
+    }
+    w
+}
+
+priv fn run_commits_inline(
+    store: ObjectStore,
+    mut walk: HistoryWalk,
+    filter_shared: std.sync.Shared<CommitFilter>,
+    remote: bl_git_core.RemoteInfo,
+    resources: GitResources,
+    max_commits: u64,
+    eff_max_blob: u64,
+    max_archive_depth: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    shared_cache: bl_scan.SharedCache,
+    finding_sink: bl_types.FindingSink,
+    patch_cache: PatchCache,
+) -> CommitWorkerOutput needs { std.sys.Fs } {
+    let ws = std.sync.Shared.with(shared_scanner, { s =>
+        bl_scan.WorkerScratch.new(s, bl_scan.SharedCache.share(shared_cache))
+    })
+    defer bl_scan.WorkerScratch.release(move ws)
+
+    let store_scratch = StoreScratch.new()
+    let differ = bl_git_diff.LineDiffer.new()
+    let spans: Vec<bl_git_diff.AdditionSpan> = Vec.new()
+    let pf_scratch = regex.Scratch.new()
+
+    let local_findings: Vec<bl_types.Finding> = Vec.new()
+    let local_bytes: u64 = 0u64
+    let local_commits: u64 = 0u64
+    let local_skipped: u64 = 0u64
+    let errors: Vec<str> = Vec.new()
+
+    let selected: u64 = 0u64
+    while max_commits == 0u64 || selected < max_commits {
+        let next_res: Result<Option<bl_git_core.Commit>, GitError> =
+            try walk.next(store, mut store_scratch)
+        let commit = match move next_res {
+            .Ok(.Some(c)) => move c,
+            .Ok(.None) => break,
+            .Err(err) => {
+                errors.push(move err.msg)
+                break
+            },
+        }
+        let accepted = std.sync.Shared.with(filter_shared, { f => f.matches(commit) })
+        if !accepted {
+            continue
+        }
+        selected += 1u64
+        let parents = ObjectStore.commit_parents(store, commit)
+        if parents.len() > 1u64 && !resources.merges && !resources.commit_messages {
+            continue
+        }
+        let first_parent: Option<bl_git_core.Hash> = if parents.is_empty() {
+            .None
+        } else {
+            .Some(parents[0])
+        }
+        let first_parent_tree: Option<bl_git_core.Hash> = match first_parent {
+            .Some(pid) => walk.tree_for(pid),
+            .None => .None,
+        }
+        let scan_patch = resources.history && (parents.len() <= 1u64 || resources.merges)
+        let scan_message = resources.commit_messages
+        let c_hex = bl_git_core.Hash.to_hex(commit.hash)
+        let item = CommitWorkItem {
+            commit: move commit,
+            first_parent: first_parent,
+            first_parent_tree: first_parent_tree,
+            scan_patch: scan_patch,
+            scan_message: scan_message,
+        }
+        let proc_res: Result<(), GitError> = try process_commit_item(
+            store,
+            item,
+            remote,
+            eff_max_blob,
+            max_archive_depth,
+            shared_scanner,
+            shared_pf,
+            finding_sink,
+            patch_cache,
+            mut store_scratch,
+            mut differ,
+            mut spans,
+            mut ws,
+            mut pf_scratch,
+            mut local_bytes,
+            mut local_skipped,
+            mut local_findings,
+        )
+        match proc_res {
+            .Ok(()) => {
+                local_commits += 1u64
+            },
+            .Err(err) => {
+                errors.push("commit $c_hex: ${err.msg}")
+                break
+            },
+        }
+    }
+
+    CommitWorkerOutput {
+        findings: move local_findings,
+        bytes_scanned: local_bytes,
+        commits_scanned: local_commits,
+        skipped_content: local_skipped,
+        errors: move errors,
+    }
+}
+
+priv fn run_commit_producer(
+    store: ObjectStore,
+    walk_slot: std.sync.Shared<std.sync.Mutex<Option<HistoryWalk>>>,
+    filter_shared: std.sync.Shared<CommitFilter>,
+    resources: GitResources,
+    max_commits: u64,
+    ch: std.sync.Channel<CommitWorkItem>,
+    abort_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> CommitWorkerOutput needs { std.sys.Fs } {
+    defer std.sync.Channel.close(ch)
+
+    let errors: Vec<str> = Vec.new()
+    let walk_opt: Option<HistoryWalk> = std.sync.Shared.with_mutex(walk_slot, { mut slot =>
+        let taken = move slot
+        slot = .None
+        move taken
+    })
+    let .Some(walk) = move walk_opt else {
+        return CommitWorkerOutput {
+            findings: Vec.new(),
+            bytes_scanned: 0u64,
+            commits_scanned: 0u64,
+            skipped_content: 0u64,
+            errors: move errors,
+        }
+    }
+
+    let scratch = StoreScratch.new()
+    let selected: u64 = 0u64
+    while max_commits == 0u64 || selected < max_commits {
+        let aborted = std.sync.Shared.with(abort_flag, { a => a.load(std.sync.Ordering.Acquire) })
+        if aborted != 0u64 {
+            break
+        }
+        let next_res: Result<Option<bl_git_core.Commit>, GitError> =
+            try walk.next(store, mut scratch)
+        let commit = match move next_res {
+            .Ok(.Some(c)) => move c,
+            .Ok(.None) => break,
+            .Err(err) => {
+                std.sync.Shared.with(abort_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+                errors.push(move err.msg)
+                break
+            },
+        }
+        let accepted = std.sync.Shared.with(filter_shared, { f => f.matches(commit) })
+        if !accepted {
+            continue
+        }
+        selected += 1u64
+        let parents = ObjectStore.commit_parents(store, commit)
+        if parents.len() > 1u64 && !resources.merges && !resources.commit_messages {
+            continue
+        }
+        let first_parent: Option<bl_git_core.Hash> = if parents.is_empty() {
+            .None
+        } else {
+            .Some(parents[0])
+        }
+        let first_parent_tree: Option<bl_git_core.Hash> = match first_parent {
+            .Some(pid) => walk.tree_for(pid),
+            .None => .None,
+        }
+        let scan_patch = resources.history && (parents.len() <= 1u64 || resources.merges)
+        let scan_message = resources.commit_messages
+        let item = CommitWorkItem {
+            commit: move commit,
+            first_parent: first_parent,
+            first_parent_tree: first_parent_tree,
+            scan_patch: scan_patch,
+            scan_message: scan_message,
+        }
+        if ch.send(move item) is .Err(_) {
+            break
+        }
+    }
+
+    CommitWorkerOutput {
+        findings: Vec.new(),
+        bytes_scanned: 0u64,
+        commits_scanned: 0u64,
+        skipped_content: 0u64,
+        errors: move errors,
+    }
+}
+
+priv fn run_commit_consumer(
+    store: ObjectStore,
+    remote_shared: std.sync.Shared<bl_git_core.RemoteInfo>,
+    eff_max_blob: u64,
+    max_archive_depth: u64,
+    ch: std.sync.Channel<CommitWorkItem>,
+    abort_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    shared_cache: bl_scan.SharedCache,
+    finding_sink: bl_types.FindingSink,
+    patch_cache: PatchCache,
+) -> CommitWorkerOutput needs { std.sys.Fs } {
+    let ws = std.sync.Shared.with(shared_scanner, { s =>
+        bl_scan.WorkerScratch.new(s, bl_scan.SharedCache.share(shared_cache))
+    })
+    defer bl_scan.WorkerScratch.release(move ws)
+
+    let remote = std.sync.Shared.with(remote_shared, { r =>
+        bl_git_core.RemoteInfo { url: r.url.clone(), platform: r.platform.clone() }
+    })
+
+    let store_scratch = StoreScratch.new()
+    let differ = bl_git_diff.LineDiffer.new()
+    let spans: Vec<bl_git_diff.AdditionSpan> = Vec.new()
+    let pf_scratch = regex.Scratch.new()
+
+    let local_findings: Vec<bl_types.Finding> = Vec.new()
+    let local_bytes: u64 = 0u64
+    let local_commits: u64 = 0u64
+    let local_skipped: u64 = 0u64
+    let errors: Vec<str> = Vec.new()
+
+    loop {
+        let item_res: Result<CommitWorkItem, std.sync.ChannelClosed> = try ch.recv()
+        let item = match move item_res {
+            .Ok(it) => move it,
+            .Err(_) => break,
+        }
+        let aborted = std.sync.Shared.with(abort_flag, { a => a.load(std.sync.Ordering.Acquire) })
+        if aborted != 0u64 {
+            break
+        }
+        let c_hex = bl_git_core.Hash.to_hex(item.commit.hash)
+        let proc_res: Result<(), GitError> = try process_commit_item(
+            store,
+            item,
+            remote,
+            eff_max_blob,
+            max_archive_depth,
+            shared_scanner,
+            shared_pf,
+            finding_sink,
+            patch_cache,
+            mut store_scratch,
+            mut differ,
+            mut spans,
+            mut ws,
+            mut pf_scratch,
+            mut local_bytes,
+            mut local_skipped,
+            mut local_findings,
+        )
+        match proc_res {
+            .Ok(()) => {
+                local_commits += 1u64
+            },
+            .Err(err) => {
+                std.sync.Shared.with(abort_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+                std.sync.Channel.close(ch)
+                errors.push("commit $c_hex: ${err.msg}")
+                break
+            },
+        }
+    }
+
+    CommitWorkerOutput {
+        findings: move local_findings,
+        bytes_scanned: local_bytes,
+        commits_scanned: local_commits,
+        skipped_content: local_skipped,
+        errors: move errors,
+    }
+}
+
+priv fn run_commits_scan(
+    store: ObjectStore,
+    move walk: HistoryWalk,
+    filter_shared: std.sync.Shared<CommitFilter>,
+    move remote: bl_git_core.RemoteInfo,
+    resources: GitResources,
+    max_commits: u64,
+    eff_max_blob: u64,
+    max_archive_depth: u64,
+    requested_jobs: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    shared_cache: bl_scan.SharedCache,
+    finding_sink: bl_types.FindingSink,
+) -> CommitWorkerOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let patch_cache = patch_cache_new()
+    defer patch_cache_release(move patch_cache)
+
+    let workers = compute_worker_count(requested_jobs)
+    if workers <= 1u64 {
+        return run_commits_inline(
+            store,
+            mut walk,
+            filter_shared,
+            remote,
+            resources,
+            max_commits,
+            eff_max_blob,
+            max_archive_depth,
+            shared_scanner,
+            shared_pf,
+            shared_cache,
+            finding_sink,
+            patch_cache,
+        )
+    }
+
+    let ch: std.sync.Channel<CommitWorkItem> = std.sync.Channel.new<CommitWorkItem>(COMMIT_CHANNEL_CAP)
+    defer std.sync.Channel.release(move ch)
+
+    let abort_flag = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move abort_flag)
+
+    let walk_slot = std.sync.Shared.new_mutex<Option<HistoryWalk>>(.Some(move walk))
+    defer std.sync.Shared.release_mutex(move walk_slot)
+
+    let remote_shared = std.sync.Shared.new<bl_git_core.RemoteInfo>(move remote)
+    defer std.sync.Shared.release(move remote_shared)
+
+    // Worker 0 runs the streaming producer on the calling thread; workers 1..=workers
+    // are forked first onto PoolTasks threads so consumers are immediately ready.
+    let outputs: Vec<CommitWorkerOutput> = std.tasks.run_workers<CommitWorkerOutput>(workers + 1u64, { wid =>
+        if wid == 0u64 {
+            run_commit_producer(
+                store,
+                walk_slot,
+                filter_shared,
+                resources,
+                max_commits,
+                ch,
+                abort_flag,
+            )
+        } else {
+            run_commit_consumer(
+                store,
+                remote_shared,
+                eff_max_blob,
+                max_archive_depth,
+                ch,
+                abort_flag,
+                shared_scanner,
+                shared_pf,
+                shared_cache,
+                finding_sink,
+                patch_cache,
+            )
+        }
+    })
+
+    let all_findings: Vec<bl_types.Finding> = Vec.new()
+    let total_bytes: u64 = 0u64
+    let total_commits: u64 = 0u64
+    let total_skipped: u64 = 0u64
+    let all_errors: Vec<str> = Vec.new()
+    for out in move outputs {
+        total_bytes += out.bytes_scanned
+        total_commits += out.commits_scanned
+        total_skipped += out.skipped_content
+        for f in move out.findings {
+            all_findings.push(move f)
+        }
+        for e in move out.errors {
+            all_errors.push(move e)
+        }
+    }
+
+    CommitWorkerOutput {
+        findings: move all_findings,
+        bytes_scanned: total_bytes,
+        commits_scanned: total_commits,
+        skipped_content: total_skipped,
+        errors: move all_errors,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Additional Resource Modes: Reflogs, Tag Messages, Notes, Objects / Blobs
+// ---------------------------------------------------------------------------
+
+priv fn scan_reflogs(
+    layout: RepoLayout,
+    collect_tips: bool,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    shared_cache: bl_scan.SharedCache,
+    finding_sink: bl_types.FindingSink,
+    mut total_bytes: u64,
+    mut total_findings: Vec<bl_types.Finding>,
+) -> Vec<bl_git_core.Hash> needs { std.sys.Fs } {
+    let ws = std.sync.Shared.with(shared_scanner, { s =>
+        bl_scan.WorkerScratch.new(s, bl_scan.SharedCache.share(shared_cache))
+    })
+    defer bl_scan.WorkerScratch.release(move ws)
+    let pf_scratch = regex.Scratch.new()
+
+    let extra_tips: Vec<bl_git_core.Hash> = Vec.new()
+    let entries = read_all_reflogs(layout)
+    for e in move entries {
+        let attrs: Map<str, str> = Map.new()
+        map_set_copy(mut attrs, bl_types.ATTR_RESOURCE, bl_types.RESOURCE_GIT_REFLOG_MESSAGE)
+        map_set_copy(mut attrs, bl_types.ATTR_GIT_REFLOG_REF, e.ref_name)
+        map_set_copy(mut attrs, bl_types.ATTR_GIT_REFLOG_ACTOR_NAME, e.actor_name)
+        map_set_copy(mut attrs, bl_types.ATTR_GIT_REFLOG_ACTOR_EMAIL, e.actor_email)
+        map_set_copy(mut attrs, bl_types.ATTR_GIT_REFLOG_DATE, e.date_rfc3339)
+        map_set_copy(mut attrs, bl_types.ATTR_GIT_REFLOG_OLD_SHA, e.old_sha)
+        map_set_copy(mut attrs, bl_types.ATTR_GIT_REFLOG_NEW_SHA, e.new_sha)
+        map_set_copy(mut attrs, bl_types.ATTR_GIT_REFLOG_LOG, e.log_name)
+        if e.line_num > 0u64 {
+            map_set_move(mut attrs, bl_types.ATTR_GIT_REFLOG_LINE, "${e.line_num}")
+        }
+
+        let skipped = std.sync.Shared.with(shared_pf, { pf =>
+            pf.should_skip("", attrs, mut pf_scratch)
+        })
+        if !skipped && !e.message.is_empty() {
+            let msg_bytes: [u8] = e.message
+            total_bytes += msg_bytes.len
+            let found = std.sync.Shared.with(shared_scanner, { s =>
+                s.scan_bytes_with_attrs(msg_bytes, "", 1u64, 0u64, true, attrs, mut ws)
+            })
+            for f in move found {
+                finding_sink.emit_or_push(move f, mut total_findings)
+            }
+        }
+
+        // Collect every non-zero old/new reflog commit to seed the history walk.
+        if collect_tips {
+            let shas: [str; 2] = [e.old_sha, e.new_sha]
+            for i in 0u64..2u64 {
+                if (try bl_git_core.Hash.from_hex(shas[i])) is .Ok(h) {
+                    if !bl_git_core.Hash.is_zero(h) {
+                        extra_tips.push(h)
+                    }
+                }
+            }
+        }
+    }
+    extra_tips
+}
+
+priv fn scan_tag_messages(
+    store: ObjectStore,
+    refs: RefStore,
+    remote: bl_git_core.RemoteInfo,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    finding_sink: bl_types.FindingSink,
+    mut ws: bl_scan.WorkerScratch,
+    mut pf_scratch: regex.Scratch,
+    mut store_scratch: StoreScratch,
+    mut total_bytes: u64,
+    mut total_findings: Vec<bl_types.Finding>,
+) needs { std.sys.Fs } fails { GitError } {
+    let all_refs = RefStore.iter_references(refs)
+    for pair in move all_refs {
+        let ref_name = pair.0
+        let id = pair.1
+        if !ref_name.starts_with("refs/tags/") {
+            continue
+        }
+
+        let depth: u64 = 0u64
+        loop {
+            if depth >= MAX_TAG_CHAIN_DEPTH {
+                fail GitError { msg: "annotated tag nesting exceeds $MAX_TAG_CHAIN_DEPTH levels" }
+            }
+            let (obj_type, _) = ObjectStore.read_object_header(store, id, mut store_scratch)?
+            if obj_type != bl_git_core.ObjectType.Tag {
+                break
+            }
+            let tag = ObjectStore.read_tag(store, id, mut store_scratch)?
+            let attrs: Map<str, str> = Map.new()
+            map_set_copy(mut attrs, bl_types.ATTR_RESOURCE, bl_types.RESOURCE_GIT_TAG_MESSAGE)
+            map_set_copy(mut attrs, bl_types.ATTR_GIT_TAG_NAME, tag.name)
+            map_set_copy(mut attrs, bl_types.ATTR_GIT_TAGGER_NAME, tag.tagger.name)
+            map_set_copy(mut attrs, bl_types.ATTR_GIT_TAGGER_EMAIL, tag.tagger.email)
+            map_set_move(
+                mut attrs,
+                bl_types.ATTR_GIT_TAGGER_DATE,
+                bl_git_core.format_utc_rfc3339(tag.tagger.when_unix),
+            )
+            map_set_move(mut attrs, bl_types.ATTR_GIT_TAG_SHA, bl_git_core.Hash.to_hex(tag.hash))
+            map_set_move(mut attrs, bl_types.ATTR_GIT_TAG_TARGET, bl_git_core.Hash.to_hex(tag.target))
+            map_set_copy(mut attrs, bl_types.ATTR_GIT_TAG_SOURCE_REF, ref_name)
+            if depth == 0u64 {
+                map_set_copy(mut attrs, bl_types.ATTR_GIT_TAG_REF, ref_name)
+                if !remote.url.is_empty() {
+                    map_set_copy(mut attrs, bl_types.ATTR_GIT_REMOTE_URL, remote.url)
+                    map_set_copy(mut attrs, bl_types.ATTR_GIT_PLATFORM, remote.platform)
+                }
+            }
+
+            let skipped = std.sync.Shared.with(shared_pf, { pf =>
+                pf.should_skip("", attrs, mut pf_scratch)
+            })
+            if !skipped && !tag.message.is_empty() {
+                let msg_bytes: [u8] = tag.message
+                total_bytes += msg_bytes.len
+                let found = std.sync.Shared.with(shared_scanner, { s =>
+                    s.scan_bytes_with_attrs(msg_bytes, "", 1u64, 0u64, true, attrs, mut ws)
+                })
+                for f in move found {
+                    finding_sink.emit_or_push(move f, mut total_findings)
+                }
+            }
+
+            if tag.target_type != bl_git_core.ObjectType.Tag {
+                break
+            }
+            id = tag.target
+            depth += 1u64
+        }
+    }
+}
+
+priv fn strip_slashes_if_hex_hash(path: str, expected_hex_len: u64) -> Option<str> {
+    let pb: [u8] = path
+    let out = std.bytes.Bytes.with_capacity(expected_hex_len)
+    for i in 0u64..pb.len {
+        let c = pb[i]
+        if c == 47u8 { // '/'
+            continue
+        }
+        if !std.text.is_ascii_hexdigit(c) {
+            return .None
+        }
+        out.push_byte(c)
+    }
+    if out.len() != expected_hex_len {
+        return .None
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn scan_notes(
+    store: ObjectStore,
+    refs: RefStore,
+    filter_shared: std.sync.Shared<CommitFilter>,
+    max_commits: u64,
+    eff_max_blob: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    finding_sink: bl_types.FindingSink,
+    mut ws: bl_scan.WorkerScratch,
+    mut pf_scratch: regex.Scratch,
+    mut store_scratch: StoreScratch,
+    mut total_bytes: u64,
+    mut total_skipped: u64,
+    mut total_findings: Vec<bl_types.Finding>,
+) needs { std.sys.Fs } fails { GitError } {
+    let expected_hex = ObjectStore.hash_len(store).to_u64() * 2u64
+    let empty_remote = bl_git_core.RemoteInfo { url: "", platform: "" }
+    let all_refs = RefStore.iter_references(refs)
+
+    for pair in move all_refs {
+        let ref_name = pair.0
+        let target_h = pair.1
+        if !ref_name.starts_with("refs/notes/") {
+            continue
+        }
+
+        let walk = HistoryWalk.new()
+        walk.add_tip(store, target_h, mut store_scratch)?
+
+        let selected: u64 = 0u64
+        while max_commits == 0u64 || selected < max_commits {
+            let .Some(commit) = walk.next(store, mut store_scratch)? else {
+                break
+            }
+            let accepted = std.sync.Shared.with(filter_shared, { f => f.matches(commit) })
+            if !accepted {
+                continue
+            }
+            selected += 1u64
+
+            let parents = ObjectStore.commit_parents(store, commit)
+            let first_parent: Option<bl_git_core.Hash> = if parents.is_empty() {
+                .None
+            } else {
+                .Some(parents[0])
+            }
+            let diff_outcome = diff_commit_against_parent(
+                store,
+                commit,
+                first_parent,
+                eff_max_blob,
+                mut store_scratch,
+            )?
+            let changes = match move diff_outcome {
+                .LimitExceeded { .. } => {
+                    total_skipped += 1u64
+                    continue
+                },
+                .Changes { changes } => move changes,
+            }
+
+            for ch in move changes {
+                if !ch.has_to || ch.to.mode == bl_git_core.MODE_SUBMODULE {
+                    continue
+                }
+                let blob_h = bl_git_core.Hash {
+                    bytes: ch.to.hash_bytes,
+                    len: ch.to.hash_len,
+                }
+                let attrs = build_commit_attrs(commit, empty_remote, false)
+                map_set_copy(mut attrs, bl_types.ATTR_RESOURCE, bl_types.RESOURCE_GIT_NOTE)
+                map_set_copy(mut attrs, bl_types.ATTR_GIT_NOTES_REF, ref_name)
+                map_set_move(mut attrs, bl_types.ATTR_GIT_BLOB_SHA, bl_git_core.Hash.to_hex(blob_h))
+                if strip_slashes_if_hex_hash(ch.to.name, expected_hex) is .Some(note_target) {
+                    map_set_move(mut attrs, bl_types.ATTR_GIT_NOTE_TARGET, move note_target)
+                }
+
+                let skipped = std.sync.Shared.with(shared_pf, { pf =>
+                    pf.should_skip("", attrs, mut pf_scratch)
+                })
+                if skipped {
+                    continue
+                }
+
+                match ObjectStore.read_blob_for_scan(store, blob_h, false, false, mut store_scratch)? {
+                    .TooLarge { .. } => {
+                        total_skipped += 1u64
+                    },
+                    .SkippedBinary => {},
+                    .Bytes { data } => {
+                        let dv = data.view_of()
+                        total_bytes += dv.len
+                        let found = std.sync.Shared.with(shared_scanner, { s =>
+                            s.scan_bytes_with_attrs(dv, "", 1u64, 0u64, true, attrs, mut ws)
+                        })
+                        for f in move found {
+                            finding_sink.emit_or_push(move f, mut total_findings)
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+priv fn scan_blobs(
+    store: ObjectStore,
+    refs: RefStore,
+    unreachable_only: bool,
+    max_archive_depth: u64,
+    shared_scanner: std.sync.Shared<bl_scan.Scanner>,
+    shared_pf: std.sync.Shared<GitPrefilter>,
+    finding_sink: bl_types.FindingSink,
+    mut ws: bl_scan.WorkerScratch,
+    mut pf_scratch: regex.Scratch,
+    mut store_scratch: StoreScratch,
+    mut total_bytes: u64,
+    mut total_skipped: u64,
+    mut total_findings: Vec<bl_types.Finding>,
+) needs { std.sys.Fs } fails { GitError } {
+    let all_blobs = ObjectStore.all_blob_hashes(store, mut store_scratch)?
+    all_blobs.sort_by(|a: bl_git_core.Hash, b: bl_git_core.Hash| -> std.Ordering {
+        bl_git_core.Hash.cmp(a, b)
+    })
+
+    let target_blobs: Vec<bl_git_core.Hash> = if unreachable_only {
+        if all_blobs.len() > MAX_UNREACHABLE_OBJECTS {
+            fail GitError {
+                msg: "unreachable-object inventory exceeds $MAX_UNREACHABLE_OBJECTS objects; use objects to scan all blobs without reachability classification",
+            }
+        }
+        let reachable = collect_reachable_objects(store, refs, mut store_scratch)?
+        let unreach: Vec<bl_git_core.Hash> = Vec.new()
+        for h in move all_blobs {
+            if !reachable.contains(h) {
+                unreach.push(h)
+            }
+        }
+        move unreach
+    } else {
+        move all_blobs
+    }
+
+    for blob_h in move target_blobs {
+        let attrs: Map<str, str> = Map.new()
+        map_set_copy(mut attrs, bl_types.ATTR_RESOURCE, bl_types.RESOURCE_GIT_BLOB)
+        map_set_move(mut attrs, bl_types.ATTR_GIT_BLOB_SHA, bl_git_core.Hash.to_hex(blob_h))
+
+        let skipped = std.sync.Shared.with(shared_pf, { pf =>
+            pf.should_skip("", attrs, mut pf_scratch)
+        })
+        if skipped {
+            continue
+        }
+
+        match ObjectStore.read_blob_for_scan(store, blob_h, true, false, mut store_scratch)? {
+            .TooLarge { .. } => {
+                total_skipped += 1u64
+            },
+            .SkippedBinary => {},
+            .Bytes { data } => {
+                let dv = data.view_of()
+                if max_archive_depth > 0u64 && maybe_archive_magic(dv) {
+                    let handled = scan_archive_bytes_with_attrs(
+                        dv,
+                        "",
+                        attrs,
+                        max_archive_depth,
+                        shared_scanner,
+                        shared_pf,
+                        finding_sink,
+                        mut ws,
+                        mut pf_scratch,
+                        mut total_bytes,
+                        mut total_findings,
+                    )
+                    if handled {
+                        continue
+                    }
+                }
+                if !bl_git_core.is_binary(dv) {
+                    scan_chunked_bytes_with_attrs(
+                        dv,
+                        "",
+                        mut attrs,
+                        shared_scanner,
+                        finding_sink,
+                        mut ws,
+                        mut total_bytes,
+                        mut total_findings,
+                    )
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Public `scan_git` Entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn empty_error_result(
+    move msg: str,
+    partial_clone: bool,
+    shallow: bool,
+) -> GitScanResult {
+    let errs: Vec<str> = Vec.new()
+    errs.push(move msg)
+    GitScanResult {
+        findings: Vec.new(),
+        bytes_scanned: 0u64,
+        commits_scanned: 0u64,
+        skipped_content: 0u64,
+        partial_clone: partial_clone,
+        shallow: shallow,
+        errors: move errs,
+    }
+}
+
+priv fn validate_git_options(opts: GitScanOptions) fails { GitError } {
+    if opts.max_blob_bytes > MAX_BLOB_BYTES_LIMIT {
+        fail GitError { msg: "git max blob size exceeds maximum limit" }
+    }
+    if opts.resources.merges && !opts.resources.history {
+        fail GitError { msg: "including merges requires history" }
+    }
+    if opts.resources.is_empty() {
+        fail GitError { msg: "no git resources selected" }
+    }
+    if opts.commits.is_some() && opts.resources.reflogs {
+        fail GitError { msg: "commit list and reflogs are mutually exclusive" }
+    }
+    if opts.commits.is_some() && !opts.revision.is_empty() {
+        fail GitError { msg: "commit list and revision are mutually exclusive" }
+    }
+    if !opts.revision.is_empty() && contains_triple_dot(opts.revision) {
+        fail GitError { msg: "symmetric revision ranges (A...B) are not supported; use A..B" }
+    }
+}
+
+/// Scans a local Git repository (history, merges, commit messages, notes, annotated tags,
+/// reflogs, and/or loose/packed blob objects) using pure Blood I/O with zero external `git` calls.
+pub fn scan_git(
+    target: str,
+    move scanner: bl_scan.Scanner,
+    opts: GitScanOptions,
+) -> GitScanResult needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let none_sink = bl_types.FindingSink.none()
+    defer bl_types.FindingSink.release(move none_sink)
+    scan_git_stream(target, move scanner, opts, none_sink)
+}
+
+/// Streaming variant of `scan_git`: emits each finding immediately to `finding_sink`
+/// as commits, reflogs, tags, notes, and blobs are scanned.
+pub fn scan_git_stream(
+    target: str,
+    move scanner: bl_scan.Scanner,
+    opts: GitScanOptions,
+    finding_sink: bl_types.FindingSink,
+) -> GitScanResult needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    if (try validate_git_options(opts)) is .Err(err) {
+        return empty_error_result(move err.msg, false, false)
+    }
+
+    let filter = match (try CommitFilter.compile(
+        opts.since_unix,
+        opts.until_unix,
+        opts.author_pattern,
+        opts.committer_pattern,
+    )) {
+        .Ok(f) => move f,
+        .Err(err) => return empty_error_result(move err.msg, false, false),
+    }
+
+    let prefilter = match (try GitPrefilter.compile(opts.prefilter_expr)) {
+        .Ok(pf) => move pf,
+        .Err(err) => return empty_error_result(move err.msg, false, false),
+    }
+
+    let layout = match (try discover_repo(target, opts.allow_external_objects, opts.platform)) {
+        .Ok(l) => move l,
+        .Err(err) => return empty_error_result(move err.msg, false, false),
+    }
+    let is_partial = layout.partial_clone
+    let is_shallow = layout.is_shallow
+
+    let refs = match (try load_refs(layout)) {
+        .Ok(r) => move r,
+        .Err(err) => return empty_error_result(move err.msg, is_partial, is_shallow),
+    }
+
+    let eff_max_blob = if opts.max_blob_bytes == 0u64 {
+        DEFAULT_MAX_BLOB_BYTES
+    } else {
+        opts.max_blob_bytes
+    }
+
+    let store = match (try ObjectStore.open(layout, eff_max_blob)) {
+        .Ok(s) => move s,
+        .Err(err) => return empty_error_result(move err.msg, is_partial, is_shallow),
+    }
+    defer ObjectStore.release(move store)
+
+    let shared_cache = scanner.new_shared_cache()
+    defer bl_scan.SharedCache.release(move shared_cache)
+
+    let shared_scanner = std.sync.Shared.new<bl_scan.Scanner>(move scanner)
+    defer std.sync.Shared.release(move shared_scanner)
+
+    let shared_pf = std.sync.Shared.new<GitPrefilter>(move prefilter)
+    defer std.sync.Shared.release(move shared_pf)
+
+    let shared_filter = std.sync.Shared.new<CommitFilter>(move filter)
+    defer std.sync.Shared.release(move shared_filter)
+
+    let total_findings: Vec<bl_types.Finding> = Vec.new()
+    let total_bytes: u64 = 0u64
+    let total_commits: u64 = 0u64
+    let total_skipped: u64 = 0u64
+    let errors: Vec<str> = Vec.new()
+
+    let root_scratch = StoreScratch.new()
+    let need_commits = opts.resources.history || opts.resources.commit_messages
+
+    // Build history walk BEFORE scanning reflogs so invalid revisions/commits fail immediately.
+    let walk_opt: Option<HistoryWalk> = if need_commits {
+        match (try HistoryWalk.from_options(store, refs, opts.revision, opts.commits, mut root_scratch)) {
+            .Ok(w) => .Some(move w),
+            .Err(err) => {
+                errors.push(move err.msg)
+                return GitScanResult {
+                    findings: move total_findings,
+                    bytes_scanned: total_bytes,
+                    commits_scanned: total_commits,
+                    skipped_content: total_skipped,
+                    partial_clone: is_partial,
+                    shallow: is_shallow,
+                    errors: move errors,
+                }
+            },
+        }
+    } else {
+        .None
+    }
+
+    // 1. Reflogs run BEFORE commit traversal so recorded old/new tips seed history.
+    let reflog_tips: Vec<bl_git_core.Hash> = if opts.resources.reflogs {
+        scan_reflogs(
+            layout,
+            need_commits,
+            shared_scanner,
+            shared_pf,
+            shared_cache,
+            finding_sink,
+            mut total_bytes,
+            mut total_findings,
+        )
+    } else {
+        Vec.new()
+    }
+
+    // 2. Parallel commit history & commit-message scan.
+    if move walk_opt is .Some(walk) {
+        for tip_h in move reflog_tips {
+            if (try walk.add_tip(store, tip_h, mut root_scratch)) is .Err(err) {
+                errors.push(move err.msg)
+                return GitScanResult {
+                    findings: move total_findings,
+                    bytes_scanned: total_bytes,
+                    commits_scanned: total_commits,
+                    skipped_content: total_skipped,
+                    partial_clone: is_partial,
+                    shallow: is_shallow,
+                    errors: move errors,
+                }
+            }
+        }
+
+        let remote_for_commits = bl_git_core.RemoteInfo {
+            url: layout.remote_info.url.clone(),
+            platform: layout.remote_info.platform.clone(),
+        }
+
+        let commit_out = run_commits_scan(
+            store,
+            move walk,
+            shared_filter,
+            move remote_for_commits,
+            opts.resources,
+            opts.max_commits,
+            eff_max_blob,
+            opts.max_archive_depth,
+            opts.jobs,
+            shared_scanner,
+            shared_pf,
+            shared_cache,
+            finding_sink,
+        )
+        total_bytes += commit_out.bytes_scanned
+        total_commits += commit_out.commits_scanned
+        total_skipped += commit_out.skipped_content
+        for f in move commit_out.findings {
+            total_findings.push(move f)
+        }
+        for e in move commit_out.errors {
+            errors.push(move e)
+        }
+        if !errors.is_empty() {
+            return GitScanResult {
+                findings: move total_findings,
+                bytes_scanned: total_bytes,
+                commits_scanned: total_commits,
+                skipped_content: total_skipped,
+                partial_clone: is_partial,
+                shallow: is_shallow,
+                errors: move errors,
+            }
+        }
+    }
+
+    // 3-5. Auxiliary resource scans (tag messages, notes, objects/unreachable-objects).
+    if opts.resources.tag_messages
+        || opts.resources.notes
+        || opts.resources.objects
+        || opts.resources.unreachable_objects
+    {
+        let aux_ws = std.sync.Shared.with(shared_scanner, { s =>
+            bl_scan.WorkerScratch.new(s, bl_scan.SharedCache.share(shared_cache))
+        })
+        defer bl_scan.WorkerScratch.release(move aux_ws)
+        let aux_pf_scratch = regex.Scratch.new()
+
+        if opts.resources.tag_messages {
+            if (try scan_tag_messages(
+                store,
+                refs,
+                layout.remote_info,
+                shared_scanner,
+                shared_pf,
+                finding_sink,
+                mut aux_ws,
+                mut aux_pf_scratch,
+                mut root_scratch,
+                mut total_bytes,
+                mut total_findings,
+            )) is .Err(err) {
+                errors.push(move err.msg)
+                return GitScanResult {
+                    findings: move total_findings,
+                    bytes_scanned: total_bytes,
+                    commits_scanned: total_commits,
+                    skipped_content: total_skipped,
+                    partial_clone: is_partial,
+                    shallow: is_shallow,
+                    errors: move errors,
+                }
+            }
+        }
+
+        if opts.resources.notes {
+            if (try scan_notes(
+                store,
+                refs,
+                shared_filter,
+                opts.max_commits,
+                eff_max_blob,
+                shared_scanner,
+                shared_pf,
+                finding_sink,
+                mut aux_ws,
+                mut aux_pf_scratch,
+                mut root_scratch,
+                mut total_bytes,
+                mut total_skipped,
+                mut total_findings,
+            )) is .Err(err) {
+                errors.push(move err.msg)
+                return GitScanResult {
+                    findings: move total_findings,
+                    bytes_scanned: total_bytes,
+                    commits_scanned: total_commits,
+                    skipped_content: total_skipped,
+                    partial_clone: is_partial,
+                    shallow: is_shallow,
+                    errors: move errors,
+                }
+            }
+        }
+
+        if opts.resources.objects || opts.resources.unreachable_objects {
+            if (try scan_blobs(
+                store,
+                refs,
+                !opts.resources.objects,
+                opts.max_archive_depth,
+                shared_scanner,
+                shared_pf,
+                finding_sink,
+                mut aux_ws,
+                mut aux_pf_scratch,
+                mut root_scratch,
+                mut total_bytes,
+                mut total_skipped,
+                mut total_findings,
+            )) is .Err(err) {
+                errors.push(move err.msg)
+            }
+        }
+    }
+
+    GitScanResult {
+        findings: move total_findings,
+        bytes_scanned: total_bytes,
+        commits_scanned: total_commits,
+        skipped_content: total_skipped,
+        partial_clone: is_partial,
+        shallow: is_shallow,
+        errors: move errors,
+    }
+}

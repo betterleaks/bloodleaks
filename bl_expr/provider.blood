@@ -1,0 +1,2154 @@
+namespace bl_expr
+
+/// Public dynamic value type for Betterleaks provider (`validate` / `analyze`) Expr evaluation.
+pub enum ExprVal {
+    Nil,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    Bytes { v: Vec<u8> },
+    List { items: Vec<ExprVal> },
+    Map { entries: Vec<(str, ExprVal)> },
+    FindingRef,
+    CapturesRef,
+    ComponentsRef,
+    ValidationRef,
+    HttpNs,
+    EnvNs,
+    StringsNs,
+    ValidateNs,
+    AnalysisNs,
+    CryptoNs,
+    HexNs,
+    Base64Ns,
+    TimeNs,
+    AwsNs,
+    GcpNs,
+    AzureNs,
+}
+
+pub struct ProviderHttpResp {
+    pub status: i64,
+    pub body: Vec<u8>,
+    pub headers: Vec<(str, str)>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProviderCallError {
+    pub msg: str,
+}
+
+/// Pure algebraic effect surface for provider Expr execution.
+/// `bl_expr` declares `caps: []`; live HTTP, env, clock, and cloud calls are provided by `bl_analyze`
+/// (or mocked cleanly in zero-socket unit tests).
+pub service ProviderHost {
+    fn http_request(method: str, url: str, headers: Vec<(str, str)>, body: str) -> ProviderHttpResp fails { ProviderCallError }
+    fn env_get(name: str) -> Option<str>
+    fn now_unix() -> i64
+    fn aws_validate(access_key: str, secret_key: str) -> ExprVal
+    fn gcp_validate(cred_json: str) -> ExprVal
+    fn azure_validate_storage(account: str, account_key: str) -> ExprVal
+    fn azure_validate_service_principal(tenant_id: str, client_id: str, client_secret: str) -> ExprVal
+    fn azure_validate_app_config(endpoint: str, id: str, secret: str) -> ExprVal
+    fn azure_validate_service_bus_sas(conn_str: str) -> ExprVal
+}
+
+pub struct ProviderComponent {
+    pub secret: str,
+    pub captures: Map<str, str>,
+}
+
+pub struct ProviderContext {
+    pub secret: str,
+    pub rule_id: str,
+    pub captures: Map<str, str>,
+    pub components: Vec<(str, ProviderComponent)>,
+    pub validation: Option<ExprVal>,
+    pub is_analysis: bool,
+}
+
+pub fn ProviderContext.for_validation(
+    secret: str,
+    rule_id: str,
+    captures: Map<str, str>,
+    move components: Vec<(str, ProviderComponent)>,
+) -> ProviderContext {
+    ProviderContext {
+        secret: secret.clone(),
+        rule_id: rule_id.clone(),
+        captures: captures.clone(),
+        components: move components,
+        validation: Option.None,
+        is_analysis: false,
+    }
+}
+
+pub fn ProviderContext.for_analysis(
+    secret: str,
+    rule_id: str,
+    captures: Map<str, str>,
+    move components: Vec<(str, ProviderComponent)>,
+    move validation: ExprVal,
+) -> ProviderContext {
+    ProviderContext {
+        secret: secret.clone(),
+        rule_id: rule_id.clone(),
+        captures: captures.clone(),
+        components: move components,
+        validation: Option.Some(move validation),
+        is_analysis: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ExprVal Helpers, Map Operations, and Go-Exact JSON Conversion
+// ---------------------------------------------------------------------------
+
+pub fn expr_val_clone(v: ExprVal) -> ExprVal {
+    match v {
+        .Nil => ExprVal.Nil,
+        .Bool { v: b } => ExprVal.Bool { v: b },
+        .Int { v: n } => ExprVal.Int { v: n },
+        .Float { v: f } => ExprVal.Float { v: f },
+        .Str { v: s } => ExprVal.Str { v: s.clone() },
+        .Bytes { v: bs } => ExprVal.Bytes { v: bs.clone() },
+        .List { items } => {
+            let out: Vec<ExprVal> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(expr_val_clone(items[i]))
+            }
+            ExprVal.List { items: move out }
+        },
+        .Map { entries } => {
+            let out: Vec<(str, ExprVal)> = Vec.with_capacity(entries.len())
+            for i in 0u64..entries.len() {
+                out.push((entries[i].0.clone(), expr_val_clone(entries[i].1)))
+            }
+            ExprVal.Map { entries: move out }
+        },
+        .FindingRef => ExprVal.FindingRef,
+        .CapturesRef => ExprVal.CapturesRef,
+        .ComponentsRef => ExprVal.ComponentsRef,
+        .ValidationRef => ExprVal.ValidationRef,
+        .HttpNs => ExprVal.HttpNs,
+        .EnvNs => ExprVal.EnvNs,
+        .StringsNs => ExprVal.StringsNs,
+        .ValidateNs => ExprVal.ValidateNs,
+        .AnalysisNs => ExprVal.AnalysisNs,
+        .CryptoNs => ExprVal.CryptoNs,
+        .HexNs => ExprVal.HexNs,
+        .Base64Ns => ExprVal.Base64Ns,
+        .TimeNs => ExprVal.TimeNs,
+        .AwsNs => ExprVal.AwsNs,
+        .GcpNs => ExprVal.GcpNs,
+        .AzureNs => ExprVal.AzureNs,
+    }
+}
+
+pub fn expr_map_set(mut entries: Vec<(str, ExprVal)>, key: str, move val: ExprVal) {
+    for i in 0u64..entries.len() {
+        if entries[i].0 == key {
+            entries[i] = (key.clone(), move val)
+            return
+        }
+    }
+    entries.push((key.clone(), move val))
+}
+
+pub fn expr_map_get(entries: Vec<(str, ExprVal)>, key: str) -> Option<ExprVal> {
+    for i in 0u64..entries.len() {
+        if entries[i].0 == key {
+            return Option.Some(expr_val_clone(entries[i].1))
+        }
+    }
+    Option.None
+}
+
+pub fn expr_map_has(entries: Vec<(str, ExprVal)>, key: str) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].0 == key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn expr_val_to_json_val(v: ExprVal) -> bl_types.JsonVal {
+    match v {
+        .Nil => bl_types.JsonVal.Null,
+        .Bool { v: b } => bl_types.JsonVal.Bool { v: b },
+        .Int { v: n } => bl_types.JsonVal.Int { v: n },
+        .Float { v: f } => bl_types.JsonVal.Float { v: f },
+        .Str { v: s } => bl_types.JsonVal.Str { v: s.clone() },
+        .Bytes { v: bs } => bl_types.JsonVal.Str { v: std.enc.base64_str(bs.view_of(), std.enc.Base64.Standard) },
+        .List { items } => {
+            let out: Vec<bl_types.JsonVal> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(expr_val_to_json_val(items[i]))
+            }
+            bl_types.JsonVal.Array { items: move out }
+        },
+        .Map { entries } => {
+            let out: Vec<(str, bl_types.JsonVal)> = Vec.with_capacity(entries.len())
+            for i in 0u64..entries.len() {
+                out.push((entries[i].0.clone(), expr_val_to_json_val(entries[i].1)))
+            }
+            bl_types.JsonVal.Object { entries: move out }
+        },
+        _ => bl_types.JsonVal.Null,
+    }
+}
+
+pub fn json_val_to_expr_val(v: bl_types.JsonVal) -> ExprVal {
+    match v {
+        .Null => ExprVal.Nil,
+        .Bool { v: b } => ExprVal.Bool { v: b },
+        .Int { v: n } => ExprVal.Int { v: n },
+        .Float { v: f } => ExprVal.Float { v: f },
+        .Str { v: s } => ExprVal.Str { v: s.clone() },
+        .Array { items } => {
+            let out: Vec<ExprVal> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(json_val_to_expr_val(items[i]))
+            }
+            ExprVal.List { items: move out }
+        },
+        .Object { entries } => {
+            let out: Vec<(str, ExprVal)> = Vec.with_capacity(entries.len())
+            for i in 0u64..entries.len() {
+                out.push((entries[i].0.clone(), json_val_to_expr_val(entries[i].1)))
+            }
+            ExprVal.Map { entries: move out }
+        },
+    }
+}
+
+pub fn expr_val_to_json_str(v: ExprVal) -> str {
+    let jv = expr_val_to_json_val(v)
+    let out = std.bytes.Bytes.new()
+    bl_types.push_json_val(mut out, jv)
+    bytes_to_str_lossy(out)
+}
+
+priv fn ev_json_skip_ws(d: [u8], pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < d.len && (d[i] == 32u8 || d[i] == 9u8 || d[i] == 10u8 || d[i] == 13u8) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn ev_json_parse_hex4(d: [u8], pos: u64) -> u32 fails { ExprError } {
+    if pos + 4u64 > d.len {
+        fail ExprError { msg: "truncated \\u escape in JSON" }
+    }
+    let h0 = hex_val(d[pos])
+    let h1 = hex_val(d[pos + 1u64])
+    let h2 = hex_val(d[pos + 2u64])
+    let h3 = hex_val(d[pos + 3u64])
+    if h0 >= 16u64 || h1 >= 16u64 || h2 >= 16u64 || h3 >= 16u64 {
+        fail ExprError { msg: "invalid hex digit in JSON \\u escape" }
+    }
+    ((h0 << 12u64) | (h1 << 8u64) | (h2 << 4u64) | h3).to_u32()
+}
+
+priv fn ev_json_parse_string(d: [u8], mut pos: u64) -> str fails { ExprError } {
+    if pos >= d.len || d[pos] != 34u8 {
+        fail ExprError { msg: "expected JSON string" }
+    }
+    pos += 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < d.len {
+        let start = pos
+        while pos < d.len && d[pos] >= 0x20u8 && d[pos] != 34u8 && d[pos] != 92u8 {
+            pos += 1u64
+        }
+        if pos > start {
+            out.push_bytes(d[start..pos])
+        }
+        if pos >= d.len {
+            fail ExprError { msg: "unterminated JSON string" }
+        }
+        let c = d[pos]
+        if c == 34u8 {
+            pos += 1u64
+            return bytes_to_str_lossy(out)
+        }
+        if c < 0x20u8 {
+            fail ExprError { msg: "unescaped control character in JSON string" }
+        }
+        pos += 1u64 // skip '\\'
+        if pos >= d.len {
+            fail ExprError { msg: "unterminated JSON escape" }
+        }
+        let esc = d[pos]
+        pos += 1u64
+        if esc == 34u8 { out.push_byte(34u8) }
+        else if esc == 92u8 { out.push_byte(92u8) }
+        else if esc == 47u8 { out.push_byte(47u8) }
+        else if esc == 98u8 { out.push_byte(8u8) }
+        else if esc == 102u8 { out.push_byte(12u8) }
+        else if esc == 110u8 { out.push_byte(10u8) }
+        else if esc == 114u8 { out.push_byte(13u8) }
+        else if esc == 116u8 { out.push_byte(9u8) }
+        else if esc == 117u8 {
+            let u1 = ev_json_parse_hex4(d, pos)?
+            pos += 4u64
+            if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+                if pos + 6u64 <= d.len && d[pos] == 92u8 && d[pos + 1u64] == 117u8 {
+                    let u2_opt = (try ev_json_parse_hex4(d, pos + 2u64)).ok()
+                    if u2_opt is .Some(u2) && u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                        let cp: u32 = 0x10000u32 + ((u1 - 0xd800u32) << 10u32) + (u2 - 0xdc00u32)
+                        push_utf8_scalar(mut out, cp)?
+                        pos += 6u64
+                    } else {
+                        push_utf8_scalar(mut out, 0xfffdu32)?
+                    }
+                } else {
+                    push_utf8_scalar(mut out, 0xfffdu32)?
+                }
+            } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+                push_utf8_scalar(mut out, 0xfffdu32)?
+            } else {
+                push_utf8_scalar(mut out, u1)?
+            }
+        } else {
+            fail ExprError { msg: "invalid JSON escape" }
+        }
+    }
+    fail ExprError { msg: "unterminated JSON string" }
+}
+
+priv fn ev_json_parse_val(d: [u8], mut pos: u64, depth: u64) -> ExprVal fails { ExprError } {
+    if depth > 256u64 {
+        fail ExprError { msg: "JSON nesting depth exceeded" }
+    }
+    pos = ev_json_skip_ws(d, pos)
+    if pos >= d.len {
+        fail ExprError { msg: "unexpected end of JSON" }
+    }
+    let c = d[pos]
+    if c == 123u8 { // '{'
+        pos = ev_json_skip_ws(d, pos + 1u64)
+        let entries: Vec<(str, ExprVal)> = Vec.new()
+        if pos < d.len && d[pos] == 125u8 {
+            pos += 1u64
+            return ExprVal.Map { entries: move entries }
+        }
+        loop {
+            pos = ev_json_skip_ws(d, pos)
+            let k = ev_json_parse_string(d, mut pos)?
+            pos = ev_json_skip_ws(d, pos)
+            if pos >= d.len || d[pos] != 58u8 {
+                fail ExprError { msg: "expected ':' in JSON object" }
+            }
+            pos += 1u64
+            let v = ev_json_parse_val(d, mut pos, depth + 1u64)?
+            expr_map_set(mut entries, k, move v)
+            pos = ev_json_skip_ws(d, pos)
+            if pos >= d.len {
+                fail ExprError { msg: "unterminated JSON object" }
+            }
+            if d[pos] == 125u8 {
+                pos += 1u64
+                return ExprVal.Map { entries: move entries }
+            }
+            if d[pos] != 44u8 {
+                fail ExprError { msg: "expected ',' or '}' in JSON object" }
+            }
+            pos += 1u64
+        }
+    }
+    if c == 91u8 { // '['
+        pos = ev_json_skip_ws(d, pos + 1u64)
+        let items: Vec<ExprVal> = Vec.new()
+        if pos < d.len && d[pos] == 93u8 {
+            pos += 1u64
+            return ExprVal.List { items: move items }
+        }
+        loop {
+            let v = ev_json_parse_val(d, mut pos, depth + 1u64)?
+            items.push(move v)
+            pos = ev_json_skip_ws(d, pos)
+            if pos >= d.len {
+                fail ExprError { msg: "unterminated JSON array" }
+            }
+            if d[pos] == 93u8 {
+                pos += 1u64
+                return ExprVal.List { items: move items }
+            }
+            if d[pos] != 44u8 {
+                fail ExprError { msg: "expected ',' or ']' in JSON array" }
+            }
+            pos += 1u64
+        }
+    }
+    if c == 34u8 { // '"'
+        let s = ev_json_parse_string(d, mut pos)?
+        return ExprVal.Str { v: move s }
+    }
+    if c == 116u8 { // true
+        if pos + 4u64 <= d.len && d[pos + 1u64] == 114u8 && d[pos + 2u64] == 117u8 && d[pos + 3u64] == 101u8 {
+            pos += 4u64
+            return ExprVal.Bool { v: true }
+        }
+        fail ExprError { msg: "invalid JSON literal" }
+    }
+    if c == 102u8 { // false
+        if pos + 5u64 <= d.len && d[pos + 1u64] == 97u8 && d[pos + 2u64] == 108u8 && d[pos + 3u64] == 115u8 && d[pos + 4u64] == 101u8 {
+            pos += 5u64
+            return ExprVal.Bool { v: false }
+        }
+        fail ExprError { msg: "invalid JSON literal" }
+    }
+    if c == 110u8 { // null
+        if pos + 4u64 <= d.len && d[pos + 1u64] == 117u8 && d[pos + 2u64] == 108u8 && d[pos + 3u64] == 108u8 {
+            pos += 4u64
+            return ExprVal.Nil
+        }
+        fail ExprError { msg: "invalid JSON literal" }
+    }
+    if c == 45u8 || is_digit(c) {
+        let start = pos
+        if d[pos] == 45u8 { pos += 1u64 }
+        if pos >= d.len { fail ExprError { msg: "invalid JSON number" } }
+        if d[pos] == 48u8 {
+            pos += 1u64
+        } else if d[pos] >= 49u8 && d[pos] <= 57u8 {
+            pos += 1u64
+            while pos < d.len && is_digit(d[pos]) { pos += 1u64 }
+        } else {
+            fail ExprError { msg: "invalid JSON number" }
+        }
+        if pos < d.len && d[pos] == 46u8 {
+            pos += 1u64
+            if pos >= d.len || !is_digit(d[pos]) { fail ExprError { msg: "invalid JSON number fraction" } }
+            while pos < d.len && is_digit(d[pos]) { pos += 1u64 }
+        }
+        if pos < d.len && (d[pos] == 101u8 || d[pos] == 69u8) {
+            pos += 1u64
+            if pos < d.len && (d[pos] == 43u8 || d[pos] == 45u8) { pos += 1u64 }
+            if pos >= d.len || !is_digit(d[pos]) { fail ExprError { msg: "invalid JSON number exponent" } }
+            while pos < d.len && is_digit(d[pos]) { pos += 1u64 }
+        }
+        let num_s = try { std.text.from_utf8_slice(d[start..pos])? } catch { std.Malformed { .. } => fail ExprError { msg: "invalid JSON number" } }
+        // Match Go `encoding/json.Unmarshal` into `any`: every JSON number decodes as float64.
+        let fv: f64 = try { std.num.parse_f64(num_s)? } catch { std.Malformed { .. } => fail ExprError { msg: "invalid JSON number '$num_s'" } }
+        return ExprVal.Float { v: fv }
+    }
+    fail ExprError { msg: "unexpected byte in JSON" }
+}
+
+/// Parses RFC-8259 JSON into `ExprVal` matching Go `encoding/json.Unmarshal` into `any`
+/// (all JSON numbers decode as `ExprVal.Float`).
+pub fn parse_json_to_expr_val(raw: [u8]) -> ExprVal fails { ExprError } {
+    let pos: u64 = 0u64
+    let v = ev_json_parse_val(raw, mut pos, 0u64)?
+    if ev_json_skip_ws(raw, pos) != raw.len {
+        fail ExprError { msg: "trailing bytes after JSON value" }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Provider Expression Evaluation Helpers
+// ---------------------------------------------------------------------------
+
+priv fn ev_to_bool(v: ExprVal) -> bool {
+    match v {
+        .Bool { v: b } => b,
+        .Int { v: n } => n != 0i64,
+        .Float { v: f } => f != 0.0,
+        .Str { v: s } => !s.is_empty(),
+        .Bytes { v: bs } => !bs.is_empty(),
+        .List { items } => !items.is_empty(),
+        .Map { entries } => !entries.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn ev_type_name(v: ExprVal) -> str {
+    match v {
+        .Nil => "nil",
+        .Bool { .. } => "bool",
+        .Int { .. } => "int",
+        .Float { .. } => "float",
+        .Str { .. } => "string",
+        .Bytes { .. } => "[]uint8",
+        .List { .. } => "array",
+        .Map { .. } | .FindingRef | .CapturesRef | .ComponentsRef | .ValidationRef => "map",
+        _ => "map",
+    }
+}
+
+priv fn ev_as_str(v: ExprVal) -> Option<str> {
+    match v {
+        .Str { v: s } => Option.Some(s.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn ev_as_bytes(v: ExprVal) -> Option<Vec<u8>> {
+    match v {
+        .Bytes { v: bs } => Option.Some(bs.clone()),
+        .Str { v: s } => {
+            let sb: [u8] = s
+            Option.Some(sb.to_vec())
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn ev_as_i64(v: ExprVal) -> Option<i64> {
+    match v {
+        .Int { v: n } => Option.Some(n),
+        .Float { v: f } => Option.Some(f.to_i64()),
+        _ => Option.None,
+    }
+}
+
+priv fn ev_as_f64(v: ExprVal) -> Option<f64> {
+    match v {
+        .Float { v: f } => Option.Some(f),
+        .Int { v: n } => Option.Some(n.to_f64()),
+        _ => Option.None,
+    }
+}
+
+priv fn ev_to_string_display(v: ExprVal) -> str {
+    match v {
+        .Str { v: s } => s.clone(),
+        .Int { v: n } => std.text.show(n),
+        .Float { v: f } => {
+            let out = std.bytes.Bytes.new()
+            bl_types.push_json_f64(mut out, f)
+            bytes_to_str_lossy(out)
+        },
+        .Bool { v: b } => if b { "true" } else { "false" },
+        .Bytes { v: bs } => std.text.from_utf8_lossy(bs.view_of()),
+        .Nil => "",
+        _ => expr_val_to_json_str(v),
+    }
+}
+
+priv fn ev_eq(a: ExprVal, b: ExprVal) -> bool {
+    match a {
+        .Nil => b is ExprVal.Nil,
+        .Bool { v: av } => match b { .Bool { v: bv } => av == bv, _ => false },
+        .Int { v: av } => match b {
+            .Int { v: bv } => av == bv,
+            .Float { v: bv } => av.to_f64() == bv,
+            _ => false,
+        },
+        .Float { v: av } => match b {
+            .Float { v: bv } => av == bv,
+            .Int { v: bv } => av == bv.to_f64(),
+            _ => false,
+        },
+        .Str { v: av } => match b { .Str { v: bv } => av == bv, _ => false },
+        .Bytes { v: av } => match b {
+            .Bytes { v: bv } => {
+                if av.len() != bv.len() { return false }
+                for i in 0u64..av.len() {
+                    if av[i] != bv[i] { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .List { items: ai } => match b {
+            .List { items: bi } => {
+                if ai.len() != bi.len() { return false }
+                for i in 0u64..ai.len() {
+                    if !ev_eq(ai[i], bi[i]) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Map { entries: am } => match b {
+            .Map { entries: bm } => {
+                if am.len() != bm.len() { return false }
+                for i in 0u64..am.len() {
+                    match expr_map_get(bm, am[i].0) {
+                        .Some(bv) => if !ev_eq(am[i].1, bv) { return false },
+                        .None => return false,
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn ev_cmp(a: ExprVal, b: ExprVal) -> Option<i64> {
+    match a {
+        .Int { v: av } => match b {
+            .Int { v: bv } => if av < bv { .Some(-1i64) } else if av > bv { .Some(1i64) } else { .Some(0i64) },
+            .Float { v: bv } => {
+                let af = av.to_f64()
+                if af < bv { .Some(-1i64) } else if af > bv { .Some(1i64) } else if af == bv { .Some(0i64) } else { .None }
+            },
+            _ => .None,
+        },
+        .Float { v: av } => match b {
+            .Float { v: bv } => if av < bv { .Some(-1i64) } else if av > bv { .Some(1i64) } else if av == bv { .Some(0i64) } else { .None },
+            .Int { v: bv } => {
+                let bf = bv.to_f64()
+                if av < bf { .Some(-1i64) } else if av > bf { .Some(1i64) } else if av == bf { .Some(0i64) } else { .None }
+            },
+            _ => .None,
+        },
+        .Str { v: av } => match b {
+            .Str { v: bv } => match std.bytes.cmp(av, bv) {
+                std.Ordering.Less => .Some(-1i64),
+                std.Ordering.Greater => .Some(1i64),
+                std.Ordering.Equal => .Some(0i64),
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn ev_is_all_strings(items: Vec<ExprVal>) -> bool {
+    for i in 0u64..items.len() {
+        if !(items[i] is ExprVal.Str) { return false }
+    }
+    true
+}
+
+priv fn ev_to_str_vec(v: ExprVal) -> Option<Vec<str>> {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Str { v: s } => out.push(s.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn ev_matches_any_re(target: ExprVal, re: CompiledRegex, mut scratch: regex.Scratch) -> bool {
+    match target {
+        .Str { v: s } => compiled_regex_is_match(re, s, mut scratch),
+        .List { items } => {
+            if !ev_is_all_strings(items) { return false }
+            for i in 0u64..items.len() {
+                if items[i] is .Str { v: s } {
+                    if compiled_regex_is_match(re, s, mut scratch) { return true }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn ev_contains_any_cm(target: ExprVal, cm: IcaseMultiMatcher) -> bool {
+    match target {
+        .Str { v: s } => icase_multi_contains(cm, s),
+        .List { items } => {
+            if !ev_is_all_strings(items) { return false }
+            for i in 0u64..items.len() {
+                if items[i] is .Str { v: s } {
+                    if icase_multi_contains(cm, s) { return true }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn ev_starts_with_any(target: ExprVal, prefixes: Vec<str>) -> bool {
+    if prefixes.is_empty() { return false }
+    match target {
+        .Str { v: s } => {
+            for k in 0u64..prefixes.len() {
+                if s.starts_with(prefixes[k]) { return true }
+            }
+            false
+        },
+        .List { items } => {
+            if !ev_is_all_strings(items) { return false }
+            for i in 0u64..items.len() {
+                if items[i] is .Str { v: s } {
+                    for k in 0u64..prefixes.len() {
+                        if s.starts_with(prefixes[k]) { return true }
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn ev_intersects(target: ExprVal, candidates: Vec<str>) -> bool {
+    if candidates.is_empty() { return false }
+    match target {
+        .Str { v: s } => {
+            for k in 0u64..candidates.len() {
+                if s == candidates[k] { return true }
+            }
+            false
+        },
+        .List { items } => {
+            if !ev_is_all_strings(items) { return false }
+            for i in 0u64..items.len() {
+                if items[i] is .Str { v: s } {
+                    for k in 0u64..candidates.len() {
+                        if s == candidates[k] { return true }
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Exact Go `net/url.QueryEscape` encoding.
+pub fn url_query_escape(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len + 16u64)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        {
+            out.push_byte(c)
+        } else if c == 32u8 {
+            out.push_byte(43u8) // '+'
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(std.enc.hex_digit_upper((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 0x0fu8).to_u64()))
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
+/// Formats a Unix timestamp in seconds as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_unix_rfc3339(secs: i64) -> str {
+    let day_secs: i64 = 86400i64
+    let days: i64 = if secs >= 0i64 {
+        secs / day_secs
+    } else {
+        (secs - (day_secs - 1i64)) / day_secs
+    }
+    let rem: i64 = secs - days * day_secs
+    let hh: u64 = (rem / 3600i64).to_u64()
+    let mm: u64 = ((rem % 3600i64) / 60i64).to_u64()
+    let ss: u64 = (rem % 60i64).to_u64()
+
+    let clamped = if days < std.time.CIVIL_MIN_DAY {
+        std.time.CIVIL_MIN_DAY
+    } else if days > std.time.CIVIL_MAX_DAY {
+        std.time.CIVIL_MAX_DAY
+    } else {
+        days
+    }
+    let d = std.time.civil_from_days(clamped)
+    let month_u: u64 = d.month.to_u64()
+    let day_u: u64 = d.day.to_u64()
+
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if d.year < 0i32 {
+        out.push_byte(45u8)
+        let ay: u64 = (0i64 - d.year.to_i64()).to_u64()
+        push_zero_padded_u64(mut out, ay, 4u64)
+    } else {
+        push_zero_padded_u64(mut out, d.year.to_u64(), 4u64)
+    }
+    out.push_byte(45u8)
+    push_zero_padded_u64(mut out, month_u, 2u64)
+    out.push_byte(45u8)
+    push_zero_padded_u64(mut out, day_u, 2u64)
+    out.push_byte(84u8) // 'T'
+    push_zero_padded_u64(mut out, hh, 2u64)
+    out.push_byte(58u8)
+    push_zero_padded_u64(mut out, mm, 2u64)
+    out.push_byte(58u8)
+    push_zero_padded_u64(mut out, ss, 2u64)
+    out.push_byte(90u8) // 'Z'
+    bytes_to_str_lossy(out)
+}
+
+priv fn push_zero_padded_u64(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(20u64)
+    tmp.push_u64(v)
+    let len = tmp.len()
+    if len < width {
+        for _ in 0u64..(width - len) {
+            out.push_byte(48u8)
+        }
+    }
+    out.push_bytes(tmp.view_of())
+}
+
+priv fn build_http_response_val(resp: ProviderHttpResp) -> ExprVal {
+    let body_str = std.text.from_utf8_lossy(resp.body.view_of())
+    let json_val: ExprVal = match (try parse_json_to_expr_val(resp.body.view_of())) {
+        .Ok(jv) => move jv,
+        .Err(_) => ExprVal.Map { entries: Vec.new() },
+    }
+    let hdr_entries: Vec<(str, ExprVal)> = Vec.with_capacity(resp.headers.len())
+    for i in 0u64..resp.headers.len() {
+        let lk = ascii_lower_str(resp.headers[i].0)
+        // Match Go `header.Get(k)` (first header value wins if repeated).
+        if !expr_map_has(hdr_entries, lk) {
+            hdr_entries.push((move lk, ExprVal.Str { v: resp.headers[i].1.clone() }))
+        }
+    }
+    let out: Vec<(str, ExprVal)> = Vec.with_capacity(4u64)
+    out.push(("status", ExprVal.Int { v: resp.status }))
+    out.push(("json", move json_val))
+    out.push(("headers", ExprVal.Map { entries: move hdr_entries }))
+    out.push(("body", ExprVal.Str { v: move body_str }))
+    ExprVal.Map { entries: move out }
+}
+
+priv fn extract_headers_pairs(v: ExprVal) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if v is ExprVal.Map { entries } {
+        for i in 0u64..entries.len() {
+            out.push((entries[i].0.clone(), ev_to_string_display(entries[i].1)))
+        }
+    }
+    out
+}
+
+priv fn ev_build_component_map(c: ProviderComponent) -> ExprVal {
+    let cap_entries: Vec<(str, ExprVal)> = Vec.with_capacity(c.captures.len())
+    for k in c.captures.keys_view() {
+        if c.captures.get_view(k) is .Some(v) {
+            cap_entries.push((k.clone(), ExprVal.Str { v: v.to_owned() }))
+        }
+    }
+    let entries: Vec<(str, ExprVal)> = Vec.with_capacity(2u64)
+    entries.push(("secret", ExprVal.Str { v: c.secret.clone() }))
+    entries.push(("captures", ExprVal.Map { entries: move cap_entries }))
+    ExprVal.Map { entries: move entries }
+}
+
+priv fn ev_lookup_component(ctx: ProviderContext, id: str) -> ExprVal {
+    for i in 0u64..ctx.components.len() {
+        if ctx.components[i].0 == id {
+            return ev_build_component_map(ctx.components[i].1)
+        }
+    }
+    ExprVal.Nil
+}
+
+priv fn ev_lookup_finding_field(ctx: ProviderContext, key: str) -> ExprVal {
+    if key == "secret" { return ExprVal.Str { v: ctx.secret.clone() } }
+    if key == "rule_id" { return ExprVal.Str { v: ctx.rule_id.clone() } }
+    if key == "captures" { return ExprVal.CapturesRef }
+    ExprVal.Nil
+}
+
+priv fn ev_field_access(ov: ExprVal, field: str, ctx: ProviderContext) -> ExprVal {
+    match ov {
+        .Nil => ExprVal.Nil,
+        .FindingRef => ev_lookup_finding_field(ctx, field),
+        .CapturesRef => match ctx.captures.get_view(field) {
+            .Some(v) => ExprVal.Str { v: v.to_owned() },
+            .None => ExprVal.Str { v: "" },
+        },
+        .ComponentsRef => ev_lookup_component(ctx, field),
+        .ValidationRef => match ctx.validation {
+            .Some(val_map) => ev_field_access(val_map, field, ctx),
+            .None => ExprVal.Nil,
+        },
+        .Map { entries } => expr_map_get(entries, field) ?? ExprVal.Nil,
+        _ => ExprVal.Nil,
+    }
+}
+
+priv fn ev_index_access(ov: ExprVal, iv: ExprVal, ctx: ProviderContext) -> ExprVal {
+    match ov {
+        .Nil => ExprVal.Nil,
+        .FindingRef => match iv { .Str { v: k } => ev_lookup_finding_field(ctx, k), _ => ExprVal.Nil },
+        .CapturesRef => match iv {
+            .Str { v: k } => match ctx.captures.get_view(k) {
+                .Some(v) => ExprVal.Str { v: v.to_owned() },
+                .None => ExprVal.Str { v: "" },
+            },
+            _ => ExprVal.Nil,
+        },
+        .ComponentsRef => match iv { .Str { v: k } => ev_lookup_component(ctx, k), _ => ExprVal.Nil },
+        .ValidationRef => match ctx.validation {
+            .Some(val_map) => ev_index_access(val_map, iv, ctx),
+            .None => ExprVal.Nil,
+        },
+        .Map { entries } => match iv {
+            .Str { v: k } => expr_map_get(entries, k) ?? ExprVal.Nil,
+            _ => ExprVal.Nil,
+        },
+        .List { items } => match ev_as_i64(iv) {
+            .Some(idx_i) => {
+                let n: i64 = items.len().to_i64()
+                let resolved: i64 = if idx_i < 0i64 { n + idx_i } else { idx_i }
+                if resolved >= 0i64 && resolved < n {
+                    expr_val_clone(items[resolved.to_u64()])
+                } else {
+                    ExprVal.Nil
+                }
+            },
+            .None => ExprVal.Nil,
+        },
+        .Str { v: s } => match ev_as_i64(iv) {
+            .Some(idx_i) => {
+                let n: i64 = s.len().to_i64()
+                let resolved: i64 = if idx_i < 0i64 { n + idx_i } else { idx_i }
+                if resolved >= 0i64 && resolved < n {
+                    let u = resolved.to_u64()
+                    ExprVal.Str { v: slice_str_bytes(s, u, u + 1u64) }
+                } else {
+                    ExprVal.Str { v: "" }
+                }
+            },
+            .None => ExprVal.Str { v: "" },
+        },
+        _ => ExprVal.Nil,
+    }
+}
+
+priv fn ev_slice_access(ov: ExprVal, lo_opt: Option<i64>, hi_opt: Option<i64>) -> ExprVal {
+    match ov {
+        .Str { v: s } => {
+            let n: u64 = s.len()
+            let lo: u64 = match lo_opt { .Some(v) => clamp_slice_idx(v, n), .None => 0u64 }
+            let hi: u64 = match hi_opt { .Some(v) => clamp_slice_idx(v, n), .None => n }
+            ExprVal.Str { v: slice_str_bytes(s, lo, hi) }
+        },
+        .List { items } => {
+            let n: u64 = items.len()
+            let lo: u64 = match lo_opt { .Some(v) => clamp_slice_idx(v, n), .None => 0u64 }
+            let hi: u64 = match hi_opt { .Some(v) => clamp_slice_idx(v, n), .None => n }
+            let out: Vec<ExprVal> = Vec.new()
+            if lo < hi {
+                for i in lo..hi {
+                    out.push(expr_val_clone(items[i]))
+                }
+            }
+            ExprVal.List { items: move out }
+        },
+        _ => ExprVal.Nil,
+    }
+}
+
+priv fn ev_in_op(lv: ExprVal, rv: ExprVal, ctx: ProviderContext) -> bool {
+    match rv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if ev_eq(lv, items[i]) { return true }
+            }
+            false
+        },
+        .Map { entries } => match lv {
+            .Str { v: k } => expr_map_has(entries, k),
+            _ => false,
+        },
+        .Str { v: hay } => match lv {
+            .Str { v: needle } => hay.contains(needle),
+            _ => false,
+        },
+        .CapturesRef => match lv {
+            .Str { v: k } => ctx.captures.contains(k),
+            _ => false,
+        },
+        .ComponentsRef => match lv {
+            .Str { v: k } => !(ev_lookup_component(ctx, k) is ExprVal.Nil),
+            _ => false,
+        },
+        .ValidationRef => match ctx.validation {
+            .Some(val_map) => ev_in_op(lv, val_map, ctx),
+            .None => false,
+        },
+        .FindingRef => match lv {
+            .Str { v: k } => !(ev_lookup_finding_field(ctx, k) is ExprVal.Nil),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn ev_binary(op: BinOp, move lv: ExprVal, move rv: ExprVal, ctx: ProviderContext, mut scratch: regex.Scratch) -> ExprVal {
+    if op == BinOp.Eq { return ExprVal.Bool { v: ev_eq(lv, rv) } }
+    if op == BinOp.Ne { return ExprVal.Bool { v: !ev_eq(lv, rv) } }
+    if op == BinOp.Lt { return ExprVal.Bool { v: match ev_cmp(lv, rv) { .Some(c) => c < 0i64, .None => false } } }
+    if op == BinOp.Le { return ExprVal.Bool { v: match ev_cmp(lv, rv) { .Some(c) => c <= 0i64, .None => false } } }
+    if op == BinOp.Gt { return ExprVal.Bool { v: match ev_cmp(lv, rv) { .Some(c) => c > 0i64, .None => false } } }
+    if op == BinOp.Ge { return ExprVal.Bool { v: match ev_cmp(lv, rv) { .Some(c) => c >= 0i64, .None => false } } }
+    if op == BinOp.Contains {
+        return match (lv, rv) {
+            (.Str { v: a }, .Str { v: b }) => ExprVal.Bool { v: a.contains(b) },
+            _ => ExprVal.Bool { v: false },
+        }
+    }
+    if op == BinOp.StartsWith {
+        return match (lv, rv) {
+            (.Str { v: a }, .Str { v: b }) => ExprVal.Bool { v: a.starts_with(b) },
+            _ => ExprVal.Bool { v: false },
+        }
+    }
+    if op == BinOp.EndsWith {
+        return match (lv, rv) {
+            (.Str { v: a }, .Str { v: b }) => ExprVal.Bool { v: a.ends_with(b) },
+            _ => ExprVal.Bool { v: false },
+        }
+    }
+    if op == BinOp.Matches {
+        return match (lv, rv) {
+            (.Str { v: s }, .Str { v: pat }) => {
+                let re_opt = (try compile_single_regex(pat)).ok()
+                match re_opt {
+                    .Some(m) => ExprVal.Bool { v: m.is_match_bytes_at_scratch(s, 0u64, mut scratch) },
+                    .None => ExprVal.Bool { v: false },
+                }
+            },
+            _ => ExprVal.Bool { v: false },
+        }
+    }
+    if op == BinOp.In { return ExprVal.Bool { v: ev_in_op(lv, rv, ctx) } }
+    if op == BinOp.NotIn { return ExprVal.Bool { v: !ev_in_op(lv, rv, ctx) } }
+
+    if op == BinOp.Add {
+        return match (lv, rv) {
+            (.Int { v: a }, .Int { v: b }) => ExprVal.Int { v: a + b },
+            (.Float { v: a }, .Float { v: b }) => ExprVal.Float { v: a + b },
+            (.Int { v: a }, .Float { v: b }) => ExprVal.Float { v: a.to_f64() + b },
+            (.Float { v: a }, .Int { v: b }) => ExprVal.Float { v: a + b.to_f64() },
+            (.Str { v: a }, .Str { v: b }) => {
+                let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+                out.push_str(a)
+                out.push_str(b)
+                ExprVal.Str { v: bytes_to_str_lossy(out) }
+            },
+            (.List { items: a }, .List { items: b }) => {
+                let out: Vec<ExprVal> = Vec.with_capacity(a.len() + b.len())
+                for x in move a { out.push(move x) }
+                for x in move b { out.push(move x) }
+                ExprVal.List { items: move out }
+            },
+            _ => ExprVal.Nil,
+        }
+    }
+    if op == BinOp.Sub {
+        return match (lv, rv) {
+            (.Int { v: a }, .Int { v: b }) => ExprVal.Int { v: a - b },
+            (.Float { v: a }, .Float { v: b }) => ExprVal.Float { v: a - b },
+            (.Int { v: a }, .Float { v: b }) => ExprVal.Float { v: a.to_f64() - b },
+            (.Float { v: a }, .Int { v: b }) => ExprVal.Float { v: a - b.to_f64() },
+            _ => ExprVal.Nil,
+        }
+    }
+    if op == BinOp.Mul {
+        return match (lv, rv) {
+            (.Int { v: a }, .Int { v: b }) => ExprVal.Int { v: a * b },
+            (.Float { v: a }, .Float { v: b }) => ExprVal.Float { v: a * b },
+            (.Int { v: a }, .Float { v: b }) => ExprVal.Float { v: a.to_f64() * b },
+            (.Float { v: a }, .Int { v: b }) => ExprVal.Float { v: a * b.to_f64() },
+            _ => ExprVal.Nil,
+        }
+    }
+    if op == BinOp.Div {
+        if ev_as_f64(lv) is .Some(a) && ev_as_f64(rv) is .Some(b) {
+            if b == 0.0 { return ExprVal.Float { v: 0.0 } }
+            return ExprVal.Float { v: a / b }
+        }
+        return ExprVal.Nil
+    }
+    if op == BinOp.Mod {
+        if ev_as_i64(lv) is .Some(a) && ev_as_i64(rv) is .Some(b) {
+            if b == 0i64 || (a == std.i64.MIN && b == -1i64) { return ExprVal.Int { v: 0i64 } }
+            return ExprVal.Int { v: a % b }
+        }
+        return ExprVal.Nil
+    }
+    ExprVal.Nil
+}
+
+priv struct ProvVarBinding {
+    name: str,
+    val: ExprVal,
+}
+
+priv struct LambdaFrame {
+    item: ExprVal,
+    acc: ExprVal,
+    index: i64,
+}
+
+priv fn ev_min_max(args: Vec<ExprVal>, is_max: bool) -> ExprVal {
+    if args.is_empty() { return ExprVal.Nil }
+    if args.len() == 1u64 {
+        match args[0] {
+            .List { items } => return ev_min_max(items, is_max),
+            _ => return expr_val_clone(args[0]),
+        }
+    }
+    let has_float: bool = false
+    for i in 0u64..args.len() {
+        if args[i] is ExprVal.Float { has_float = true; break }
+    }
+    if has_float {
+        let best: f64 = ev_as_f64(args[0]) ?? 0.0
+        for k in 1u64..args.len() {
+            let cur: f64 = ev_as_f64(args[k]) ?? 0.0
+            if (is_max && cur > best) || (!is_max && cur < best) { best = cur }
+        }
+        return ExprVal.Float { v: best }
+    }
+    let best: i64 = ev_as_i64(args[0]) ?? 0i64
+    for k in 1u64..args.len() {
+        let cur: i64 = ev_as_i64(args[k]) ?? 0i64
+        if (is_max && cur > best) || (!is_max && cur < best) { best = cur }
+    }
+    ExprVal.Int { v: best }
+}
+
+priv fn ev_last_index_of(hay: str, needle: str) -> i64 {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len == 0u64 { return hb.len.to_i64() }
+    if nb.len > hb.len { return -1i64 }
+    let i: u64 = hb.len - nb.len + 1u64
+    while i > 0u64 {
+        i -= 1u64
+        let matched: bool = true
+        for j in 0u64..nb.len {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn ev_sort_list(items: Vec<ExprVal>) -> Vec<ExprVal> {
+    let out: Vec<ExprVal> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        out.push(expr_val_clone(items[i]))
+    }
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = expr_val_clone(out[i])
+        let j: u64 = i
+        while j > 0u64 {
+            let gt: bool = match ev_cmp(out[j - 1u64], cur) {
+                .Some(c) => c > 0i64,
+                .None => false,
+            }
+            if !gt { break }
+            out[j] = expr_val_clone(out[j - 1u64])
+            j -= 1u64
+        }
+        out[j] = move cur
+        i += 1u64
+    }
+    out
+}
+
+priv fn eval_provider_higher_order(
+    e: CompiledExpr,
+    name: str,
+    args: Vec<u32>,
+    ctx: ProviderContext,
+    mut scratch: regex.Scratch,
+    mut vars: Vec<ProvVarBinding>,
+    mut frames: Vec<LambdaFrame>,
+) -> ExprVal needs { ProviderHost } fails { ExprError } {
+    if name == "reduce" {
+        if args.len() != 2u64 && args.len() != 3u64 {
+            fail ExprError { msg: "reduce expects 2 or 3 arguments" }
+        }
+        let arr_val = eval_provider_node(e, args[0], ctx, mut scratch, mut vars, mut frames)?
+        let items: Vec<ExprVal> = match move arr_val {
+            .List { items: xs } => move xs,
+            _ => Vec.new(),
+        }
+        let body_id: u32 = match e.nodes[args[1].to_u64()] {
+            ExprNode.Lambda { body } => body,
+            _ => args[1],
+        }
+        let acc: ExprVal = if args.len() == 3u64 {
+            eval_provider_node(e, args[2], ctx, mut scratch, mut vars, mut frames)?
+        } else {
+            if items.is_empty() { return ExprVal.Nil }
+            expr_val_clone(items[0])
+        }
+        let start_idx: u64 = if args.len() == 3u64 { 0u64 } else { 1u64 }
+        for i in start_idx..items.len() {
+            frames.push(LambdaFrame {
+                item: expr_val_clone(items[i]),
+                acc: move acc,
+                index: i.to_i64(),
+            })
+            let next_res: Result<ExprVal, ExprError> = try eval_provider_node(e, body_id, ctx, mut scratch, mut vars, mut frames)
+            frames.truncate(frames.len() - 1u64)
+            acc = next_res?
+        }
+        return acc
+    }
+
+    let arr_node = args[0]
+    let lambda_node = args[1]
+    let body_id: u32 = match e.nodes[lambda_node.to_u64()] {
+        ExprNode.Lambda { body } => body,
+        _ => lambda_node,
+    }
+    let arr_val = eval_provider_node(e, arr_node, ctx, mut scratch, mut vars, mut frames)?
+    let items: Vec<ExprVal> = match move arr_val {
+        .List { items: xs } => move xs,
+        _ => Vec.new(),
+    }
+    let n: u64 = items.len()
+    if name == "map" {
+        let out: Vec<ExprVal> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            frames.push(LambdaFrame { item: expr_val_clone(items[i]), acc: ExprVal.Nil, index: i.to_i64() })
+            let r_res: Result<ExprVal, ExprError> = try eval_provider_node(e, body_id, ctx, mut scratch, mut vars, mut frames)
+            frames.truncate(frames.len() - 1u64)
+            out.push(r_res?)
+        }
+        return ExprVal.List { items: move out }
+    }
+    if name == "filter" {
+        let out: Vec<ExprVal> = Vec.new()
+        for i in 0u64..n {
+            frames.push(LambdaFrame { item: expr_val_clone(items[i]), acc: ExprVal.Nil, index: i.to_i64() })
+            let r_res: Result<ExprVal, ExprError> = try eval_provider_node(e, body_id, ctx, mut scratch, mut vars, mut frames)
+            frames.truncate(frames.len() - 1u64)
+            let r = r_res?
+            if ev_to_bool(r) {
+                out.push(expr_val_clone(items[i]))
+            }
+        }
+        return ExprVal.List { items: move out }
+    }
+    if name == "any" {
+        for i in 0u64..n {
+            frames.push(LambdaFrame { item: expr_val_clone(items[i]), acc: ExprVal.Nil, index: i.to_i64() })
+            let r_res: Result<ExprVal, ExprError> = try eval_provider_node(e, body_id, ctx, mut scratch, mut vars, mut frames)
+            frames.truncate(frames.len() - 1u64)
+            if ev_to_bool(r_res?) { return ExprVal.Bool { v: true } }
+        }
+        return ExprVal.Bool { v: false }
+    }
+    if name == "all" {
+        for i in 0u64..n {
+            frames.push(LambdaFrame { item: expr_val_clone(items[i]), acc: ExprVal.Nil, index: i.to_i64() })
+            let r_res: Result<ExprVal, ExprError> = try eval_provider_node(e, body_id, ctx, mut scratch, mut vars, mut frames)
+            frames.truncate(frames.len() - 1u64)
+            if !ev_to_bool(r_res?) { return ExprVal.Bool { v: false } }
+        }
+        return ExprVal.Bool { v: true }
+    }
+    if name == "none" {
+        for i in 0u64..n {
+            frames.push(LambdaFrame { item: expr_val_clone(items[i]), acc: ExprVal.Nil, index: i.to_i64() })
+            let r_res: Result<ExprVal, ExprError> = try eval_provider_node(e, body_id, ctx, mut scratch, mut vars, mut frames)
+            frames.truncate(frames.len() - 1u64)
+            if ev_to_bool(r_res?) { return ExprVal.Bool { v: false } }
+        }
+        return ExprVal.Bool { v: true }
+    }
+    if name == "count" {
+        let cnt: i64 = 0i64
+        for i in 0u64..n {
+            frames.push(LambdaFrame { item: expr_val_clone(items[i]), acc: ExprVal.Nil, index: i.to_i64() })
+            let r_res: Result<ExprVal, ExprError> = try eval_provider_node(e, body_id, ctx, mut scratch, mut vars, mut frames)
+            frames.truncate(frames.len() - 1u64)
+            if ev_to_bool(r_res?) { cnt += 1i64 }
+        }
+        return ExprVal.Int { v: cnt }
+    }
+    if name == "one" {
+        let cnt: u64 = 0u64
+        for i in 0u64..n {
+            frames.push(LambdaFrame { item: expr_val_clone(items[i]), acc: ExprVal.Nil, index: i.to_i64() })
+            let r_res: Result<ExprVal, ExprError> = try eval_provider_node(e, body_id, ctx, mut scratch, mut vars, mut frames)
+            frames.truncate(frames.len() - 1u64)
+            if ev_to_bool(r_res?) {
+                cnt += 1u64
+                if cnt > 1u64 { return ExprVal.Bool { v: false } }
+            }
+        }
+        return ExprVal.Bool { v: cnt == 1u64 }
+    }
+    if name == "find" {
+        for i in 0u64..n {
+            frames.push(LambdaFrame { item: expr_val_clone(items[i]), acc: ExprVal.Nil, index: i.to_i64() })
+            let r_res: Result<ExprVal, ExprError> = try eval_provider_node(e, body_id, ctx, mut scratch, mut vars, mut frames)
+            frames.truncate(frames.len() - 1u64)
+            if ev_to_bool(r_res?) { return expr_val_clone(items[i]) }
+        }
+        return ExprVal.Nil
+    }
+    ExprVal.Nil
+}
+
+priv fn eval_provider_ns_call(
+    ov: ExprVal,
+    field: str,
+    vals: Vec<ExprVal>,
+) -> ExprVal needs { ProviderHost } fails { ExprError } {
+    match ov {
+        .HttpNs => {
+            if field == "get" && vals.len() == 2u64 {
+                let url = ev_as_str(vals[0]) ?? ""
+                let hdrs = extract_headers_pairs(vals[1])
+                let resp = try {
+                    ProviderHost.http_request("GET", url, hdrs, "")?
+                } catch {
+                    ProviderCallError { msg } => fail ExprError { msg: "http.get: $msg" },
+                }
+                return build_http_response_val(resp)
+            }
+            if field == "post" && vals.len() == 3u64 {
+                let url = ev_as_str(vals[0]) ?? ""
+                let hdrs = extract_headers_pairs(vals[1])
+                let body = ev_to_string_display(vals[2])
+                let resp = try {
+                    ProviderHost.http_request("POST", url, hdrs, body)?
+                } catch {
+                    ProviderCallError { msg } => fail ExprError { msg: "http.post: $msg" },
+                }
+                return build_http_response_val(resp)
+            }
+            fail ExprError { msg: "unknown http function 'http.$field'" }
+        },
+        .ValidateNs => {
+            if field == "unknown" && vals.len() == 1u64 {
+                let out: Vec<(str, ExprVal)> = Vec.with_capacity(2u64)
+                out.push(("result", ExprVal.Str { v: "unknown" }))
+                if vals[0] is ExprVal.Map { entries } {
+                    if expr_map_get(entries, "status") is .Some(sv) {
+                        let is_429: bool = match sv {
+                            .Int { v: n } => n == 429i64,
+                            .Float { v: f } => f == 429.0,
+                            _ => false,
+                        }
+                        if is_429 {
+                            out.push(("reason", ExprVal.Str { v: "rate limited" }))
+                        } else {
+                            let s_disp = ev_to_string_display(sv)
+                            out.push(("reason", ExprVal.Str { v: "HTTP $s_disp" }))
+                        }
+                    }
+                }
+                return ExprVal.Map { entries: move out }
+            }
+            fail ExprError { msg: "unknown validate function 'validate.$field'" }
+        },
+        .AnalysisNs => {
+            if field == "capabilities" && vals.len() == 1u64 {
+                let .Map { entries } = vals[0] else {
+                    fail ExprError { msg: "analysis.capabilities: expected an object" }
+                }
+                for i in 0u64..entries.len() {
+                    let cap_name = entries[i].0
+                    if !bl_types.is_known_capability(cap_name) {
+                        fail ExprError { msg: "analysis.capabilities: unknown capability \"$cap_name\"" }
+                    }
+                    if !(entries[i].1 is ExprVal.Bool) {
+                        fail ExprError { msg: "analysis.capabilities: \"$cap_name\" must be a boolean" }
+                    }
+                }
+                let order = bl_types.known_capabilities()
+                let out: Vec<ExprVal> = Vec.new()
+                for oi in 0u64..order.len() {
+                    let cap = order[oi]
+                    if expr_map_get(entries, cap) is .Some(ExprVal.Bool { v: true }) {
+                        out.push(ExprVal.Str { v: cap.clone() })
+                    }
+                }
+                return ExprVal.List { items: move out }
+            }
+            fail ExprError { msg: "unknown analysis function 'analysis.$field'" }
+        },
+        .EnvNs => {
+            if field == "get" && vals.len() == 1u64 {
+                let name = ev_as_str(vals[0]) ?? ""
+                return ExprVal.Str { v: ProviderHost.env_get(name) ?? "" }
+            }
+            if field == "getOrDefault" && vals.len() == 2u64 {
+                let name = ev_as_str(vals[0]) ?? ""
+                let def = ev_as_str(vals[1]) ?? ""
+                match ProviderHost.env_get(name) {
+                    .Some(v) => {
+                        if !v.is_empty() { return ExprVal.Str { v: move v } }
+                        return ExprVal.Str { v: move def }
+                    },
+                    .None => return ExprVal.Str { v: move def },
+                }
+            }
+            fail ExprError { msg: "unknown env function 'env.$field'" }
+        },
+        .StringsNs => {
+            if field == "urlQueryEscape" && vals.len() == 1u64 {
+                let s = ev_as_str(vals[0]) ?? ""
+                return ExprVal.Str { v: url_query_escape(s) }
+            }
+            if field == "splitTrim" && vals.len() == 2u64 {
+                let s = ev_as_str(vals[0]) ?? ""
+                let sep = ev_as_str(vals[1]) ?? ""
+                if sep.is_empty() {
+                    fail ExprError { msg: "strings.splitTrim: separator must not be empty" }
+                }
+                let parts = s.split(sep)
+                let out: Vec<ExprVal> = Vec.new()
+                for i in 0u64..parts.len() {
+                    let t = parts[i].trim()
+                    if !t.is_empty() {
+                        out.push(ExprVal.Str { v: move t })
+                    }
+                }
+                return ExprVal.List { items: move out }
+            }
+            if field == "obfuscate" && vals.len() == 1u64 {
+                let s = ev_as_str(vals[0]) ?? ""
+                return ExprVal.Str { v: move s }
+            }
+            fail ExprError { msg: "unknown strings function 'strings.$field'" }
+        },
+        .Base64Ns => {
+            if field == "encode" && vals.len() == 1u64 {
+                let bs = ev_as_bytes(vals[0]) ?? Vec.new<u8>()
+                return ExprVal.Str { v: std.enc.base64_str(bs.view_of(), std.enc.Base64.Standard) }
+            }
+            if field == "decode" && vals.len() == 1u64 {
+                let s = ev_as_str(vals[0]) ?? ""
+                let decoded = try {
+                    std.enc.base64_decode_vec(s, std.enc.Base64.Standard)?
+                } catch {
+                    std.Malformed { .. } => fail ExprError { msg: "base64.decode: invalid base64" },
+                }
+                return ExprVal.Bytes { v: move decoded }
+            }
+            fail ExprError { msg: "unknown base64 function 'base64.$field'" }
+        },
+        .HexNs => {
+            if field == "encode" && vals.len() == 1u64 {
+                let bs = ev_as_bytes(vals[0]) ?? Vec.new<u8>()
+                return ExprVal.Str { v: std.enc.hex_str(bs.view_of()) }
+            }
+            fail ExprError { msg: "unknown hex function 'hex.$field'" }
+        },
+        .CryptoNs => {
+            if field == "md5" && vals.len() == 1u64 {
+                let bs = ev_as_bytes(vals[0]) ?? Vec.new<u8>()
+                let sum = std.crypto.md5(bs.view_of())
+                return ExprVal.Bytes { v: sum.to_vec() }
+            }
+            if field == "sha1" && vals.len() == 1u64 {
+                let bs = ev_as_bytes(vals[0]) ?? Vec.new<u8>()
+                let sum = std.crypto.sha1(bs.view_of())
+                return ExprVal.Bytes { v: sum.to_vec() }
+            }
+            if field == "sha256" && vals.len() == 1u64 {
+                let s = ev_as_str(vals[0]) ?? ""
+                return ExprVal.Str { v: std.enc.hex_32(std.crypto.sha256(s)) }
+            }
+            if field == "hmacSha1" && vals.len() == 2u64 {
+                let key = ev_as_bytes(vals[0]) ?? Vec.new<u8>()
+                let msg = ev_as_bytes(vals[1]) ?? Vec.new<u8>()
+                let mac = std.crypto.hmac_sha1(key.view_of(), msg.view_of())
+                return ExprVal.Bytes { v: mac.to_vec() }
+            }
+            if field == "hmacSha256" && vals.len() == 2u64 {
+                let key = ev_as_bytes(vals[0]) ?? Vec.new<u8>()
+                let msg = ev_as_bytes(vals[1]) ?? Vec.new<u8>()
+                let mac = std.crypto.hmac_sha256(key.view_of(), msg.view_of())
+                return ExprVal.Bytes { v: mac.to_vec() }
+            }
+            fail ExprError { msg: "unknown crypto function 'crypto.$field'" }
+        },
+        .TimeNs => {
+            if field == "nowUnix" && vals.len() == 0u64 {
+                let ts = ProviderHost.now_unix()
+                return ExprVal.Str { v: std.text.show(ts) }
+            }
+            if field == "nowRFC3339" && vals.len() == 0u64 {
+                let ts = ProviderHost.now_unix()
+                return ExprVal.Str { v: format_unix_rfc3339(ts) }
+            }
+            fail ExprError { msg: "unknown time function 'time.$field'" }
+        },
+        .AwsNs => {
+            if field == "validate" && vals.len() == 2u64 {
+                let ak = ev_as_str(vals[0]) ?? ""
+                let sk = ev_as_str(vals[1]) ?? ""
+                return ProviderHost.aws_validate(ak, sk)
+            }
+            fail ExprError { msg: "unknown aws function 'aws.$field'" }
+        },
+        .GcpNs => {
+            if field == "validate" && vals.len() == 1u64 {
+                let cj = ev_as_str(vals[0]) ?? ""
+                return ProviderHost.gcp_validate(cj)
+            }
+            fail ExprError { msg: "unknown gcp function 'gcp.$field'" }
+        },
+        .AzureNs => {
+            if field == "validateStorage" && vals.len() == 2u64 {
+                return ProviderHost.azure_validate_storage(ev_as_str(vals[0]) ?? "", ev_as_str(vals[1]) ?? "")
+            }
+            if field == "validateServicePrincipal" && vals.len() == 3u64 {
+                return ProviderHost.azure_validate_service_principal(
+                    ev_as_str(vals[0]) ?? "",
+                    ev_as_str(vals[1]) ?? "",
+                    ev_as_str(vals[2]) ?? "",
+                )
+            }
+            if field == "validateAppConfig" && vals.len() == 3u64 {
+                return ProviderHost.azure_validate_app_config(
+                    ev_as_str(vals[0]) ?? "",
+                    ev_as_str(vals[1]) ?? "",
+                    ev_as_str(vals[2]) ?? "",
+                )
+            }
+            if field == "validateServiceBusSAS" && vals.len() == 1u64 {
+                return ProviderHost.azure_validate_service_bus_sas(ev_as_str(vals[0]) ?? "")
+            }
+            fail ExprError { msg: "unknown azure function 'azure.$field'" }
+        },
+        _ => fail ExprError { msg: "cannot call method '$field' on non-namespace value" },
+    }
+}
+
+priv fn eval_provider_call(
+    e: CompiledExpr,
+    callee: u32,
+    args: Vec<u32>,
+    ctx: ProviderContext,
+    mut scratch: regex.Scratch,
+    mut vars: Vec<ProvVarBinding>,
+    mut frames: Vec<LambdaFrame>,
+) -> ExprVal needs { ProviderHost } fails { ExprError } {
+    // Namespaced call: ns.fn(...)
+    match e.nodes[callee.to_u64()] {
+        ExprNode.Member { obj, field, .. } => {
+            let ov = eval_provider_node(e, obj, ctx, mut scratch, mut vars, mut frames)?
+            let vals: Vec<ExprVal> = Vec.with_capacity(args.len())
+            for i in 0u64..args.len() {
+                vals.push(eval_provider_node(e, args[i], ctx, mut scratch, mut vars, mut frames)?)
+            }
+            return eval_provider_ns_call(ov, field, vals)?
+        },
+        _ => {},
+    }
+
+    let name: str = match e.nodes[callee.to_u64()] {
+        ExprNode.Ident { name: n } => n.clone(),
+        _ => fail ExprError { msg: "expression is not callable" },
+    }
+
+    // Higher-order functions with lazy lambda body
+    if (name == "reduce" && (args.len() == 2u64 || args.len() == 3u64))
+        || (args.len() == 2u64
+            && (name == "map" || name == "filter" || name == "any" || name == "all"
+                || name == "none" || name == "count" || name == "one" || name == "find"))
+    {
+        return eval_provider_higher_order(e, name, args, ctx, mut scratch, mut vars, mut frames)?
+    }
+
+    // Eagerly evaluate all arguments
+    let vals: Vec<ExprVal> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        vals.push(eval_provider_node(e, args[i], ctx, mut scratch, mut vars, mut frames)?)
+    }
+
+    if name == "type" && vals.len() == 1u64 {
+        return ExprVal.Str { v: ev_type_name(vals[0]).clone() }
+    }
+    if name == "get" && vals.len() == 2u64 {
+        return ev_index_access(vals[0], vals[1], ctx)
+    }
+    if name == "bytes" && vals.len() == 1u64 {
+        let bs = ev_as_bytes(vals[0]) ?? Vec.new<u8>()
+        return ExprVal.Bytes { v: move bs }
+    }
+    if name == "toJSON" && vals.len() == 1u64 {
+        return ExprVal.Str { v: expr_val_to_json_str(vals[0]) }
+    }
+    if name == "len" && vals.len() == 1u64 {
+        return match vals[0] {
+            .Str { v: s } => ExprVal.Int { v: s.len().to_i64() },
+            .Bytes { v: bs } => ExprVal.Int { v: bs.len().to_i64() },
+            .List { items } => ExprVal.Int { v: items.len().to_i64() },
+            .Map { entries } => ExprVal.Int { v: entries.len().to_i64() },
+            .CapturesRef => ExprVal.Int { v: ctx.captures.len().to_i64() },
+            .ComponentsRef => ExprVal.Int { v: ctx.components.len().to_i64() },
+            _ => ExprVal.Int { v: 0i64 },
+        }
+    }
+    if name == "string" && vals.len() == 1u64 {
+        return ExprVal.Str { v: ev_to_string_display(vals[0]) }
+    }
+    if name == "int" && vals.len() == 1u64 {
+        return match vals[0] {
+            .Int { v: n } => ExprVal.Int { v: n },
+            .Float { v: f } => ExprVal.Int { v: f.to_i64() },
+            .Bool { v: b } => ExprVal.Int { v: if b { 1i64 } else { 0i64 } },
+            .Str { v: s } => ExprVal.Int {
+                v: try { std.num.parse_i64(s.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 },
+            },
+            _ => ExprVal.Int { v: 0i64 },
+        }
+    }
+    if name == "float" && vals.len() == 1u64 {
+        return match vals[0] {
+            .Float { v: f } => ExprVal.Float { v: f },
+            .Int { v: n } => ExprVal.Float { v: n.to_f64() },
+            .Bool { v: b } => ExprVal.Float { v: if b { 1.0 } else { 0.0 } },
+            .Str { v: s } => ExprVal.Float {
+                v: try { std.num.parse_f64(s.trim())? } catch { std.Malformed { .. } => 0.0 },
+            },
+            _ => ExprVal.Float { v: 0.0 },
+        }
+    }
+    if name == "lower" && vals.len() == 1u64 {
+        return ExprVal.Str { v: ascii_lower_str(ev_as_str(vals[0]) ?? "") }
+    }
+    if name == "upper" && vals.len() == 1u64 {
+        return ExprVal.Str { v: ascii_upper_str(ev_as_str(vals[0]) ?? "") }
+    }
+    if name == "trim" && vals.len() >= 1u64 {
+        let s = ev_as_str(vals[0]) ?? ""
+        if vals.len() == 1u64 { return ExprVal.Str { v: s.trim() } }
+        let cut = ev_as_str(vals[1]) ?? ""
+        return ExprVal.Str { v: trim_cutset(s, cut) }
+    }
+    if name == "trimPrefix" && vals.len() == 2u64 {
+        let s = ev_as_str(vals[0]) ?? ""
+        let pref = ev_as_str(vals[1]) ?? ""
+        if s.starts_with(pref) { return ExprVal.Str { v: slice_str_bytes(s, pref.len(), s.len()) } }
+        return ExprVal.Str { v: move s }
+    }
+    if name == "trimSuffix" && vals.len() == 2u64 {
+        let s = ev_as_str(vals[0]) ?? ""
+        let suf = ev_as_str(vals[1]) ?? ""
+        if s.ends_with(suf) { return ExprVal.Str { v: slice_str_bytes(s, 0u64, s.len() - suf.len()) } }
+        return ExprVal.Str { v: move s }
+    }
+    if name == "split" && vals.len() >= 2u64 {
+        let s = ev_as_str(vals[0]) ?? ""
+        let sep = ev_as_str(vals[1]) ?? ""
+        let parts = split_go(s, sep)
+        let out: Vec<ExprVal> = Vec.with_capacity(parts.len())
+        for i in 0u64..parts.len() { out.push(ExprVal.Str { v: parts[i].clone() }) }
+        return ExprVal.List { items: move out }
+    }
+    if name == "join" && vals.len() >= 1u64 {
+        let sep = if vals.len() >= 2u64 { ev_as_str(vals[1]) ?? "" } else { "" }
+        if vals[0] is ExprVal.List { items } {
+            let out = std.bytes.Bytes.new()
+            for k in 0u64..items.len() {
+                if k > 0u64 { out.push_str(sep) }
+                if items[k] is ExprVal.Str { v: part } { out.push_str(part) }
+            }
+            return ExprVal.Str { v: bytes_to_str_lossy(out) }
+        }
+        return ExprVal.Str { v: "" }
+    }
+    if name == "replace" && (vals.len() == 3u64 || vals.len() == 4u64) {
+        let s = ev_as_str(vals[0]) ?? ""
+        let old = ev_as_str(vals[1]) ?? ""
+        let new_s = ev_as_str(vals[2]) ?? ""
+        let limit: i64 = if vals.len() == 4u64 { ev_as_i64(vals[3]) ?? -1i64 } else { -1i64 }
+        return ExprVal.Str { v: replace_n(s, old, new_s, limit) }
+    }
+    if name == "repeat" && vals.len() == 2u64 {
+        return ExprVal.Str { v: repeat_str(ev_as_str(vals[0]) ?? "", ev_as_i64(vals[1]) ?? 0i64) }
+    }
+    if name == "lastIndexOf" && vals.len() == 2u64 {
+        return ExprVal.Int { v: ev_last_index_of(ev_as_str(vals[0]) ?? "", ev_as_str(vals[1]) ?? "") }
+    }
+    if name == "first" && vals.len() == 1u64 {
+        if vals[0] is ExprVal.List { items } && !items.is_empty() {
+            return expr_val_clone(items[0])
+        }
+        return ExprVal.Nil
+    }
+    if name == "last" && vals.len() == 1u64 {
+        if vals[0] is ExprVal.List { items } && !items.is_empty() {
+            return expr_val_clone(items[items.len() - 1u64])
+        }
+        return ExprVal.Nil
+    }
+    if name == "take" && vals.len() == 2u64 {
+        let n_i = ev_as_i64(vals[1]) ?? 0i64
+        let out: Vec<ExprVal> = Vec.new()
+        if n_i > 0i64 && vals[0] is ExprVal.List { items } {
+            let take_n: u64 = if n_i.to_u64() < items.len() { n_i.to_u64() } else { items.len() }
+            for i in 0u64..take_n {
+                out.push(expr_val_clone(items[i]))
+            }
+        }
+        return ExprVal.List { items: move out }
+    }
+    if name == "flatten" && vals.len() == 1u64 {
+        let out: Vec<ExprVal> = Vec.new()
+        if vals[0] is ExprVal.List { items } {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .List { items: sub } => {
+                        for j in 0u64..sub.len() {
+                            out.push(expr_val_clone(sub[j]))
+                        }
+                    },
+                    _ => out.push(expr_val_clone(items[i])),
+                }
+            }
+        }
+        return ExprVal.List { items: move out }
+    }
+    if name == "uniq" && vals.len() == 1u64 {
+        let out: Vec<ExprVal> = Vec.new()
+        if vals[0] is ExprVal.List { items } {
+            for i in 0u64..items.len() {
+                let dup: bool = false
+                for j in 0u64..out.len() {
+                    if ev_eq(out[j], items[i]) { dup = true; break }
+                }
+                if !dup { out.push(expr_val_clone(items[i])) }
+            }
+        }
+        return ExprVal.List { items: move out }
+    }
+    if name == "concat" {
+        let out: Vec<ExprVal> = Vec.new()
+        for i in 0u64..vals.len() {
+            if vals[i] is ExprVal.List { items } {
+                for j in 0u64..items.len() {
+                    out.push(expr_val_clone(items[j]))
+                }
+            }
+        }
+        return ExprVal.List { items: move out }
+    }
+    if name == "sort" && vals.len() == 1u64 {
+        if vals[0] is ExprVal.List { items } {
+            return ExprVal.List { items: ev_sort_list(items) }
+        }
+        return ExprVal.List { items: Vec.new() }
+    }
+    if name == "toPairs" && vals.len() == 1u64 {
+        let out: Vec<ExprVal> = Vec.new()
+        if vals[0] is ExprVal.Map { entries } {
+            for i in 0u64..entries.len() {
+                let pair: Vec<ExprVal> = Vec.with_capacity(2u64)
+                pair.push(ExprVal.Str { v: entries[i].0.clone() })
+                pair.push(expr_val_clone(entries[i].1))
+                out.push(ExprVal.List { items: move pair })
+            }
+        }
+        return ExprVal.List { items: move out }
+    }
+    if name == "fromPairs" && vals.len() == 1u64 {
+        let entries: Vec<(str, ExprVal)> = Vec.new()
+        if vals[0] is ExprVal.List { items } {
+            for i in 0u64..items.len() {
+                if items[i] is ExprVal.List { items: pair } && pair.len() == 2u64 {
+                    let k = ev_to_string_display(pair[0])
+                    expr_map_set(mut entries, k, expr_val_clone(pair[1]))
+                }
+            }
+        }
+        return ExprVal.Map { entries: move entries }
+    }
+    if name == "fromBase64" && vals.len() == 1u64 {
+        return ExprVal.Str { v: decode_from_base64(ev_as_str(vals[0]) ?? "") }
+    }
+    if name == "min" { return ev_min_max(vals, false) }
+    if name == "max" { return ev_min_max(vals, true) }
+    if name == "entropy" && vals.len() == 1u64 {
+        return ExprVal.Float { v: shannon_entropy(ev_as_str(vals[0]) ?? "") }
+    }
+    if name == "matchesAny" && vals.len() == 2u64 {
+        if ev_to_str_vec(vals[1]) is .Some(pats) {
+            if (try compile_joined_regex(pats)).ok() is .Some(re) {
+                return ExprVal.Bool { v: ev_matches_any_re(vals[0], re, mut scratch) }
+            }
+        }
+        return ExprVal.Bool { v: false }
+    }
+    if name == "containsAny" && vals.len() == 2u64 {
+        if ev_to_str_vec(vals[1]) is .Some(terms) {
+            return ExprVal.Bool { v: ev_contains_any_cm(vals[0], compile_icase_multi(terms)) }
+        }
+        return ExprVal.Bool { v: false }
+    }
+    if name == "startsWithAny" && vals.len() == 2u64 {
+        if ev_to_str_vec(vals[1]) is .Some(prefixes) {
+            return ExprVal.Bool { v: ev_starts_with_any(vals[0], prefixes) }
+        }
+        return ExprVal.Bool { v: false }
+    }
+    if name == "intersects" && vals.len() == 2u64 {
+        if ev_to_str_vec(vals[1]) is .Some(cands) {
+            return ExprVal.Bool { v: ev_intersects(vals[0], cands) }
+        }
+        return ExprVal.Bool { v: false }
+    }
+    if name == "findMatch" && vals.len() == 2u64 {
+        let s = ev_as_str(vals[0]) ?? ""
+        let pat = ev_as_str(vals[1]) ?? ""
+        if (try compile_single_regex(pat)).ok() is .Some(m) {
+            let re = CompiledRegex.Single { m: move m }
+            return ExprVal.Str { v: compiled_regex_find(re, s, mut scratch) }
+        }
+        return ExprVal.Str { v: "" }
+    }
+    fail ExprError { msg: "unknown function '$name'" }
+}
+
+priv fn eval_provider_node(
+    e: CompiledExpr,
+    node_id: u32,
+    ctx: ProviderContext,
+    mut scratch: regex.Scratch,
+    mut vars: Vec<ProvVarBinding>,
+    mut frames: Vec<LambdaFrame>,
+) -> ExprVal needs { ProviderHost } fails { ExprError } {
+    match e.nodes[node_id.to_u64()] {
+        ExprNode.LitBool { v } => ExprVal.Bool { v },
+        ExprNode.LitInt { v } => ExprVal.Int { v },
+        ExprNode.LitFloat { v } => ExprVal.Float { v },
+        ExprNode.LitStr { v } => ExprVal.Str { v: v.clone() },
+        ExprNode.LitNil => ExprVal.Nil,
+        ExprNode.Ident { name } => {
+            let i: u64 = vars.len()
+            while i > 0u64 {
+                i -= 1u64
+                if vars[i].name == name {
+                    return expr_val_clone(vars[i].val)
+                }
+            }
+            if name == "finding" { return ExprVal.FindingRef }
+            if name == "components" { return ExprVal.ComponentsRef }
+            if name == "validation" && ctx.is_analysis { return ExprVal.ValidationRef }
+            if name == "analysis" && ctx.is_analysis { return ExprVal.AnalysisNs }
+            if name == "http" { return ExprVal.HttpNs }
+            if name == "env" { return ExprVal.EnvNs }
+            if name == "strings" { return ExprVal.StringsNs }
+            if name == "validate" { return ExprVal.ValidateNs }
+            if name == "crypto" { return ExprVal.CryptoNs }
+            if name == "hex" { return ExprVal.HexNs }
+            if name == "base64" { return ExprVal.Base64Ns }
+            if name == "time" { return ExprVal.TimeNs }
+            if name == "aws" { return ExprVal.AwsNs }
+            if name == "gcp" { return ExprVal.GcpNs }
+            if name == "azure" { return ExprVal.AzureNs }
+            ExprVal.Nil
+        },
+        ExprNode.HashItem => {
+            if frames.is_empty() { ExprVal.Nil } else { expr_val_clone(frames[frames.len() - 1u64].item) }
+        },
+        ExprNode.HashAcc => {
+            if frames.is_empty() { ExprVal.Nil } else { expr_val_clone(frames[frames.len() - 1u64].acc) }
+        },
+        ExprNode.HashIndex => {
+            if frames.is_empty() { ExprVal.Int { v: 0i64 } } else { ExprVal.Int { v: frames[frames.len() - 1u64].index } }
+        },
+        ExprNode.List { items } => {
+            let out: Vec<ExprVal> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(eval_provider_node(e, items[i], ctx, mut scratch, mut vars, mut frames)?)
+            }
+            ExprVal.List { items: move out }
+        },
+        ExprNode.MapLit { keys, vals } => {
+            let entries: Vec<(str, ExprVal)> = Vec.with_capacity(keys.len())
+            for i in 0u64..keys.len() {
+                let kv = eval_provider_node(e, keys[i], ctx, mut scratch, mut vars, mut frames)?
+                let vv = eval_provider_node(e, vals[i], ctx, mut scratch, mut vars, mut frames)?
+                expr_map_set(mut entries, ev_to_string_display(kv), move vv)
+            }
+            ExprVal.Map { entries: move entries }
+        },
+        ExprNode.Lambda { .. } => ExprVal.Nil,
+        ExprNode.Unary { op, expr } => {
+            let v = eval_provider_node(e, expr, ctx, mut scratch, mut vars, mut frames)?
+            if op == UnOp.Not { return ExprVal.Bool { v: !ev_to_bool(v) } }
+            if op == UnOp.Neg {
+                return match v {
+                    .Int { v: n } => ExprVal.Int { v: 0i64 - n },
+                    .Float { v: f } => ExprVal.Float { v: 0.0 - f },
+                    _ => ExprVal.Int { v: 0i64 },
+                }
+            }
+            v
+        },
+        ExprNode.Binary { op, lhs, rhs } => {
+            if op == BinOp.Or {
+                let lv = eval_provider_node(e, lhs, ctx, mut scratch, mut vars, mut frames)?
+                if ev_to_bool(lv) { return ExprVal.Bool { v: true } }
+                let rv = eval_provider_node(e, rhs, ctx, mut scratch, mut vars, mut frames)?
+                return ExprVal.Bool { v: ev_to_bool(rv) }
+            }
+            if op == BinOp.And {
+                let lv = eval_provider_node(e, lhs, ctx, mut scratch, mut vars, mut frames)?
+                if !ev_to_bool(lv) { return ExprVal.Bool { v: false } }
+                let rv = eval_provider_node(e, rhs, ctx, mut scratch, mut vars, mut frames)?
+                return ExprVal.Bool { v: ev_to_bool(rv) }
+            }
+            if op == BinOp.NullCoalesce {
+                let lv = eval_provider_node(e, lhs, ctx, mut scratch, mut vars, mut frames)?
+                if !(lv is ExprVal.Nil) { return lv }
+                return eval_provider_node(e, rhs, ctx, mut scratch, mut vars, mut frames)?
+            }
+            let lv = eval_provider_node(e, lhs, ctx, mut scratch, mut vars, mut frames)?
+            let rv = eval_provider_node(e, rhs, ctx, mut scratch, mut vars, mut frames)?
+            ev_binary(op, move lv, move rv, ctx, mut scratch)
+        },
+        ExprNode.Ternary { cond, then_e, else_e } => {
+            let cv = eval_provider_node(e, cond, ctx, mut scratch, mut vars, mut frames)?
+            if ev_to_bool(cv) {
+                eval_provider_node(e, then_e, ctx, mut scratch, mut vars, mut frames)?
+            } else {
+                eval_provider_node(e, else_e, ctx, mut scratch, mut vars, mut frames)?
+            }
+        },
+        ExprNode.Let { name, val, body } => {
+            let v = eval_provider_node(e, val, ctx, mut scratch, mut vars, mut frames)?
+            if name == "_" {
+                return eval_provider_node(e, body, ctx, mut scratch, mut vars, mut frames)?
+            }
+            vars.push(ProvVarBinding { name: name.clone(), val: move v })
+            let res: Result<ExprVal, ExprError> = try eval_provider_node(e, body, ctx, mut scratch, mut vars, mut frames)
+            vars.truncate(vars.len() - 1u64)
+            res?
+        },
+        ExprNode.Member { obj, field, optional } => {
+            let ov = eval_provider_node(e, obj, ctx, mut scratch, mut vars, mut frames)?
+            if optional && (ov is ExprVal.Nil) { return ExprVal.Nil }
+            ev_field_access(ov, field, ctx)
+        },
+        ExprNode.Index { obj, idx, optional } => {
+            let ov = eval_provider_node(e, obj, ctx, mut scratch, mut vars, mut frames)?
+            if optional && (ov is ExprVal.Nil) { return ExprVal.Nil }
+            let iv = eval_provider_node(e, idx, ctx, mut scratch, mut vars, mut frames)?
+            ev_index_access(ov, iv, ctx)
+        },
+        ExprNode.Slice { obj, lo, hi } => {
+            let ov = eval_provider_node(e, obj, ctx, mut scratch, mut vars, mut frames)?
+            let lo_opt: Option<i64> = match lo {
+                .Some(lid) => ev_as_i64(eval_provider_node(e, lid, ctx, mut scratch, mut vars, mut frames)?),
+                .None => Option.None,
+            }
+            let hi_opt: Option<i64> = match hi {
+                .Some(hid) => ev_as_i64(eval_provider_node(e, hid, ctx, mut scratch, mut vars, mut frames)?),
+                .None => Option.None,
+            }
+            ev_slice_access(ov, lo_opt, hi_opt)
+        },
+        ExprNode.MatchesConst { target, re_idx } => {
+            let tv = eval_provider_node(e, target, ctx, mut scratch, mut vars, mut frames)?
+            match tv {
+                .Str { v: s } => ExprVal.Bool { v: compiled_regex_is_match(e.regexes[re_idx.to_u64()], s, mut scratch) },
+                _ => ExprVal.Bool { v: false },
+            }
+        },
+        ExprNode.MatchesAnyConst { target, re_idx } => {
+            let tv = eval_provider_node(e, target, ctx, mut scratch, mut vars, mut frames)?
+            ExprVal.Bool { v: ev_matches_any_re(tv, e.regexes[re_idx.to_u64()], mut scratch) }
+        },
+        ExprNode.FindMatchConst { target, re_idx } => {
+            let tv = eval_provider_node(e, target, ctx, mut scratch, mut vars, mut frames)?
+            match tv {
+                .Str { v: s } => ExprVal.Str { v: compiled_regex_find(e.regexes[re_idx.to_u64()], s, mut scratch) },
+                _ => ExprVal.Str { v: "" },
+            }
+        },
+        ExprNode.ContainsAnyConst { target, cm_idx } => {
+            let tv = eval_provider_node(e, target, ctx, mut scratch, mut vars, mut frames)?
+            ExprVal.Bool { v: ev_contains_any_cm(tv, e.contains_matchers[cm_idx.to_u64()]) }
+        },
+        ExprNode.StartsWithAnyConst { target, list_idx } => {
+            let tv = eval_provider_node(e, target, ctx, mut scratch, mut vars, mut frames)?
+            ExprVal.Bool { v: ev_starts_with_any(tv, e.str_lists[list_idx.to_u64()]) }
+        },
+        ExprNode.IntersectsConst { target, list_idx } => {
+            let tv = eval_provider_node(e, target, ctx, mut scratch, mut vars, mut frames)?
+            ExprVal.Bool { v: ev_intersects(tv, e.str_lists[list_idx.to_u64()]) }
+        },
+        ExprNode.Call { callee, args } => {
+            eval_provider_call(e, callee, args, ctx, mut scratch, mut vars, mut frames)?
+        },
+    }
+}
+
+/// Evaluates a compiled `validate` or `analyze` expression against `ProviderContext`
+/// using the active `ProviderHost` service layer.
+pub fn CompiledExpr.eval_provider(
+    e: CompiledExpr,
+    ctx: ProviderContext,
+    mut scratch: regex.Scratch,
+) -> ExprVal needs { ProviderHost } fails { ExprError } {
+    if e.kind is CompiledKind.Empty {
+        return ExprVal.Nil
+    }
+    let vars: Vec<ProvVarBinding> = Vec.new()
+    let frames: Vec<LambdaFrame> = Vec.new()
+    eval_provider_node(e, e.root, ctx, mut scratch, mut vars, mut frames)?
+}
+
+// ---------------------------------------------------------------------------
+// Required Capture Extraction (matches Go internal/provider/credential.go)
+// ---------------------------------------------------------------------------
+
+priv fn capture_path_from_node(nodes: Vec<ExprNode>, id: u32) -> Option<Vec<str>> {
+    match nodes[id.to_u64()] {
+        ExprNode.Ident { name } => {
+            let out: Vec<str> = Vec.with_capacity(4u64)
+            out.push(name.clone())
+            .Some(move out)
+        },
+        ExprNode.Member { obj, field, optional } => {
+            if optional { return .None }
+            let .Some(path) = capture_path_from_node(nodes, obj) else { return .None }
+            path.push(field.clone())
+            .Some(move path)
+        },
+        ExprNode.Index { obj, idx, optional } => {
+            if optional { return .None }
+            let ExprNode.LitStr { v: key } = nodes[idx.to_u64()] else { return .None }
+            let .Some(path) = capture_path_from_node(nodes, obj) else { return .None }
+            path.push(key.clone())
+            .Some(move path)
+        },
+        _ => .None,
+    }
+}
+
+priv fn walk_required_captures(
+    nodes: Vec<ExprNode>,
+    id: u32,
+    in_coalesce_lhs: bool,
+    mut primary_caps: Vec<str>,
+    mut comp_caps: Map<str, Vec<str>>,
+) {
+    if !in_coalesce_lhs {
+        if capture_path_from_node(nodes, id) is .Some(path) {
+            if path.len() == 3u64 && path[0] == "finding" && path[1] == "captures" && !path[2].is_empty() {
+                let cname = path[2]
+                let found: bool = false
+                for i in 0u64..primary_caps.len() {
+                    if primary_caps[i] == cname { found = true; break }
+                }
+                if !found {
+                    primary_caps.push(cname.clone())
+                }
+                return
+            }
+            if path.len() == 4u64 && path[0] == "components" && path[2] == "captures" && !path[3].is_empty() {
+                let cid = path[1]
+                let cname = path[3]
+                let existing: Vec<str> = Vec.new()
+                if comp_caps.get_view(cid) is .Some(v) {
+                    for i in 0u64..v.len() {
+                        existing.push(v[i].clone())
+                    }
+                }
+                let found: bool = false
+                for i in 0u64..existing.len() {
+                    if existing[i] == cname { found = true; break }
+                }
+                if !found {
+                    existing.push(cname.clone())
+                    comp_caps.insert(cid.clone(), move existing)
+                }
+                return
+            }
+        }
+    }
+    match nodes[id.to_u64()] {
+        ExprNode.List { items } => {
+            for i in 0u64..items.len() {
+                walk_required_captures(nodes, items[i], in_coalesce_lhs, mut primary_caps, mut comp_caps)
+            }
+        },
+        ExprNode.MapLit { keys, vals } => {
+            for i in 0u64..keys.len() {
+                walk_required_captures(nodes, keys[i], in_coalesce_lhs, mut primary_caps, mut comp_caps)
+                walk_required_captures(nodes, vals[i], in_coalesce_lhs, mut primary_caps, mut comp_caps)
+            }
+        },
+        ExprNode.Unary { expr, .. } => {
+            walk_required_captures(nodes, expr, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+        },
+        ExprNode.Binary { op, lhs, rhs } => {
+            let lhs_opt = in_coalesce_lhs || op == BinOp.NullCoalesce
+            walk_required_captures(nodes, lhs, lhs_opt, mut primary_caps, mut comp_caps)
+            walk_required_captures(nodes, rhs, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+        },
+        ExprNode.Ternary { cond, then_e, else_e } => {
+            walk_required_captures(nodes, cond, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+            walk_required_captures(nodes, then_e, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+            walk_required_captures(nodes, else_e, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+        },
+        ExprNode.Let { val, body, .. } => {
+            walk_required_captures(nodes, val, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+            walk_required_captures(nodes, body, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+        },
+        ExprNode.Member { obj, .. } => {
+            walk_required_captures(nodes, obj, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+        },
+        ExprNode.Index { obj, idx, .. } => {
+            walk_required_captures(nodes, obj, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+            walk_required_captures(nodes, idx, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+        },
+        ExprNode.Slice { obj, lo, hi } => {
+            walk_required_captures(nodes, obj, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+            if lo is .Some(l) { walk_required_captures(nodes, l, in_coalesce_lhs, mut primary_caps, mut comp_caps) }
+            if hi is .Some(h) { walk_required_captures(nodes, h, in_coalesce_lhs, mut primary_caps, mut comp_caps) }
+        },
+        ExprNode.Call { callee, args } => {
+            walk_required_captures(nodes, callee, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+            for i in 0u64..args.len() {
+                walk_required_captures(nodes, args[i], in_coalesce_lhs, mut primary_caps, mut comp_caps)
+            }
+        },
+        ExprNode.Lambda { body } => {
+            walk_required_captures(nodes, body, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+        },
+        ExprNode.MatchesConst { target, .. }
+        | ExprNode.MatchesAnyConst { target, .. }
+        | ExprNode.FindMatchConst { target, .. }
+        | ExprNode.ContainsAnyConst { target, .. }
+        | ExprNode.StartsWithAnyConst { target, .. }
+        | ExprNode.IntersectsConst { target, .. } => {
+            walk_required_captures(nodes, target, in_coalesce_lhs, mut primary_caps, mut comp_caps)
+        },
+        _ => {},
+    }
+}
+
+/// Extracts non-optional `finding.captures.<name>` and `components[<id>].captures.<name>` references
+/// from a compiled provider expression.
+pub fn CompiledExpr.extract_required_captures(e: CompiledExpr) -> (Vec<str>, Map<str, Vec<str>>) {
+    let p_vec: Vec<str> = Vec.new()
+    let c_map: Map<str, Vec<str>> = Map.new()
+    if !(e.kind is CompiledKind.Empty) {
+        walk_required_captures(e.nodes, e.root, false, mut p_vec, mut c_map)
+    }
+    p_vec.sort()
+    (move p_vec, move c_map)
+}

@@ -1,0 +1,967 @@
+namespace bl_git
+
+// ---------------------------------------------------------------------------
+// Synthetic Git Fixture Builders (pure Blood, zero shelling out to git)
+// ---------------------------------------------------------------------------
+
+priv fn write_loose_object(
+    objects_dir: str,
+    obj_type: bl_git_core.ObjectType,
+    body: [u8],
+) -> bl_git_core.Hash needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = bl_git_core.hash_object(obj_type, body, false)
+    let raw = std.bytes.Bytes.with_capacity(32u64 + body.len)
+    raw.push_str(bl_git_core.ObjectType.name(obj_type))
+    raw.push_byte(32u8)
+    raw.push_u64(body.len)
+    raw.push_byte(0u8)
+    raw.push_bytes(body)
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+
+    let hex = bl_git_core.Hash.to_hex(h)
+    let hb: [u8] = hex
+    let fanout = std.text.from_utf8_lossy(hb[0u64..2u64])
+    let rest = std.text.from_utf8_lossy(hb[2u64..hb.len])
+    let fan_dir = std.path.join(objects_dir, fanout)
+    std.sys.Fs.make_dir_all(fan_dir)?
+    std.sys.Fs.write(std.path.join(fan_dir, rest), compressed)?
+    h
+}
+
+priv fn build_tree_entry(mode_octal: str, name: str, h: bl_git_core.Hash, mut out: std.bytes.Bytes) {
+    out.push_str(mode_octal)
+    out.push_byte(32u8)
+    out.push_str(name)
+    out.push_byte(0u8)
+    let n = h.len.to_u64()
+    for i in 0u64..n {
+        out.push_byte(h.bytes[i])
+    }
+}
+
+priv fn write_commit_object(
+    objects_dir: str,
+    tree_hash: bl_git_core.Hash,
+    parents: Vec<bl_git_core.Hash>,
+    author_line: str,
+    message: str,
+) -> bl_git_core.Hash needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("tree ")
+    b.push_str(bl_git_core.Hash.to_hex(tree_hash))
+    b.push_byte(10u8)
+    for p in parents {
+        b.push_str("parent ")
+        b.push_str(bl_git_core.Hash.to_hex(p))
+        b.push_byte(10u8)
+    }
+    b.push_str("author ")
+    b.push_str(author_line)
+    b.push_byte(10u8)
+    b.push_str("committer ")
+    b.push_str(author_line)
+    b.push_byte(10u8)
+    b.push_byte(10u8)
+    b.push_str(message)
+    write_loose_object(objects_dir, bl_git_core.ObjectType.Commit, b.view_of())?
+}
+
+priv fn write_tag_object(
+    objects_dir: str,
+    target: bl_git_core.Hash,
+    target_type: str,
+    tag_name: str,
+    tagger_line: str,
+    message: str,
+) -> bl_git_core.Hash needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("object ")
+    b.push_str(bl_git_core.Hash.to_hex(target))
+    b.push_byte(10u8)
+    b.push_str("type ")
+    b.push_str(target_type)
+    b.push_byte(10u8)
+    b.push_str("tag ")
+    b.push_str(tag_name)
+    b.push_byte(10u8)
+    b.push_str("tagger ")
+    b.push_str(tagger_line)
+    b.push_byte(10u8)
+    b.push_byte(10u8)
+    b.push_str(message)
+    write_loose_object(objects_dir, bl_git_core.ObjectType.Tag, b.view_of())?
+}
+
+priv fn make_valid_tar_header(name: str) -> Vec<u8> {
+    let hdr: Vec<u8> = Vec.with_capacity_u8(512u64)
+    for _ in 0u64..512u64 {
+        hdr.push(0u8)
+    }
+    let nb: [u8] = name
+    for i in 0u64..nb.len {
+        hdr[i] = nb[i]
+    }
+    // USTAR magic at 257..263
+    hdr[257] = 117u8 // 'u'
+    hdr[258] = 115u8 // 's'
+    hdr[259] = 116u8 // 't'
+    hdr[260] = 97u8  // 'a'
+    hdr[261] = 114u8 // 'r'
+    hdr[262] = 0u8
+    // Checksum field spaces at 148..156
+    for i in 148u64..156u64 {
+        hdr[i] = 32u8
+    }
+    let sum: u64 = 0u64
+    for i in 0u64..512u64 {
+        sum += hdr[i].to_u64()
+    }
+    // Write 6 octal digits + NUL + space at 148..156
+    let v = sum
+    let k: u64 = 6u64
+    while k > 0u64 {
+        k -= 1u64
+        hdr[148u64 + k] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3u64
+    }
+    hdr[154] = 0u8
+    hdr[155] = 32u8
+    hdr
+}
+
+// ---------------------------------------------------------------------------
+// Archive Magic & Path Helper Tests
+// ---------------------------------------------------------------------------
+
+test "maybe_archive_magic and maybe_archive_path detect built-in formats accurately" {
+    // Gzip, Zstd, Bz2, XZ, LZ4, Lzip, MinLZ/Snappy, ZIP, RAR, 7z, Zlib
+    assert maybe_archive_magic(b"\x1f\x8b\x08\x00")
+    assert maybe_archive_magic(b"\x28\xb5\x2f\xfd\x00")
+    assert maybe_archive_magic(b"BZh91AY")
+    assert maybe_archive_magic(b"\xfd\x37\x7a\x58\x5a\x00\x00")
+    assert maybe_archive_magic(b"\x04\x22\x4d\x18\x64")
+    assert maybe_archive_magic(b"LZIP\x01\x0c")
+    assert maybe_archive_magic(b"\xff\x06\x00\x00sNaPpY")
+    assert maybe_archive_magic(b"PK\x03\x04\x14\x00")
+    assert maybe_archive_magic(b"PK\x05\x06\x00\x00")
+    assert maybe_archive_magic(b"Rar!\x1a\x07\x00")
+    assert maybe_archive_magic(b"7z\xbc\xaf\x27\x1c\x00")
+    assert maybe_archive_magic(b"\x78\x9c\x03\x00")
+
+    let tar_hdr = make_valid_tar_header("secret.txt")
+    assert maybe_archive_magic(tar_hdr.view_of())
+
+    // Plain text & plain non-archive binary (PNG) must not match.
+    assert !maybe_archive_magic(b"hello world\n")
+    assert !maybe_archive_magic(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    assert !maybe_archive_magic(b"\x00\x01\x02\x03\x04\x05")
+
+    // Archive extensions including .tar.* and case-insensitivity.
+    assert maybe_archive_path("backup.tar.gz")
+    assert maybe_archive_path("dir/archive.TGZ")
+    assert maybe_archive_path("bundle.ZIP")
+    assert maybe_archive_path("payload.br")
+    assert maybe_archive_path("a/b/c.tar.custom")
+    assert !maybe_archive_path("src/main.go")
+    assert !maybe_archive_path("README")
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Loose-Object Repository Discovery, Confinement, Refs & Revisions
+// ---------------------------------------------------------------------------
+
+test "discover_repo handles normal .git, .git pointer file, bare repo, and confinement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bl_git_disc_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Normal repository with nested subdir & file
+        let repo_dir = tmp.join("normal_repo")?
+        let git_dir = std.path.join(repo_dir, ".git")
+        let sub_dir = std.path.join(repo_dir, "src/pkg")
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.write(std.path.join(git_dir, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        let cfg = "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = git@github.com:acme/demo.git\n"
+        std.sys.Fs.write(std.path.join(git_dir, "config"), std.bytes.of_str(cfg))?
+        let file_in_repo = std.path.join(sub_dir, "app.txt")
+        std.sys.Fs.write(file_in_repo, std.bytes.of_str("hi\n"))?
+
+        let layout = discover_repo(file_in_repo, false, "")?
+        assert layout.hash_len == 20u8
+        assert !layout.sha256
+        assert layout.head_branch == "main"
+        assert layout.ref_storage == "files"
+        assert layout.remote_info.url == "https://github.com/acme/demo"
+        assert layout.remote_info.platform == "github"
+        assert !layout.is_shallow
+        assert !layout.partial_clone
+
+        // 2. .git pointer file inside repo (confined)
+        let ptr_repo = tmp.join("ptr_repo")?
+        let internal_git = std.path.join(ptr_repo, "sub_gitdir")
+        std.sys.Fs.make_dir_all(std.path.join(internal_git, "objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(internal_git, "refs"))?
+        std.sys.Fs.write(std.path.join(internal_git, "HEAD"), std.bytes.of_str("ref: refs/heads/dev\n"))?
+        std.sys.Fs.write(std.path.join(ptr_repo, ".git"), std.bytes.of_str("gitdir: sub_gitdir\n"))?
+
+        let ptr_layout = discover_repo(ptr_repo, false, "")?
+        assert ptr_layout.head_branch == "dev"
+
+        // 3. Bare repository
+        let bare_repo = tmp.join("bare.git")?
+        std.sys.Fs.make_dir_all(std.path.join(bare_repo, "objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(bare_repo, "refs"))?
+        std.sys.Fs.write(std.path.join(bare_repo, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+
+        let bare_layout = discover_repo(bare_repo, false, "")?
+        assert bare_layout.root == bare_layout.git_dir
+        assert bare_layout.git_dir == bare_layout.common_dir
+
+        // 4. External alternate rejected when allow_external_objects == false, allowed when true
+        let ext_objects = tmp.join("external_objects")?
+        std.sys.Fs.make_dir_all(ext_objects)?
+        let alt_blob_h = write_loose_object(ext_objects, bl_git_core.ObjectType.Blob, b"from-alternate\n")?
+
+        let info_dir = std.path.join(std.path.join(git_dir, "objects"), "info")
+        std.sys.Fs.make_dir_all(info_dir)?
+        let resolved_ext = std.sys.Fs.resolve(ext_objects)?
+        std.sys.Fs.write(std.path.join(info_dir, "alternates"), std.bytes.of_str("$resolved_ext\n"))?
+
+        let rejected: Result<RepoLayout, GitError> = try discover_repo(repo_dir, false, "")
+        assert rejected.is_err()
+
+        let allowed_layout = discover_repo(repo_dir, true, "")?
+        assert allowed_layout.object_dirs.len() == 2u64
+        let store = ObjectStore.open(allowed_layout, DEFAULT_MAX_BLOB_BYTES)?
+        defer ObjectStore.release(move store)
+        let scratch = StoreScratch.new()
+        let raw_opt = ObjectStore.read_blob_raw(store, alt_blob_h, 1024u64, mut scratch)?
+        let .Some(raw) = move raw_opt else { assert false; return }
+        assert std.bytes.eq(raw.view_of(), b"from-alternate\n")
+    }
+}
+
+test "loose object store: objects, shallow, refs overlay, revisions, tags, binary skip, reflogs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bl_git_loose_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let repo_dir = tmp.join("repo")?
+        let git_dir = std.path.join(repo_dir, ".git")
+        let obj_dir = std.path.join(git_dir, "objects")
+        let refs_dir = std.path.join(git_dir, "refs")
+        std.sys.Fs.make_dir_all(obj_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(refs_dir, "heads"))?
+        std.sys.Fs.make_dir_all(std.path.join(refs_dir, "tags"))?
+
+        // Create blobs: text, non-archive binary, gzip-magic binary, and oversize blob.
+        let txt_h = write_loose_object(obj_dir, bl_git_core.ObjectType.Blob, b"API_KEY=secret123\n")?
+        let bin_h = write_loose_object(
+            obj_dir,
+            bl_git_core.ObjectType.Blob,
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRbinarypayload",
+        )?
+        let gz_h = write_loose_object(
+            obj_dir,
+            bl_git_core.ObjectType.Blob,
+            b"\x1f\x8b\x08\x00\x00\x00\x00\x00fakegz",
+        )?
+        let big_buf = std.bytes.Bytes.with_capacity(2048u64)
+        for _ in 0u64..2048u64 {
+            big_buf.push_byte(65u8)
+        }
+        let big_h = write_loose_object(obj_dir, bl_git_core.ObjectType.Blob, big_buf.view_of())?
+
+        // Tree 1 -> Commit 1 (initial)
+        let t1_bytes = std.bytes.Bytes.new()
+        build_tree_entry("100644", "config.env", txt_h, mut t1_bytes)
+        let t1_h = write_loose_object(obj_dir, bl_git_core.ObjectType.Tree, t1_bytes.view_of())?
+        let c1_h = write_commit_object(
+            obj_dir,
+            t1_h,
+            Vec.new<bl_git_core.Hash>(),
+            "Alice <alice@example.com> 1700000000 +0000",
+            "initial commit\n",
+        )?
+
+        // Tree 2 -> Commit 2 (child of c1)
+        let t2_bytes = std.bytes.Bytes.new()
+        build_tree_entry("100644", "big.txt", big_h, mut t2_bytes)
+        build_tree_entry("100644", "config.env", txt_h, mut t2_bytes)
+        build_tree_entry("100644", "logo.png", bin_h, mut t2_bytes)
+        build_tree_entry("100644", "pack.gz", gz_h, mut t2_bytes)
+        let t2_h = write_loose_object(obj_dir, bl_git_core.ObjectType.Tree, t2_bytes.view_of())?
+        let p2: Vec<bl_git_core.Hash> = [c1_h]
+        let c2_h = write_commit_object(
+            obj_dir,
+            t2_h,
+            p2,
+            "Bob <bob@example.com> 1700003600 +0000",
+            "second commit adding assets\n",
+        )?
+
+        // Side commit c_side (parent c1) and merge commit c3 (parents c2, c_side)
+        let p_side: Vec<bl_git_core.Hash> = [c1_h]
+        let c_side_h = write_commit_object(
+            obj_dir,
+            t1_h,
+            p_side,
+            "Carol <carol@example.com> 1700005000 +0000",
+            "side feature\n",
+        )?
+        let p3: Vec<bl_git_core.Hash> = [c2_h, c_side_h]
+        let c3_h = write_commit_object(
+            obj_dir,
+            t2_h,
+            p3,
+            "Alice <alice@example.com> 1700007200 +0000",
+            "merge side branch\n",
+        )?
+
+        // Annotated tag v1 -> c2, and nested tag v1-outer -> v1
+        let tag1_h = write_tag_object(
+            obj_dir,
+            c2_h,
+            "commit",
+            "v1",
+            "Alice <alice@example.com> 1700004000 +0000",
+            "release v1\n",
+        )?
+        let tag2_h = write_tag_object(
+            obj_dir,
+            tag1_h,
+            "tag",
+            "v1-outer",
+            "Alice <alice@example.com> 1700004100 +0000",
+            "nested tag\n",
+        )?
+
+        // Mark c1 as a shallow boundary commit (even though c1 has no parents, let's mark c2 shallow
+        // in a separate test? Better: mark c_side shallow so c_side's parent c1 is cut off!).
+        std.sys.Fs.write(
+            std.path.join(git_dir, "shallow"),
+            std.bytes.of_str("${bl_git_core.Hash.to_hex(c_side_h)}\n"),
+        )?
+
+        // packed-refs overlaid by loose refs; also create a dotfile and .lock file to ensure ignored.
+        let packed_refs = "# pack-refs with: peeled\n${bl_git_core.Hash.to_hex(c1_h)} refs/heads/main\n${bl_git_core.Hash.to_hex(c1_h)} refs/heads/packed-only\n${bl_git_core.Hash.to_hex(tag1_h)} refs/tags/v1\n^${bl_git_core.Hash.to_hex(c2_h)}\n"
+        std.sys.Fs.write(std.path.join(git_dir, "packed-refs"), std.bytes.of_str(packed_refs))?
+        std.sys.Fs.write(
+            std.path.join(refs_dir, "heads/main"),
+            std.bytes.of_str("${bl_git_core.Hash.to_hex(c3_h)}\n"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(refs_dir, "tags/v1-outer"),
+            std.bytes.of_str("${bl_git_core.Hash.to_hex(tag2_h)}\n"),
+        )?
+        std.sys.Fs.write(std.path.join(refs_dir, "heads/.hidden"), std.bytes.of_str("invalid\n"))?
+        std.sys.Fs.write(std.path.join(refs_dir, "heads/main.lock"), std.bytes.of_str("invalid\n"))?
+        std.sys.Fs.write(std.path.join(git_dir, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+
+        // Reflogs: logs/HEAD and logs/refs/heads/main
+        let logs_dir = std.path.join(git_dir, "logs")
+        std.sys.Fs.make_dir_all(std.path.join(logs_dir, "refs/heads"))?
+        let zero40 = bl_git_core.Hash.to_hex(bl_git_core.Hash.zero(20u8))
+        let c1_hex = bl_git_core.Hash.to_hex(c1_h)
+        let c2_hex = bl_git_core.Hash.to_hex(c2_h)
+        let c3_hex = bl_git_core.Hash.to_hex(c3_h)
+        let head_log = "$zero40 $c1_hex Alice <alice@example.com> 1700000000 +0000\tcommit (initial): init\n$c1_hex $c3_hex Bob <bob@example.com> 1700007200 -0500\tmerge: side\n"
+        std.sys.Fs.write(std.path.join(logs_dir, "HEAD"), std.bytes.of_str(head_log))?
+        let main_log = "$c1_hex $c2_hex Bob <bob@example.com> 1700003600 +0000\tcommit: second\n"
+        std.sys.Fs.write(std.path.join(logs_dir, "refs/heads/main"), std.bytes.of_str(main_log))?
+
+        // Discover, load refs, open store (with max_blob_bytes = 1024 to test TooLarge!).
+        let layout = discover_repo(repo_dir, false, "")?
+        assert layout.is_shallow
+        assert layout.shallow.contains(c_side_h)
+
+        let refs = load_refs(layout)?
+        assert RefStore.resolve_head(refs) == .Some(c3_h)
+        assert RefStore.resolve_ref(refs, "refs/heads/main") == .Some(c3_h) // loose overrides packed
+        assert RefStore.resolve_ref(refs, "refs/heads/packed-only") == .Some(c1_h)
+        let all_refs = RefStore.iter_references(refs)
+        assert all_refs.len() == 5u64 // HEAD, refs/heads/main, refs/heads/packed-only, refs/tags/v1, refs/tags/v1-outer
+        assert all_refs[0].0 == "HEAD"
+        assert all_refs[0].1 == c3_h
+        assert all_refs[1].0 == "refs/heads/main"
+        assert all_refs[2].0 == "refs/heads/packed-only"
+        assert all_refs[3].0 == "refs/tags/v1"
+        assert all_refs[4].0 == "refs/tags/v1-outer"
+        assert RefStore.all_ref_names_and_targets(refs).len() == 5u64
+
+        let store = ObjectStore.open(layout, 1024u64)?
+        defer ObjectStore.release(move store)
+        let scratch = StoreScratch.new()
+
+        // Commit & shallow boundary checks
+        let c3 = ObjectStore.read_commit(store, c3_h, mut scratch)?
+        assert c3.tree_hash == t2_h
+        assert ObjectStore.commit_parents(store, c3).len() == 2u64
+        let c_side = ObjectStore.read_commit(store, c_side_h, mut scratch)?
+        assert c_side.parents.len() == 1u64
+        assert ObjectStore.commit_parents(store, c_side).is_empty() // shallow boundary!
+
+        // Tree reading (cached zero-copy Shared<Vec<u8>>)
+        let tree_shared = ObjectStore.read_tree(store, t2_h, mut scratch)?
+        let entry_count = std.sync.Shared.with(tree_shared, { raw =>
+            let iter = bl_git_core.TreeIter.new(20u8)
+            let cnt: u64 = 0u64
+            loop {
+                let res: Result<Option<bl_git_core.TreeEntry>, bl_git_core.CoreError> =
+                    try bl_git_core.parse_tree_entry(raw.view_of(), mut iter)
+                match move res {
+                    .Ok(.Some(_)) => { cnt += 1u64 },
+                    _ => break,
+                }
+            }
+            cnt
+        })
+        std.sync.Shared.release(move tree_shared)
+        assert entry_count == 4u64
+
+        // Tag reading & nested tag peeling
+        let tag1 = ObjectStore.read_tag(store, tag1_h, mut scratch)?
+        assert tag1.name == "v1"
+        assert tag1.target == c2_h
+        assert ObjectStore.peel_to_commit(store, tag2_h, mut scratch)? == .Some(c2_h)
+        assert ObjectStore.peel_to_commit(store, txt_h, mut scratch)? == .None
+
+        // Header sniffing without body inflation
+        let (bt, bsz) = ObjectStore.read_object_header(store, big_h, mut scratch)?
+        assert bt == bl_git_core.ObjectType.Blob
+        assert bsz == 2048u64
+
+        // Blob reading: text, binary skip, archive preserved, TooLarge, read_blob_raw
+        match ObjectStore.read_blob_for_scan(store, txt_h, true, false, mut scratch)? {
+            .Bytes { data } => assert std.bytes.eq(data.view_of(), b"API_KEY=secret123\n"),
+            _ => assert false,
+        }
+        match ObjectStore.read_blob_for_scan(store, bin_h, true, false, mut scratch)? {
+            .SkippedBinary => {},
+            _ => assert false,
+        }
+        match ObjectStore.read_blob_for_scan(store, gz_h, true, false, mut scratch)? {
+            .Bytes { data } => assert data.len() == 14u64,
+            _ => assert false,
+        }
+        match ObjectStore.read_blob_for_scan(store, big_h, true, false, mut scratch)? {
+            .TooLarge { size } => assert size == 2048u64,
+            _ => assert false,
+        }
+        assert ObjectStore.read_blob_raw(store, big_h, 1024u64, mut scratch)?.is_none()
+        let big_raw = ObjectStore.read_blob_raw(store, big_h, 4096u64, mut scratch)?
+        assert big_raw.is_some()
+
+        // Enumerate all loose blobs
+        let blobs = ObjectStore.all_blob_hashes(store, mut scratch)?
+        assert blobs.len() == 4u64
+
+        // Revision syntax & short SHA resolution
+        assert ObjectStore.resolve_revision(store, refs, "HEAD", mut scratch)? == c3_h
+        assert ObjectStore.resolve_revision(store, refs, "@", mut scratch)? == c3_h
+        assert ObjectStore.resolve_revision(store, refs, "main", mut scratch)? == c3_h
+        assert ObjectStore.resolve_revision(store, refs, "v1", mut scratch)? == c2_h
+        assert ObjectStore.resolve_revision(store, refs, "v1-outer^{commit}", mut scratch)? == c2_h
+        assert ObjectStore.resolve_revision(store, refs, "HEAD~1", mut scratch)? == c2_h
+        assert ObjectStore.resolve_revision(store, refs, "HEAD~2", mut scratch)? == c1_h
+        assert ObjectStore.resolve_revision(store, refs, "HEAD^", mut scratch)? == c2_h
+        assert ObjectStore.resolve_revision(store, refs, "HEAD^2", mut scratch)? == c_side_h
+        assert ObjectStore.resolve_revision(store, refs, "HEAD^{}", mut scratch)? == c3_h
+        assert ObjectStore.resolve_revision(store, refs, "HEAD^{/initial}", mut scratch)? == c1_h
+
+        let c2_bytes: [u8] = c2_hex
+        let c2_prefix = std.text.from_utf8_lossy(c2_bytes[0u64..8u64])
+        assert ObjectStore.resolve_hash_prefix(store, c2_prefix)? == .Some(c2_h)
+        assert ObjectStore.resolve_revision(store, refs, c2_prefix, mut scratch)? == c2_h
+
+        // Reflogs
+        let reflogs = read_all_reflogs(layout)
+        assert reflogs.len() == 3u64
+        let saw_head_0 = false
+        let saw_head_1 = false
+        let saw_main_0 = false
+        for e in reflogs {
+            if e.ref_name == "HEAD" && e.line_num == 1u64 {
+                assert e.selector == "HEAD@{1}"
+                assert e.old_sha == zero40
+                assert e.new_sha == c1_hex
+                assert e.actor_name == "Alice"
+                assert e.actor_email == "alice@example.com"
+                assert e.date_rfc3339 == "2023-11-14T22:13:20Z"
+                assert e.message == "commit (initial): init"
+                saw_head_1 = true
+            } else if e.ref_name == "HEAD" && e.line_num == 2u64 {
+                assert e.selector == "HEAD@{0}"
+                assert e.old_sha == c1_hex
+                assert e.new_sha == c3_hex
+                assert e.actor_name == "Bob"
+                assert e.message == "merge: side"
+                saw_head_0 = true
+            } else if e.ref_name == "refs/heads/main" && e.line_num == 1u64 {
+                assert e.selector == "refs/heads/main@{0}"
+                assert e.message == "commit: second"
+                saw_main_0 = true
+            }
+        }
+        assert saw_head_0 && saw_head_1 && saw_main_0
+    }
+}
+
+test "partial clone detection and descriptive missing object error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bl_git_partial_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let repo_dir = tmp.join("partial")?
+        let git_dir = std.path.join(repo_dir, ".git")
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects/pack"))?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+        std.sys.Fs.write(std.path.join(git_dir, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        let cfg = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialclone = origin\n[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n\tpromisor = true\n"
+        std.sys.Fs.write(std.path.join(git_dir, "config"), std.bytes.of_str(cfg))?
+
+        let layout = discover_repo(repo_dir, false, "")?
+        assert layout.partial_clone
+
+        let store = ObjectStore.open(layout, DEFAULT_MAX_BLOB_BYTES)?
+        defer ObjectStore.release(move store)
+        let scratch = StoreScratch.new()
+        let missing_h = bl_git_core.Hash.from_hex("1111111111111111111111111111111111111111")?
+        let res: Result<BlobReadResult, GitError> =
+            try ObjectStore.read_blob_for_scan(store, missing_h, false, false, mut scratch)
+        match move res {
+            .Err(err) => assert err.msg.contains("partial clone"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real Packed Repository Integration Tests (portable: guarded with exists)
+// ---------------------------------------------------------------------------
+
+priv fn find_first_blob_in_tree(
+    store: ObjectStore,
+    tree_hash: bl_git_core.Hash,
+    hash_len: u8,
+    mut scratch: StoreScratch,
+) -> Option<bl_git_core.Hash> needs { std.sys.Fs } fails { GitError } {
+    let raw_shared = ObjectStore.read_tree(store, tree_hash, mut scratch)?
+    let entries: Vec<bl_git_core.TreeEntry> = std.sync.Shared.with(raw_shared, { raw =>
+        let out: Vec<bl_git_core.TreeEntry> = Vec.new()
+        let iter = bl_git_core.TreeIter.new(hash_len)
+        loop {
+            match (try bl_git_core.parse_tree_entry(raw.view_of(), mut iter)) {
+                .Ok(.Some(e)) => out.push(move e),
+                _ => break,
+            }
+        }
+        move out
+    })
+    std.sync.Shared.release(move raw_shared)
+
+    for e in entries {
+        if e.mode == bl_git_core.MODE_REGULAR || e.mode == bl_git_core.MODE_EXECUTABLE {
+            return .Some(e.hash)
+        }
+    }
+    for e in entries {
+        if e.mode == bl_git_core.MODE_DIR {
+            if find_first_blob_in_tree(store, e.hash, hash_len, mut scratch)? is .Some(bh) {
+                return .Some(bh)
+            }
+        }
+    }
+    .None
+}
+
+test "real packed bare repo fixture: git-packed-v2 (both in-memory and PackWindows paths)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let fixture_path = "/tmp/betterleaks-bench-fixtures/git-packed-v2/repo.git"
+        if !std.sys.Fs.exists(fixture_path)? {
+            return
+        }
+
+        let layout = discover_repo(fixture_path, false, "")?
+        assert layout.root == layout.git_dir
+        assert layout.hash_len == 20u8
+
+        let refs = load_refs(layout)?
+        let .Some(head_h) = RefStore.resolve_head(refs) else {
+            assert false
+            return
+        }
+
+        // Open both default (in-memory for small pack) AND forced PackWindows (mem_cap = 0).
+        let mem_store = ObjectStore.open(layout, DEFAULT_MAX_BLOB_BYTES)?
+        defer ObjectStore.release(move mem_store)
+        let win_store = open_store_with_mem_cap(layout, DEFAULT_MAX_BLOB_BYTES, 0u64, 0u64)?
+        defer ObjectStore.release(move win_store)
+        assert ObjectStore.pack_count(mem_store) >= 1u64
+        assert ObjectStore.pack_count(win_store) == ObjectStore.pack_count(mem_store)
+
+        let s1 = StoreScratch.new()
+        let s2 = StoreScratch.new()
+
+        let c_mem = ObjectStore.read_commit(mem_store, head_h, mut s1)?
+        let c_win = ObjectStore.read_commit(win_store, head_h, mut s2)?
+        assert c_mem == c_win
+
+        let .Some(blob_h) = find_first_blob_in_tree(mem_store, c_mem.tree_hash, 20u8, mut s1)? else {
+            assert false
+            return
+        }
+        let b_mem = ObjectStore.read_blob_for_scan(mem_store, blob_h, false, false, mut s1)?
+        let b_win = ObjectStore.read_blob_for_scan(win_store, blob_h, false, false, mut s2)?
+        match (move b_mem, move b_win) {
+            (.Bytes { data: d1 }, .Bytes { data: d2 }) => {
+                assert std.bytes.eq(d1.view_of(), d2.view_of())
+                let (ht, hsz) = ObjectStore.read_object_header(win_store, blob_h, mut s2)?
+                assert ht == bl_git_core.ObjectType.Blob
+                assert hsz == d2.len()
+            },
+            _ => assert false,
+        }
+
+        let all_blobs = ObjectStore.all_blob_hashes(mem_store, mut s1)?
+        assert !all_blobs.is_empty()
+    }
+}
+
+priv fn worker_walk_commits(
+    store: ObjectStore,
+    commits: Vec<bl_git_core.Hash>,
+) -> u64 needs { std.sys.Fs } fails { GitError } {
+    let scratch = StoreScratch.new()
+    let total_entries: u64 = 0u64
+    for ch in commits {
+        let c = ObjectStore.read_commit(store, ch, mut scratch)?
+        let tree_raw = ObjectStore.read_tree(store, c.tree_hash, mut scratch)?
+        let n_entries = std.sync.Shared.with(tree_raw, { raw =>
+            let iter = bl_git_core.TreeIter.new(20u8)
+            let cnt: u64 = 0u64
+            loop {
+                match (try bl_git_core.parse_tree_entry(raw.view_of(), mut iter)) {
+                    .Ok(.Some(_)) => { cnt += 1u64 },
+                    _ => break,
+                }
+            }
+            cnt
+        })
+        std.sync.Shared.release(move tree_raw)
+        total_entries += n_entries
+    }
+    total_entries
+}
+
+test "real packed repo integration: flask remote, delta reconstruction, PackWindows & parallel workers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() {
+            return
+        }
+        let flask_path = "$home/Library/Caches/betterleaks/bench-repos/flask"
+        if !std.sys.Fs.exists(flask_path)? {
+            return
+        }
+
+        let layout = discover_repo(flask_path, false, "")?
+        assert layout.remote_info.url == "https://github.com/pallets/flask"
+        assert layout.remote_info.platform == "github"
+        assert layout.hash_len == 20u8
+
+        let refs = load_refs(layout)?
+        let .Some(head_h) = RefStore.resolve_head(refs) else {
+            assert false
+            return
+        }
+
+        let store = ObjectStore.open(layout, DEFAULT_MAX_BLOB_BYTES)?
+        defer ObjectStore.release(move store)
+        let win_store = open_store_with_mem_cap(layout, DEFAULT_MAX_BLOB_BYTES, 0u64, 0u64)?
+        defer ObjectStore.release(move win_store)
+
+        let scratch = StoreScratch.new()
+        let rev5 = ObjectStore.resolve_revision(store, refs, "HEAD~5", mut scratch)?
+        assert rev5 != head_h
+
+        // Walk 40 commits along first-parent chain to exercise deep OFS_DELTA chains.
+        let sample_commits: Vec<bl_git_core.Hash> = Vec.with_capacity(40u64)
+        let cur = head_h
+        for _ in 0u64..40u64 {
+            sample_commits.push(cur)
+            let c = ObjectStore.read_commit(store, cur, mut scratch)?
+            let c_win = ObjectStore.read_commit(win_store, cur, mut scratch)?
+            assert c == c_win
+            let parents = ObjectStore.commit_parents(store, c)
+            if parents.is_empty() {
+                break
+            }
+            cur = parents[0]
+        }
+        assert sample_commits.len() >= 20u64
+
+        // Read a blob from HEAD and verify identical reconstruction via both paths.
+        let head_c = ObjectStore.read_commit(store, head_h, mut scratch)?
+        let .Some(blob_h) = find_first_blob_in_tree(store, head_c.tree_hash, 20u8, mut scratch)? else {
+            assert false
+            return
+        }
+        let bm = ObjectStore.read_blob_for_scan(store, blob_h, true, false, mut scratch)?
+        let bw = ObjectStore.read_blob_for_scan(win_store, blob_h, true, false, mut scratch)?
+        match (move bm, move bw) {
+            (.Bytes { data: dm }, .Bytes { data: dw }) => {
+                assert !dm.is_empty()
+                assert std.bytes.eq(dm.view_of(), dw.view_of())
+            },
+            _ => assert false,
+        }
+
+        // Exercise thread-safe concurrent reads across 4 PoolTasks workers
+        // on BOTH the in-memory store and the PackWindows (Fd + 16-shard CLOCK) store!
+        let shared_copy = ObjectStore.share(store)
+        defer ObjectStore.release(move shared_copy)
+
+        let counts: Vec<u64> = std.tasks.run_workers<u64>(4u64, { wid =>
+            let res: Result<u64, GitError> = if wid < 2u64 {
+                try worker_walk_commits(shared_copy, sample_commits)
+            } else {
+                try worker_walk_commits(win_store, sample_commits)
+            }
+            match res {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+        })
+        assert counts.len() == 4u64
+        assert counts[0] > 0u64
+        assert counts[0] == counts[1]
+        assert counts[0] == counts[2]
+        assert counts[0] == counts[3]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linked Worktree Confinement, Worktree Config, Large Binary Sniff & Reftable
+// ---------------------------------------------------------------------------
+
+priv fn push_reftable_varint(mut out: std.bytes.Bytes, value: u64) {
+    let tmp: [u8; 10] = [0u8; 10]
+    let n: u64 = 0u64
+    let v = value
+    tmp[n] = (v & 0x7fu64).to_u8()
+    n += 1u64
+    while v >= 0x80u64 {
+        v = (v >> 7u64) - 1u64
+        tmp[n] = ((v & 0x7fu64) | 0x80u64).to_u8()
+        n += 1u64
+    }
+    let k = n
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(tmp[k])
+    }
+}
+
+test "linked worktree confinement, config.worktree overlay, and large loose binary early skip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bl_git_wt_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let main_repo = tmp.join("main_repo")?
+        let main_git = std.path.join(main_repo, ".git")
+        let wt_git = std.path.join(main_git, "worktrees/feat")
+        let wt_root = tmp.join("wt_feat")?
+        std.sys.Fs.make_dir_all(std.path.join(main_git, "objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(main_git, "refs/heads"))?
+        std.sys.Fs.make_dir_all(std.path.join(wt_git, "refs/worktree"))?
+        std.sys.Fs.make_dir_all(wt_root)?
+
+        let obj_dir = std.path.join(main_git, "objects")
+        // Write a >70 KiB binary blob to test streaming loose prefix sniff.
+        let big_bin = std.bytes.Bytes.with_capacity(73_728u64)
+        big_bin.push_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        for i in 0u64..73_712u64 {
+            big_bin.push_byte(((i * 31u64) & 255u64).to_u8())
+        }
+        let big_bin_h = write_loose_object(obj_dir, bl_git_core.ObjectType.Blob, big_bin.view_of())?
+
+        let tree_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", "img.png", big_bin_h, mut tree_b)
+        let tree_h = write_loose_object(obj_dir, bl_git_core.ObjectType.Tree, tree_b.view_of())?
+        let c1_h = write_commit_object(
+            obj_dir,
+            tree_h,
+            Vec.new<bl_git_core.Hash>(),
+            "Dev <dev@example.com> 1700010000 +0000",
+            "worktree commit\n",
+        )?
+        let c1_hex = bl_git_core.Hash.to_hex(c1_h)
+
+        let main_cfg = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeconfig = true\n[remote \"origin\"]\n\turl = https://github.com/org/base.git\n"
+        std.sys.Fs.write(std.path.join(main_git, "config"), std.bytes.of_str(main_cfg))?
+        let wt_cfg = "[remote \"origin\"]\n\turl = https://gitlab.com/org/worktree-override.git\n"
+        std.sys.Fs.write(std.path.join(wt_git, "config.worktree"), std.bytes.of_str(wt_cfg))?
+
+        std.sys.Fs.write(std.path.join(main_git, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(std.path.join(main_git, "refs/heads/main"), std.bytes.of_str("$c1_hex\n"))?
+        std.sys.Fs.write(std.path.join(wt_git, "commondir"), std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write(std.path.join(wt_git, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(std.path.join(wt_git, "refs/worktree/local"), std.bytes.of_str("$c1_hex\n"))?
+
+        let wt_dot_git = std.path.join(wt_root, ".git")
+        let resolved_wt_git = std.sys.Fs.resolve(wt_git)?
+        let resolved_wt_dot = std.path.join(std.sys.Fs.resolve(wt_root)?, ".git")
+        std.sys.Fs.write(wt_dot_git, std.bytes.of_str("gitdir: $resolved_wt_git\n"))?
+        std.sys.Fs.write(std.path.join(wt_git, "gitdir"), std.bytes.of_str("$resolved_wt_dot\n"))?
+
+        // Registered worktree MUST pass confinement even with allow_external_objects == false!
+        let layout = discover_repo(wt_root, false, "")?
+        assert layout.remote_info.url == "https://gitlab.com/org/worktree-override"
+        assert layout.remote_info.platform == "gitlab"
+
+        let refs = load_refs(layout)?
+        assert RefStore.resolve_head(refs) == .Some(c1_h)
+        assert RefStore.resolve_ref(refs, "refs/worktree/local") == .Some(c1_h)
+
+        let store = ObjectStore.open(layout, DEFAULT_MAX_BLOB_BYTES)?
+        defer ObjectStore.release(move store)
+        let scratch = StoreScratch.new()
+        match ObjectStore.read_blob_for_scan(store, big_bin_h, true, false, mut scratch)? {
+            .SkippedBinary => {},
+            _ => assert false,
+        }
+        // Without binary skip, the full 73,728 bytes reconstruct cleanly.
+        match ObjectStore.read_blob_for_scan(store, big_bin_h, false, false, mut scratch)? {
+            .Bytes { data } => assert data.len() == 73_728u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "reftable v1 backend reads symbolic HEAD, direct refs, and zlib reflog blocks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bl_git_rt_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let repo_dir = tmp.join("rt_repo")?
+        let git_dir = std.path.join(repo_dir, ".git")
+        let rt_dir = std.path.join(git_dir, "reftable")
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+        std.sys.Fs.make_dir_all(rt_dir)?
+        std.sys.Fs.write(std.path.join(git_dir, "HEAD"), std.bytes.of_str("ref: refs/heads/.invalid\n"))?
+        let cfg = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefstorage = reftable\n"
+        std.sys.Fs.write(std.path.join(git_dir, "config"), std.bytes.of_str(cfg))?
+
+        let target_h = bl_git_core.Hash.from_hex("0123456789abcdef0123456789abcdef01234567")?
+        let zero_h = bl_git_core.Hash.zero(20u8)
+
+        // Build a valid reftable v1 table containing 1 'r' block and 1 zlib 'g' log block.
+        let hdr = std.bytes.Bytes.with_capacity(24u64)
+        hdr.push_str("REFT")
+        hdr.push_byte(1u8) // version 1
+        hdr.push_byte(0u8)
+        hdr.push_byte(0u8)
+        hdr.push_byte(0u8) // block_size = 0 (unaligned)
+        hdr.push_u64_be(1u64) // min_update_index
+        hdr.push_u64_be(2u64) // max_update_index
+
+        // Ref block body
+        let ref_body = std.bytes.Bytes.new()
+        // Record 1: HEAD -> sym "refs/heads/main" (val_type 3)
+        push_reftable_varint(mut ref_body, 0u64)
+        push_reftable_varint(mut ref_body, (4u64 << 3u64) | 3u64)
+        ref_body.push_str("HEAD")
+        push_reftable_varint(mut ref_body, 0u64)
+        push_reftable_varint(mut ref_body, 15u64)
+        ref_body.push_str("refs/heads/main")
+        // Record 2: refs/heads/main -> direct target_h (val_type 1)
+        push_reftable_varint(mut ref_body, 0u64)
+        push_reftable_varint(mut ref_body, (15u64 << 3u64) | 1u64)
+        ref_body.push_str("refs/heads/main")
+        push_reftable_varint(mut ref_body, 0u64)
+        for i in 0u64..20u64 {
+            ref_body.push_byte(target_h.bytes[i])
+        }
+        // Restart table: 1 restart at 0 (3 bytes) + count 1 (2 bytes)
+        ref_body.push_byte(0u8)
+        ref_body.push_byte(0u8)
+        ref_body.push_byte(0u8)
+        ref_body.push_u16_be(1u16)
+
+        // Log block uncompressed body
+        let log_body = std.bytes.Bytes.new()
+        push_reftable_varint(mut log_body, 0u64)
+        push_reftable_varint(mut log_body, (13u64 << 3u64) | 1u64)
+        log_body.push_str("HEAD")
+        log_body.push_byte(0u8)
+        log_body.push_u64_be(18_446_744_073_709_551_614u64) // ~1 update index
+        for i in 0u64..20u64 {
+            log_body.push_byte(zero_h.bytes[i])
+        }
+        for i in 0u64..20u64 {
+            log_body.push_byte(target_h.bytes[i])
+        }
+        push_reftable_varint(mut log_body, 5u64)
+        log_body.push_str("Alice")
+        push_reftable_varint(mut log_body, 17u64)
+        log_body.push_str("alice@example.com")
+        push_reftable_varint(mut log_body, 1_700_000_000u64)
+        log_body.push_u16_be(0u16) // tz
+        push_reftable_varint(mut log_body, 16u64)
+        log_body.push_str("commit: rt init\n")
+        // Restart table
+        log_body.push_byte(0u8)
+        log_body.push_byte(0u8)
+        log_body.push_byte(0u8)
+        log_body.push_u16_be(1u16)
+        let log_comp = std.compress.deflate.deflate_zlib(log_body.view_of())
+
+        // Assemble reftable file
+        let tbl = std.bytes.Bytes.new()
+        tbl.push_bytes(hdr.view_of())
+        // First block ('r'): length includes header (24) + 4 + ref_body.len()
+        let ref_blk_len = (24u64 + 4u64 + ref_body.len()).to_u32()
+        tbl.push_u32_be((114u32 << 24u32) | (ref_blk_len & 0x00ff_ffffu32))
+        tbl.push_bytes(ref_body.view_of())
+
+        let log_off = tbl.len()
+        let log_blk_len = (4u64 + log_body.len()).to_u32()
+        tbl.push_u32_be((103u32 << 24u32) | (log_blk_len & 0x00ff_ffffu32))
+        tbl.push_bytes(log_comp.view_of())
+
+        // Footer: 24-byte header + 5*8 section offsets + 4-byte IEEE CRC32
+        let ftr = std.bytes.Bytes.with_capacity(68u64)
+        ftr.push_bytes(hdr.view_of())
+        ftr.push_u64_be(0u64) // ref_index
+        ftr.push_u64_be(0u64) // obj
+        ftr.push_u64_be(0u64) // obj_index
+        ftr.push_u64_be(log_off) // log offset
+        ftr.push_u64_be(0u64) // log_index
+        let crc = std.hash.crc32(ftr.view_of())
+        ftr.push_u32_be(crc)
+        tbl.push_bytes(ftr.view_of())
+
+        std.sys.Fs.write(std.path.join(rt_dir, "0001.ref"), tbl.into_vec())?
+        std.sys.Fs.write(std.path.join(rt_dir, "tables.list"), std.bytes.of_str("0001.ref\n"))?
+
+        let layout = discover_repo(repo_dir, false, "")?
+        assert layout.ref_storage == "reftable"
+        assert layout.head_branch == "main"
+
+        let refs = load_refs(layout)?
+        assert RefStore.resolve_head(refs) == .Some(target_h)
+        assert RefStore.resolve_ref(refs, "refs/heads/main") == .Some(target_h)
+
+        let logs = read_all_reflogs(layout)
+        assert logs.len() == 1u64
+        assert logs[0].ref_name == "HEAD"
+        assert logs[0].actor_name == "Alice"
+        assert logs[0].actor_email == "alice@example.com"
+        assert logs[0].message == "commit: rt init"
+        assert logs[0].new_sha == "0123456789abcdef0123456789abcdef01234567"
+    }
+}

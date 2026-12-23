@@ -1,0 +1,615 @@
+namespace bl_redact
+
+/// Default replacement string substituted for each detected secret span.
+pub const DEFAULT_REPLACEMENT: str = "[REDACTED]"
+
+priv const AC_MIN_NEEDLES: u64 = 5u64
+priv const AC_MIN_WORK_BYTES: u64 = 32_768u64
+priv const AC_MAX_PREFIX_LEN: u64 = 16u64
+priv const AC_MAX_BATCH_STATES: u64 = 2048u64
+
+@derive(std.Eq, std.Show)
+pub struct RedactError {
+    pub msg: str,
+}
+
+pub struct RedactOptions {
+    pub replacement: str = DEFAULT_REPLACEMENT,
+    pub max_decode_depth: u64 = bl_types.DEFAULT_DECODE_DEPTH,
+    pub max_span_matches: u64 = 0u64,
+    pub min_confidence: str = "",
+    pub precompile: bool = false,
+}
+
+pub fn RedactOptions.default() -> RedactOptions {
+    RedactOptions {}
+}
+
+/// First-appearance numbering table for `{n}` placeholder expansion, keyed by SHA-256 of value bytes.
+pub struct LabelTable {
+    entries: Map<str, str>,
+    count: u64,
+}
+
+pub fn LabelTable.new() -> LabelTable {
+    LabelTable { entries: Map.new(), count: 0u64 }
+}
+
+priv fn sha256_key(data: [u8]) -> str {
+    let sum = std.crypto.sha256(data)
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b = sum[i]
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+pub fn LabelTable.resolve(mut t: LabelTable, template: str, numbered: bool, value_bytes: [u8]) -> str {
+    if !numbered {
+        return template.clone()
+    }
+    let key = sha256_key(value_bytes)
+    if t.entries.get_view(key) is .Some(lbl) {
+        return lbl.to_owned()
+    }
+    t.count += 1u64
+    let label = template.replace("{n}", "${t.count}")
+    t.entries.insert(key, label.clone())
+    label
+}
+
+// ---------------------------------------------------------------------------
+// Span Merging & Repeat Detection (Exact Port of Go redact/repeat.go)
+// ---------------------------------------------------------------------------
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_key(b: [u8]) -> str {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(b.len * 2u64)
+    for i in 0u64..b.len {
+        let c = b[i]
+        out.push_byte(hex[(c >> 4u8).to_u64()])
+        out.push_byte(hex[(c & 0x0Fu8).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+priv fn sort_span_values(mut xs: Vec<bl_scan.SpanValue>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let cur = xs[i].dup()
+            let j = i
+            while j >= gap && xs[j - gap].start > cur.start {
+                xs[j] = xs[j - gap].dup()
+                j -= gap
+            }
+            xs[j] = move cur
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+}
+
+/// Merges overlapping `[start, end)` span values, preserving a shared `value` only when every
+/// exact-covering span agrees on the value; otherwise falls back to `raw[start..end]`.
+pub fn merge_span_values(raw: [u8], move matches_in: Vec<bl_scan.SpanValue>) -> Vec<bl_scan.SpanValue> {
+    let matches = move matches_in
+    sort_span_values(mut matches)
+    let n = matches.len()
+    let merged: Vec<bl_scan.SpanValue> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let first = i
+        let span_start = matches[i].start
+        let span_end = matches[i].end
+        i += 1u64
+        while i < n && matches[i].start < span_end {
+            if matches[i].end > span_end {
+                span_end = matches[i].end
+            }
+            i += 1u64
+        }
+        let chosen_idx: Option<u64> = .None
+        let conflict = for k in first..i {
+            if matches[k].start != span_start || matches[k].end != span_end {
+                continue
+            }
+            match chosen_idx {
+                .None => {
+                    if !matches[k].value.is_empty() {
+                        chosen_idx = .Some(k)
+                    }
+                },
+                .Some(prev_k) => {
+                    if !bytes_eq(matches[prev_k].value.view_of(), matches[k].value.view_of()) {
+                        break true
+                    }
+                },
+            }
+        } else { false }
+        let val: Vec<u8> = if !conflict {
+            match chosen_idx {
+                .Some(ck) => matches[ck].value.clone(),
+                .None => raw[span_start..span_end].to_vec(),
+            }
+        } else {
+            raw[span_start..span_end].to_vec()
+        }
+        merged.push(bl_scan.SpanValue { start: span_start, end: span_end, value: move val })
+    }
+    move merged
+}
+
+priv struct RepeatNeedle {
+    text: Vec<u8>,
+    value: Vec<u8>,
+}
+
+priv fn collect_repeat_needles(
+    raw: [u8],
+    matches: [bl_scan.SpanValue],
+    detected: [bl_scan.SpanValue],
+) -> Vec<RepeatNeedle> {
+    if matches.len > 0u64 && !matches[0].value.is_empty() {
+        let first: [u8] = matches[0].value.view_of()
+        let same: bool = for i in 0u64..matches.len {
+            let m = matches[i]
+            if !bytes_eq(m.value.view_of(), first) || !bytes_eq(raw[m.start..m.end], first) {
+                break false
+            }
+        } else { true }
+        if same {
+            same = for i in 0u64..detected.len {
+                let d = detected[i]
+                if !bytes_eq(raw[d.start..d.end], first) {
+                    break false
+                }
+            } else { true }
+        }
+        if same {
+            return [RepeatNeedle { text: first.to_vec(), value: first.to_vec() }]
+        }
+    }
+
+    let index: Map<str, u64> = Map.new()
+    let needles: Vec<RepeatNeedle> = Vec.with_capacity(detected.len)
+    for i in 0u64..matches.len {
+        let tv = matches[i].value.view_of()
+        if tv.len == 0u64 { continue }
+        let k = bytes_key(tv)
+        match index.lookup(k) {
+            .Some(ni) => {
+                if !bytes_eq(needles[ni].value.view_of(), tv) {
+                    needles[ni].value = tv.to_vec()
+                }
+            },
+            .None => {
+                let ni = needles.len()
+                index.insert(k, ni)
+                needles.push(RepeatNeedle { text: tv.to_vec(), value: tv.to_vec() })
+            },
+        }
+    }
+    for i in 0u64..detected.len {
+        let d = detected[i]
+        let tv = raw[d.start..d.end]
+        let vv = d.value.view_of()
+        if tv.len == 0u64 { continue }
+        let k = bytes_key(tv)
+        match index.lookup(k) {
+            .Some(ni) => {
+                if !bytes_eq(needles[ni].value.view_of(), vv) {
+                    needles[ni].value = tv.to_vec()
+                }
+            },
+            .None => {
+                let ni = needles.len()
+                index.insert(k, ni)
+                needles.push(RepeatNeedle { text: tv.to_vec(), value: vv.to_vec() })
+            },
+        }
+    }
+    move needles
+}
+
+priv fn find_subslice(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len
+    if nlen == 0u64 || from + nlen > hay.len {
+        return .None
+    }
+    let first = needle[0]
+    let limit = hay.len - nlen + 1u64
+    let pos = from
+    while pos < limit {
+        let hit = std.bytes.find_byte(hay, pos, limit, first)
+        if hit >= limit {
+            return .None
+        }
+        let ok: bool = for j in 1u64..nlen {
+            if hay[hit + j] != needle[j] { break false }
+        } else { true }
+        if ok {
+            return .Some(hit)
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn is_span_value_covered(detected: [bl_scan.SpanValue], start: u64, end: u64) -> bool {
+    let l: u64 = 0u64
+    let r: u64 = detected.len
+    while l < r {
+        let mid = l + (r - l) / 2u64
+        if detected[mid].start > start {
+            r = mid
+        } else {
+            l = mid + 1u64
+        }
+    }
+    if l == 0u64 { return false }
+    end <= detected[l - 1u64].end
+}
+
+priv fn find_repeat_spans_index(
+    raw: [u8],
+    detected: [bl_scan.SpanValue],
+    needles: [RepeatNeedle],
+    mut remaining: i64,
+) -> Vec<bl_scan.SpanValue> fails { RedactError } {
+    let repeats: Vec<bl_scan.SpanValue> = Vec.new()
+    for ni in 0u64..needles.len {
+        let n_txt = needles[ni].text.view_of()
+        if n_txt.len == 0u64 || n_txt.len > raw.len {
+            continue
+        }
+        let det_idx: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos + n_txt.len <= raw.len {
+            let start = match find_subslice(raw, pos, n_txt) {
+                .Some(s) => s,
+                .None => break,
+            }
+            let end = start + n_txt.len
+            pos = end
+            while det_idx < detected.len && detected[det_idx].end <= start {
+                det_idx += 1u64
+            }
+            if det_idx < detected.len && detected[det_idx].start <= start && end <= detected[det_idx].end {
+                continue
+            }
+            if remaining == 0i64 {
+                fail RedactError { msg: bl_scan.ERR_SPAN_MATCH_LIMIT }
+            }
+            if remaining > 0i64 {
+                remaining -= 1i64
+            }
+            repeats.push(bl_scan.SpanValue {
+                start,
+                end,
+                value: needles[ni].value.clone(),
+            })
+        }
+    }
+    move repeats
+}
+
+priv struct PrefixBucket {
+    ids: Vec<u64>,
+}
+
+priv fn find_repeat_spans_ac(
+    raw: [u8],
+    detected: [bl_scan.SpanValue],
+    needles: [RepeatNeedle],
+    mut remaining: i64,
+) -> Vec<bl_scan.SpanValue> fails { RedactError } {
+    let prefix_idx: Map<str, u64> = Map.new()
+    let prefixes: Vec<str> = Vec.new()
+    let prefix_lens: Vec<u64> = Vec.new()
+    let buckets: Vec<PrefixBucket> = Vec.new()
+    let non_utf8_fallback: Vec<u64> = Vec.new()
+
+    for id in 0u64..needles.len {
+        let txt = needles[id].text.view_of()
+        if txt.len == 0u64 || txt.len > raw.len {
+            continue
+        }
+        let plen = if txt.len < AC_MAX_PREFIX_LEN { txt.len } else { AC_MAX_PREFIX_LEN }
+        let pslice = txt[0u64..plen]
+        // bl_aho takes UTF-8 str patterns; keep binary/non-UTF-8 prefixes on linear index path
+        let pstr_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(pslice)? }
+        let pstr = match move pstr_res {
+            .Ok(s) => s,
+            .Err(_) => {
+                non_utf8_fallback.push(id)
+                continue
+            },
+        }
+        match prefix_idx.lookup(pstr) {
+            .Some(bi) => {
+                buckets[bi].ids.push(id)
+            },
+            .None => {
+                let bi = prefixes.len()
+                prefix_idx.insert(pstr.clone(), bi)
+                prefixes.push(move pstr)
+                prefix_lens.push(plen)
+                buckets.push(PrefixBucket { ids: [id] })
+            },
+        }
+    }
+
+    let repeats: Vec<bl_scan.SpanValue> = Vec.new()
+    if !non_utf8_fallback.is_empty() {
+        let fb_needles: Vec<RepeatNeedle> = Vec.with_capacity(non_utf8_fallback.len())
+        for fi in 0u64..non_utf8_fallback.len() {
+            let id = non_utf8_fallback[fi]
+            fb_needles.push(RepeatNeedle { text: needles[id].text.clone(), value: needles[id].value.clone() })
+        }
+        let fb_rep = find_repeat_spans_index(raw, detected, fb_needles.view_of(), mut remaining)?
+        for r in move fb_rep {
+            repeats.push(move r)
+        }
+    }
+
+    if prefixes.is_empty() {
+        return move repeats
+    }
+
+    let last_end: Vec<u64> = Vec.with_capacity(needles.len)
+    for _ in 0u64..needles.len { last_end.push(0u64) }
+
+    let limit_hit = false
+    let batch_start: u64 = 0u64
+    while batch_start < prefixes.len() {
+        let batch_end = batch_start
+        let states: u64 = 1u64
+        while batch_end < prefixes.len() && (batch_end == batch_start || states + prefix_lens[batch_end] <= AC_MAX_BATCH_STATES) {
+            states += prefix_lens[batch_end]
+            batch_end += 1u64
+        }
+        let batch_pats: Vec<str> = Vec.with_capacity(batch_end - batch_start)
+        for pi in batch_start..batch_end {
+            batch_pats.push(prefixes[pi].clone())
+        }
+        let matcher = bl_aho.Matcher.compile(batch_pats, false)
+        matcher.visit(raw) { local_id, start, _end =>
+            let b = buckets[batch_start + local_id]
+            for bi in 0u64..b.ids.len() {
+                let id = b.ids[bi]
+                let ntxt = needles[id].text.view_of()
+                let end = start + ntxt.len
+                if start < last_end[id] || end > raw.len {
+                    continue
+                }
+                if !bytes_eq(raw[start..end], ntxt) {
+                    continue
+                }
+                last_end[id] = end
+                if is_span_value_covered(detected, start, end) {
+                    continue
+                }
+                if remaining == 0i64 {
+                    limit_hit = true
+                    return false
+                }
+                if remaining > 0i64 {
+                    remaining -= 1i64
+                }
+                repeats.push(bl_scan.SpanValue {
+                    start,
+                    end,
+                    value: needles[id].value.clone(),
+                })
+            }
+            true
+        }
+        if limit_hit {
+            fail RedactError { msg: bl_scan.ERR_SPAN_MATCH_LIMIT }
+        }
+        batch_start = batch_end
+    }
+    move repeats
+}
+
+priv fn find_repeat_spans(
+    raw: [u8],
+    detected: [bl_scan.SpanValue],
+    needles: [RepeatNeedle],
+    remaining: i64,
+) -> Vec<bl_scan.SpanValue> fails { RedactError } {
+    if needles.len == 0u64 || raw.len == 0u64 {
+        return Vec.new()
+    }
+    if detected.len == 1u64 && detected[0].start == 0u64 && detected[0].end == raw.len {
+        return Vec.new()
+    }
+    let rem = remaining
+    if needles.len < AC_MIN_NEEDLES || raw.len <= AC_MIN_WORK_BYTES / needles.len {
+        return find_repeat_spans_index(raw, detected, needles, mut rem)?
+    }
+    find_repeat_spans_ac(raw, detected, needles, mut rem)?
+}
+
+// ---------------------------------------------------------------------------
+// Redactor
+// ---------------------------------------------------------------------------
+
+pub struct Redactor {
+    priv scanner: bl_scan.Scanner,
+    priv prefilter: Option<bl_expr.CompiledExpr>,
+    priv replacement: str,
+    priv numbered: bool,
+    priv max_span_matches: u64,
+}
+
+pub fn Redactor.new(cfg: bl_types.Config, opts: RedactOptions) -> Redactor fails { RedactError } {
+    if !opts.min_confidence.is_empty() && !bl_types.confidence_valid(opts.min_confidence) {
+        fail RedactError { msg: "invalid confidence \"${opts.min_confidence}\" (expected low, medium, or high)" }
+    }
+    let scan_opts = bl_types.ScanOptions.default()
+    scan_opts.max_decode_depth = opts.max_decode_depth
+    scan_opts.min_confidence = opts.min_confidence.clone()
+    // Redactors ignore input-controlled allow markers (betterleaks:allow / gitleaks:allow).
+    scan_opts.allow_signatures = Vec.new()
+
+    let scanner = try {
+        bl_scan.Scanner.new(cfg, scan_opts)?
+    } catch {
+        bl_scan.ScanError { msg } => fail RedactError { msg },
+    }
+
+    let prefilter: Option<bl_expr.CompiledExpr> = if !cfg.prefilter_expr.trim().is_empty() {
+        let ce = try {
+            bl_expr.compile_prefilter(cfg.prefilter_expr)?
+        } catch {
+            bl_expr.ExprError { msg } => fail RedactError { msg: "compiling prefilter: $msg" },
+        }
+        .Some(move ce)
+    } else {
+        .None
+    }
+
+    let numbered = opts.replacement.contains("{n}")
+    Redactor {
+        scanner: move scanner,
+        prefilter: move prefilter,
+        replacement: opts.replacement.clone(),
+        numbered,
+        max_span_matches: opts.max_span_matches,
+    }
+}
+
+pub fn Redactor.new_shared_cache(r: Redactor) -> bl_scan.SharedCache {
+    r.scanner.new_shared_cache()
+}
+
+pub fn Redactor.new_worker_scratch(r: Redactor, move c: bl_scan.SharedCache) -> bl_scan.WorkerScratch {
+    bl_scan.WorkerScratch.new(r.scanner, move c)
+}
+
+pub fn Redactor.new_standalone_scratch(r: Redactor) -> bl_scan.WorkerScratch {
+    bl_scan.WorkerScratch.new_standalone(r.scanner)
+}
+
+pub fn Redactor.is_numbered(r: Redactor) -> bool { r.numbered }
+
+/// Detects all merged secret spans (including decoded segments, components, and literal repeats)
+/// in `raw` with optional `attrs`. Returns empty when skipped by `prefilter` or clean.
+pub fn Redactor.detect_spans(
+    r: Redactor,
+    raw: [u8],
+    attrs: Map<str, str>,
+    mut ws: bl_scan.WorkerScratch,
+) -> Vec<bl_scan.SpanValue> fails { RedactError } {
+    if raw.len == 0u64 {
+        return Vec.new()
+    }
+    let path = attrs.lookup(bl_types.ATTR_PATH) ?? ""
+    if r.prefilter is .Some(pf) {
+        let skipped = ws.eval_prefilter(pf, path, attrs)
+        if skipped {
+            return Vec.new()
+        }
+    }
+    let budget: i64 = if r.max_span_matches > 0u64 { r.max_span_matches.to_i64() } else { -1i64 }
+    let (matches, rem) = try {
+        r.scanner.scan_span_values(raw, path, attrs, budget, mut ws)?
+    } catch {
+        bl_scan.ScanError { msg } => fail RedactError { msg },
+    }
+    if matches.is_empty() {
+        return Vec.new()
+    }
+    let matches_copy: Vec<bl_scan.SpanValue> = Vec.with_capacity(matches.len())
+    for i in 0u64..matches.len() { matches_copy.push(matches[i].dup()) }
+    let detected = merge_span_values(raw, move matches)
+    let needles = collect_repeat_needles(raw, matches_copy.view_of(), detected.view_of())
+    let repeats = find_repeat_spans(raw, detected.view_of(), needles.view_of(), rem)?
+    if repeats.is_empty() {
+        return move detected
+    }
+    for rep in move repeats {
+        detected.push(move rep)
+    }
+    merge_span_values(raw, move detected)
+}
+
+/// Renders `raw` with `spans` substituted using `labels`.
+pub fn Redactor.render_bytes(
+    r: Redactor,
+    raw: [u8],
+    spans: [bl_scan.SpanValue],
+    mut labels: LabelTable,
+) -> Vec<u8> {
+    if spans.len == 0u64 {
+        return raw.to_vec()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len + 32u64)
+    let last: u64 = 0u64
+    for i in 0u64..spans.len {
+        let sp = spans[i]
+        out.push_bytes(raw[last..sp.start])
+        let lbl = labels.resolve(r.replacement, r.numbered, sp.value.view_of())
+        out.push_str(lbl)
+        last = sp.end
+    }
+    out.push_bytes(raw[last..raw.len])
+    out.into_vec()
+}
+
+/// Redacts a single fragment with shared `ws` and `labels` (preserving numbering across fragments).
+/// Returns `(bytes, changed)`.
+pub fn Redactor.redact_fragment(
+    r: Redactor,
+    raw: [u8],
+    attrs: Map<str, str>,
+    mut ws: bl_scan.WorkerScratch,
+    mut labels: LabelTable,
+) -> (Vec<u8>, bool) fails { RedactError } {
+    let spans = r.detect_spans(raw, attrs, mut ws)?
+    if spans.is_empty() {
+        return (raw.to_vec(), false)
+    }
+    (r.render_bytes(raw, spans.view_of(), mut labels), true)
+}
+
+/// Redacts a complete byte buffer with a fresh label table.
+pub fn Redactor.redact_bytes(r: Redactor, raw: [u8]) -> Vec<u8> fails { RedactError } {
+    let ws = r.new_standalone_scratch()
+    defer bl_scan.WorkerScratch.release(move ws)
+    let labels = LabelTable.new()
+    let attrs: Map<str, str> = Map.new()
+    let (out, _) = r.redact_fragment(raw, attrs, mut ws, mut labels)?
+    move out
+}
+
+/// Redacts a complete UTF-8 string with a fresh label table.
+pub fn Redactor.redact_string(r: Redactor, src: str) -> str fails { RedactError } {
+    let out = r.redact_bytes(src)?
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Redacts a complete UTF-8 string with explicit source attributes and a fresh label table.
+pub fn Redactor.redact_string_with_attrs(r: Redactor, src: str, attrs: Map<str, str>) -> str fails { RedactError } {
+    let ws = r.new_standalone_scratch()
+    defer bl_scan.WorkerScratch.release(move ws)
+    let labels = LabelTable.new()
+    let (out, _) = r.redact_fragment(src, attrs, mut ws, mut labels)?
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "bl_container"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Scheduler]
+    deps: [
+        Dep { name: "bl_types" }
+        Dep { name: "bl_container_core" }
+        Dep { name: "bl_expr" }
+        Dep { name: "bl_archive" }
+        Dep { name: "bl_scan" }
+        Dep { name: "xz", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

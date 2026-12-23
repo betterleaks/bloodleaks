@@ -1,0 +1,957 @@
+namespace bl_container
+
+// ---------------------------------------------------------------------------
+// Synthetic Test Helpers (no real credentials committed)
+// ---------------------------------------------------------------------------
+
+priv fn test_ghp(suffix: str) -> str {
+    let prefix = "ghp_"
+    "$prefix$suffix"
+}
+
+priv fn test_stripe(suffix: str) -> str {
+    let prefix = "sk_live_"
+    "$prefix$suffix"
+}
+
+priv fn test_slack(mid: str, tail: str) -> str {
+    let prefix = "xoxb-"
+    "$prefix$mid-$tail"
+}
+
+priv fn make_test_scanner() -> bl_scan.Scanner fails { bl_scan.ScanError } {
+    let rules: Vec<bl_types.Rule> = Vec.new()
+
+    let ghp_kw: Vec<str> = Vec.new()
+    ghp_kw.push("ghp_")
+    rules.push(bl_types.Rule {
+        id: "test-github-pat",
+        description: "Test GitHub PAT",
+        regex: "ghp_[A-Za-z0-9]{36}",
+        path: "",
+        value_group: 0u64,
+        keywords: move ghp_kw,
+        tags: Vec.new(),
+        specificity: 0i64,
+        confidence: "high",
+        filter_expr: "",
+        skip_report: false,
+        components: Vec.new(),
+        validate_expr: "",
+        analyze_expr: "",
+        revoke_expr: "",
+    })
+
+    let stripe_kw: Vec<str> = Vec.new()
+    stripe_kw.push("sk_live_")
+    rules.push(bl_types.Rule {
+        id: "test-stripe-key",
+        description: "Test Stripe Live Key",
+        regex: "sk_live_[A-Za-z0-9]{24}",
+        path: "",
+        value_group: 0u64,
+        keywords: move stripe_kw,
+        tags: Vec.new(),
+        specificity: 0i64,
+        confidence: "high",
+        filter_expr: "",
+        skip_report: false,
+        components: Vec.new(),
+        validate_expr: "",
+        analyze_expr: "",
+        revoke_expr: "",
+    })
+
+    let slack_kw: Vec<str> = Vec.new()
+    slack_kw.push("xoxb-")
+    rules.push(bl_types.Rule {
+        id: "test-slack-bot",
+        description: "Test Slack Bot Token",
+        regex: "xoxb-[0-9]{12}-[0-9]{13}-[A-Za-z0-9]{24}",
+        path: "",
+        value_group: 0u64,
+        keywords: move slack_kw,
+        tags: Vec.new(),
+        specificity: 0i64,
+        confidence: "high",
+        filter_expr: "",
+        skip_report: false,
+        components: Vec.new(),
+        validate_expr: "",
+        analyze_expr: "",
+        revoke_expr: "",
+    })
+
+    let cfg = bl_types.Config {
+        title: "test-container-config",
+        description: "",
+        min_version: "",
+        prefilter_expr: "",
+        filter_expr: "",
+        rules: move rules,
+        path: "",
+    }
+    let scan_opts = bl_types.ScanOptions.default()
+    bl_scan.Scanner.new(cfg, scan_opts)?
+}
+
+priv fn make_test_temp_dir(tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(tag)
+    let dir = "/tmp/bl-container-test-$tag-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(dir, 448u32)?
+    dir
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Tar & ZIP Builders for Portable Tests
+// ---------------------------------------------------------------------------
+
+priv fn tar_write_octal(mut hdr: Vec<u8>, off: u64, width: u64, val: u64) {
+    let digits = width - 1u64
+    let v = val
+    let i = digits
+    while i > 0u64 {
+        i -= 1u64
+        hdr[off + i] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3u64
+    }
+    hdr[off + digits] = 0u8
+}
+
+priv fn tar_write_str(mut hdr: Vec<u8>, off: u64, max_len: u64, s: str) {
+    let b: [u8] = s
+    let n = if b.len < max_len { b.len } else { max_len }
+    for i in 0u64..n {
+        hdr[off + i] = b[i]
+    }
+}
+
+priv fn tar_push_header(
+    mut out: std.bytes.Bytes,
+    name: str,
+    typeflag: u8,
+    size: u64,
+    linkname: str,
+) {
+    let hdr = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(512u64))
+    tar_write_str(mut hdr, 0u64, 100u64, name)
+    tar_write_octal(mut hdr, 100u64, 8u64, if typeflag == '5' { 493u64 } else { 420u64 })
+    tar_write_octal(mut hdr, 108u64, 8u64, 0u64)
+    tar_write_octal(mut hdr, 116u64, 8u64, 0u64)
+    tar_write_octal(mut hdr, 124u64, 12u64, size)
+    tar_write_octal(mut hdr, 136u64, 12u64, 1_700_000_000u64)
+    for i in 148u64..156u64 {
+        hdr[i] = 0x20u8
+    }
+    hdr[156u64] = typeflag
+    tar_write_str(mut hdr, 157u64, 100u64, linkname)
+    tar_write_str(mut hdr, 257u64, 6u64, "ustar")
+    hdr[262u64] = 0u8
+    hdr[263u64] = '0'
+    hdr[264u64] = '0'
+    let sum: u64 = 0u64
+    for i in 0u64..512u64 {
+        sum += hdr[i].to_u64()
+    }
+    tar_write_octal(mut hdr, 148u64, 7u64, sum)
+    hdr[155u64] = 0x20u8
+    out.push_bytes(hdr.view_of())
+}
+
+priv fn tar_push_padded_data(mut out: std.bytes.Bytes, data: [u8]) {
+    if data.len > 0u64 {
+        out.push_bytes(data)
+        let pad = tar_block_pad(data.len)
+        for _ in 0u64..pad {
+            out.push_byte(0u8)
+        }
+    }
+}
+
+priv fn tar_push_file(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    tar_push_header(mut out, name, '0', data.len, "")
+    tar_push_padded_data(mut out, data)
+}
+
+priv fn tar_push_dir(mut out: std.bytes.Bytes, name: str) {
+    tar_push_header(mut out, name, '5', 0u64, "")
+}
+
+priv fn tar_push_symlink(mut out: std.bytes.Bytes, name: str, target: str) {
+    tar_push_header(mut out, name, '2', 0u64, target)
+}
+
+priv fn tar_push_pax(mut out: std.bytes.Bytes, key: str, val: str) {
+    let body = " $key=$val\n"
+    let total_len = body.len() + 2u64
+    let rec = "$total_len$body"
+    // Recompute exact PAX length prefix when digit count changes.
+    let n = rec.len()
+    let rec2 = "$n$body"
+    let rec_final = if rec2.len() == n {
+        move rec2
+    } else {
+        let n2 = rec2.len()
+        "$n2$body"
+    }
+    let rb: [u8] = rec_final
+    tar_push_header(mut out, "PaxHeader", 'x', rb.len, "")
+    tar_push_padded_data(mut out, rb)
+}
+
+priv fn tar_finish(move out: std.bytes.Bytes) -> Vec<u8> {
+    let zeros = std.bytes.Bytes.zeroed(1024u64)
+    out.push_bytes(zeros.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_store_zip(files: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let cd = std.bytes.Bytes.new()
+    let count: u16 = files.len().to_u16()
+
+    for i in 0u64..files.len() {
+        let name = files[i].0
+        let nb: [u8] = name
+        let payload = files[i].1.view_of()
+        let crc = std.hash.crc32(payload)
+        let local_off = out.len().to_u32()
+
+        out.push_u32_le(0x0403_4b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(payload.len.to_u32())
+        out.push_u32_le(payload.len.to_u32())
+        out.push_u16_le(nb.len.to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(nb)
+        out.push_bytes(payload)
+
+        cd.push_u32_le(0x0201_4b50u32)
+        cd.push_u16_le(0x0314u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(crc)
+        cd.push_u32_le(payload.len.to_u32())
+        cd.push_u32_le(payload.len.to_u32())
+        cd.push_u16_le(nb.len.to_u16())
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0x81a4_0000u32)
+        cd.push_u32_le(local_off)
+        cd.push_bytes(nb)
+    }
+
+    let cd_off = out.len().to_u32()
+    let cd_size = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_oci_blob(blobs_dir: str, data: [u8]) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let digest = bl_container_core.sha256_digest_str(data)
+    let hex_v: view str = digest[7u64..digest.len()]
+    let path = "$blobs_dir/${hex_v.to_owned()}"
+    std.sys.Fs.write(path, data.to_vec())?
+    (move digest, data.len)
+}
+
+priv fn attr_eq(f: bl_types.Finding, key: str, want: str) -> bool {
+    if f.attributes.get_view(key) is .Some(v) {
+        return v == want
+    }
+    false
+}
+
+priv fn has_finding_path_rule(
+    findings: Vec<bl_types.Finding>,
+    path: str,
+    rule_id: str,
+) -> bool {
+    for f in findings {
+        if f.location.path == path && f.rule_id == rule_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_finding_by_path_rule(
+    findings: Vec<bl_types.Finding>,
+    path: str,
+    rule_id: str,
+) -> Option<u64> {
+    for i in 0u64..findings.len() {
+        if findings[i].location.path == path && findings[i].rule_id == rule_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn finding_keys_sorted(findings: Vec<bl_types.Finding>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(findings.len())
+    for f in findings {
+        let res = f.attributes.lookup(bl_types.ATTR_RESOURCE) ?? ""
+        let ps = f.attributes.lookup(bl_types.ATTR_CONTAINER_PATH_STATE) ?? ""
+        let hb = f.attributes.lookup(bl_types.ATTR_CONTAINER_HIDDEN_BY_LAYER) ?? ""
+        let li = f.attributes.lookup(bl_types.ATTR_CONTAINER_LAYER_INDEX) ?? ""
+        out.push("${f.rule_id}|${f.location.path}|L${f.location.start_line}|$res|$ps|$hb|$li")
+    }
+    out.sort()
+    out
+}
+
+priv fn any_err_contains(errors: Vec<str>, needle: str) -> bool {
+    for e in errors {
+        if e.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 1. Guarded Parity Tests Against /tmp/betterleaks-container-fixtures
+// ---------------------------------------------------------------------------
+
+test "parity: oci-parity-layout matches Go coverage, provenance, and jobs=1 vs jobs=4" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let fixture = "/tmp/betterleaks-container-fixtures/oci-parity-layout"
+    let exists_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(fixture)
+    assert exists_res.is_ok()
+    let .Ok(true) = exists_res else { return }
+
+    let scanner1 = match (try make_test_scanner()) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    let opts1 = ContainerScanOptions.default()
+    opts1.layouts.push(fixture.clone())
+    opts1.jobs = 1u64
+    let r1 = scan_containers(move scanner1, opts1)
+
+    assert r1.errors.is_empty()
+    assert r1.images_scanned == 3u64
+    assert r1.layers_scanned == 5u64
+    assert r1.files_enumerated == 12u64
+    // Exact byte-for-byte parity with Go (5680 bytes, matching encoding/json.Marshal HTML escaping & compaction).
+    assert r1.bytes_scanned == 5680u64
+
+    // @history/0 Slack bot token + attribution
+    let .Some(hi) = find_finding_by_path_rule(r1.findings, "@history/0", "test-slack-bot") else {
+        assert false
+        return
+    }
+    assert attr_eq(r1.findings[hi], bl_types.ATTR_RESOURCE, bl_types.RESOURCE_CONTAINER_HISTORY)
+    assert attr_eq(r1.findings[hi], bl_types.ATTR_CONTAINER_HISTORY_INDEX, "0")
+    assert attr_eq(r1.findings[hi], bl_types.ATTR_CONTAINER_REPRESENTATION, "json")
+    assert attr_eq(r1.findings[hi], bl_types.ATTR_CONTAINER_AUTHORS, "Blood Team <blood@example.invalid>")
+    assert attr_eq(r1.findings[hi], bl_types.ATTR_CONTAINER_SOURCE_URL, "https://github.com/example/demo")
+    assert attr_eq(r1.findings[hi], bl_types.ATTR_CONTAINER_REVISION, "deadbeef1234")
+
+    // @config#decoded escaped Stripe key
+    let .Some(ci) = find_finding_by_path_rule(r1.findings, "@config#decoded", "test-stripe-key") else {
+        assert false
+        return
+    }
+    assert attr_eq(r1.findings[ci], bl_types.ATTR_CONTAINER_REPRESENTATION, "decoded")
+
+    // Whiteout deleted file provenance
+    let .Some(di) = find_finding_by_path_rule(r1.findings, "/etc/legacy/old.conf", "test-github-pat") else {
+        assert false
+        return
+    }
+    assert attr_eq(r1.findings[di], bl_types.ATTR_CONTAINER_PATH_STATE, "deleted")
+    assert attr_eq(
+        r1.findings[di],
+        bl_types.ATTR_CONTAINER_HIDDEN_BY_LAYER,
+        "sha256:2494063a595d72a9ed7949993e4104509f3cde56593b134c0c0b00f79c1cb1f4",
+    )
+    assert attr_eq(r1.findings[di], bl_types.ATTR_CONTAINER_LAYER_INDEX, "0")
+
+    // Symlink target metadata, PAX xattr metadata, plain .gz fallback, nested tar.gz, nested zip, arm64 platform
+    assert has_finding_path_rule(r1.findings, "/opt/symlink_secret", "test-github-pat")
+    assert has_finding_path_rule(r1.findings, "/opt/pax_file.txt", "test-stripe-key")
+    assert has_finding_path_rule(r1.findings, "/plain/not_gzip.gz", "test-github-pat")
+    assert has_finding_path_rule(r1.findings, "/archives/nested.tar.gz!sub/creds.conf", "test-slack-bot")
+    assert has_finding_path_rule(r1.findings, "/archives/bundle.zip!inner/.env", "test-stripe-key")
+    let .Some(ai) = find_finding_by_path_rule(r1.findings, "/arm/app.env", "test-github-pat") else {
+        assert false
+        return
+    }
+    assert attr_eq(r1.findings[ai], bl_types.ATTR_CONTAINER_PLATFORM, "linux/arm64/v8")
+
+    // Verify jobs=4 produces identical findings and bytes_scanned
+    let scanner4 = match (try make_test_scanner()) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    let opts4 = ContainerScanOptions.default()
+    opts4.layouts.push(fixture)
+    opts4.jobs = 4u64
+    let r4 = scan_containers(move scanner4, opts4)
+    assert r4.errors.is_empty()
+    assert r4.bytes_scanned == r1.bytes_scanned
+    assert r4.images_scanned == r1.images_scanned
+    assert r4.layers_scanned == r1.layers_scanned
+    assert r4.files_enumerated == r1.files_enumerated
+    assert finding_keys_sorted(r4.findings) == finding_keys_sorted(r1.findings)
+    }
+}
+
+test "parity: docker-save-medium.tar zero-copy indexed tar matches Go exact bytes and findings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let fixture = "/tmp/betterleaks-container-fixtures/docker-save-medium.tar"
+    let exists_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(fixture)
+    assert exists_res.is_ok()
+    let .Ok(true) = exists_res else { return }
+
+    let scanner = match (try make_test_scanner()) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    let opts = ContainerScanOptions.default()
+    opts.archives.push(fixture)
+    opts.jobs = 4u64
+    let res = scan_containers(move scanner, opts)
+
+    assert res.errors.is_empty()
+    assert res.images_scanned == 1u64
+    assert res.layers_scanned == 6u64
+    assert res.files_enumerated == 243u64
+    assert res.bytes_scanned == 48_045_377u64
+
+    let .Some(i3) = find_finding_by_path_rule(res.findings, "/srv/layer3/mod_020.go", "test-slack-bot") else {
+        assert false
+        return
+    }
+    assert res.findings[i3].location.start_line == 2930u64
+    assert attr_eq(res.findings[i3], bl_types.ATTR_CONTAINER_TAGS, "[\"bench/docker-medium:v1\"]")
+    assert !res.findings[i3].attributes.contains(bl_types.ATTR_CONTAINER_DIGEST)
+    assert !res.findings[i3].attributes.contains(bl_types.ATTR_CONTAINER_LAYER_DIGEST)
+
+    let .Some(i0) = find_finding_by_path_rule(res.findings, "/srv/shared/config.env", "test-github-pat") else {
+        assert false
+        return
+    }
+    assert attr_eq(res.findings[i0], bl_types.ATTR_CONTAINER_PATH_STATE, "overwritten")
+    assert attr_eq(
+        res.findings[i0],
+        bl_types.ATTR_CONTAINER_HIDDEN_BY_LAYER,
+        "sha256:948b64a3c9cb60fa46090b469448f00738a6521a87c23738fd673ef9221ac3cc",
+    )
+    assert has_finding_path_rule(res.findings, "/srv/layer2/mod_020.go", "test-stripe-key")
+    assert has_finding_path_rule(res.findings, "@config", "test-github-pat")
+    }
+}
+
+test "parity: oci-archive-medium.tar.gz compressed outer archive matches Go exact bytes and findings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let fixture = "/tmp/betterleaks-container-fixtures/oci-archive-medium.tar.gz"
+    let exists_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(fixture)
+    assert exists_res.is_ok()
+    let .Ok(true) = exists_res else { return }
+
+    let scanner = match (try make_test_scanner()) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    let opts = ContainerScanOptions.default()
+    opts.archives.push(fixture)
+    opts.jobs = 4u64
+    let res = scan_containers(move scanner, opts)
+
+    assert res.errors.is_empty()
+    assert res.images_scanned == 1u64
+    assert res.layers_scanned == 6u64
+    assert res.files_enumerated == 243u64
+    assert res.bytes_scanned == 48_048_245u64
+    assert has_finding_path_rule(res.findings, "/srv/layer3/mod_020.go", "test-slack-bot")
+    assert has_finding_path_rule(res.findings, "/srv/layer2/mod_020.go", "test-stripe-key")
+    let .Some(i0) = find_finding_by_path_rule(res.findings, "/srv/shared/config.env", "test-github-pat") else {
+        assert false
+        return
+    }
+    assert attr_eq(res.findings[i0], bl_types.ATTR_CONTAINER_PATH_STATE, "overwritten")
+    assert attr_eq(
+        res.findings[i0],
+        bl_types.ATTR_CONTAINER_HIDDEN_BY_LAYER,
+        "sha256:398d8beb18daf695bad5a31a7a192fae51c21d29cc2adcb7241a3f90c56c2897",
+    )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Portable Self-Contained End-to-End Synthetic Tests
+// ---------------------------------------------------------------------------
+
+test "synthetic multi-layer OCI layout: overlay earliest-hider, whiteout, opaque dir, PAX, symlink, nested zip, plain .gz, jobs=1 vs jobs=4" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let .Ok(dir) = (try make_test_temp_dir("oci-full")) else { assert false; return }
+    defer { let _ = remove_tree_best_effort(dir) }
+
+    let blobs_dir = "$dir/blobs/sha256"
+    assert (try std.sys.Fs.make_dir_all(blobs_dir)).is_ok()
+    assert (try std.sys.Fs.write("$dir/oci-layout", b"{\"imageLayoutVersion\":\"1.0.0\"}".to_vec())).is_ok()
+
+    let tok_del = test_ghp("111111111111111111111111111111111111")
+    let tok_opq = test_ghp("222222222222222222222222222222222222")
+    let tok_ovr = test_ghp("333333333333333333333333333333333333")
+    let tok_sym = test_ghp("444444444444444444444444444444444444")
+    let tok_pax = test_stripe("AAAABBBBCCCCDDDDEEEEFFFF")
+    let tok_zip = test_stripe("111122223333444455556666")
+    let tok_gz = test_ghp("555555555555555555555555555555555555")
+    let tok_cfg = test_stripe("ZZZZYYYYXXXXWWWWVVVVUUUU")
+    let tok_hist = test_slack("123456789012", "1234567890123-abcdefghij1234567890ABCD")
+
+    // Layer 0 (uncompressed tar): base files, symlink, PAX xattr, plain .gz, nested zip
+    let l0_b = std.bytes.Bytes.new()
+    tar_push_file(mut l0_b, "app/deleted.env", "KEY=$tok_del\n")
+    tar_push_file(mut l0_b, "cache/old.env", "KEY=$tok_opq\n")
+    tar_push_file(mut l0_b, "shared/cfg.env", "KEY=$tok_ovr\n")
+    tar_push_symlink(mut l0_b, "opt/link", "/target/$tok_sym")
+    tar_push_pax(mut l0_b, "SCHILY.xattr.user.tok", tok_pax)
+    tar_push_file(mut l0_b, "opt/pax.txt", b"hello\n")
+    tar_push_file(mut l0_b, "plain/fake.gz", "NOT_GZIP=$tok_gz\n")
+    let zip_entries: Vec<(str, Vec<u8>)> = Vec.new()
+    let zbody = "STRIPE=$tok_zip\n"
+    let zb: [u8] = zbody
+    zip_entries.push(("nested/secret.env", zb.to_vec()))
+    let zip_raw = make_store_zip(zip_entries)
+    tar_push_file(mut l0_b, "bundles/app.zip", zip_raw.view_of())
+    let l0_tar = tar_finish(move l0_b)
+    let l0_diff = bl_container_core.sha256_digest_str(l0_tar.view_of())
+    let .Ok((l0_dig, l0_sz)) = (try write_oci_blob(blobs_dir, l0_tar.view_of())) else { assert false; return }
+
+    // Layer 1 (gzip tar): whiteout deleted.env, opaque cache/, overwrite shared/cfg.env (earliest hider!)
+    let l1_b = std.bytes.Bytes.new()
+    tar_push_file(mut l1_b, "app/.wh.deleted.env", b"")
+    tar_push_file(mut l1_b, "cache/.wh..wh..opq", b"")
+    tar_push_file(mut l1_b, "shared/cfg.env", b"KEY=safe-v1\n")
+    let l1_tar = tar_finish(move l1_b)
+    let l1_diff = bl_container_core.sha256_digest_str(l1_tar.view_of())
+    let l1_gz = std.compress.gzip.compress(l1_tar.view_of())
+    let .Ok((l1_dig, l1_sz)) = (try write_oci_blob(blobs_dir, l1_gz.view_of())) else { assert false; return }
+
+    // Layer 2 (zstd tar): overwrite shared/cfg.env AGAIN (layer 1 must remain earliest hider!)
+    let l2_b = std.bytes.Bytes.new()
+    tar_push_file(mut l2_b, "shared/cfg.env", b"KEY=safe-v2\n")
+    let l2_tar = tar_finish(move l2_b)
+    let l2_diff = bl_container_core.sha256_digest_str(l2_tar.view_of())
+    let l2_zst = std.compress.zstd.compress(l2_tar.view_of())
+    let .Ok((l2_dig, l2_sz)) = (try write_oci_blob(blobs_dir, l2_zst.view_of())) else { assert false; return }
+
+    // Config with escaped secret (triggers @config#decoded) and history entry 0
+    let cfg_json = "{\"os\":\"linux\",\"architecture\":\"amd64\",\"config\":{\"Env\":[\"ESC=\\\"$tok_cfg\\\"\"],\"Labels\":{\"org.opencontainers.image.authors\":\"Sec Team\"}},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"$l0_diff\",\"$l1_diff\",\"$l2_diff\"]},\"history\":[{\"created_by\":\"RUN echo $tok_hist\",\"empty_layer\":true},{\"created_by\":\"ADD l0\"},{\"created_by\":\"ADD l1\"},{\"created_by\":\"ADD l2\"}]}"
+    let cfg_b: [u8] = cfg_json
+    let .Ok((cfg_dig, cfg_sz)) = (try write_oci_blob(blobs_dir, cfg_b)) else { assert false; return }
+
+    let man_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"$cfg_dig\",\"size\":$cfg_sz},\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"digest\":\"$l0_dig\",\"size\":$l0_sz},{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"$l1_dig\",\"size\":$l1_sz},{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+zstd\",\"digest\":\"$l2_dig\",\"size\":$l2_sz}]}"
+    let man_b: [u8] = man_json
+    let .Ok((man_dig, man_sz)) = (try write_oci_blob(blobs_dir, man_b)) else { assert false; return }
+
+    let idx_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$man_dig\",\"size\":$man_sz,\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"}}]}"
+    let idx_b: [u8] = idx_json
+    assert (try std.sys.Fs.write("$dir/index.json", idx_b.to_vec())).is_ok()
+
+    // Run with jobs=1
+    let s1 = match (try make_test_scanner()) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    let o1 = ContainerScanOptions.default()
+    o1.layouts.push(dir.clone())
+    o1.jobs = 1u64
+    let r1 = scan_containers(move s1, o1)
+    assert r1.errors.is_empty()
+    assert r1.images_scanned == 1u64
+    assert r1.layers_scanned == 3u64
+
+    // Whiteout deleted
+    let .Some(i_del) = find_finding_by_path_rule(r1.findings, "/app/deleted.env", "test-github-pat") else { assert false; return }
+    assert attr_eq(r1.findings[i_del], bl_types.ATTR_CONTAINER_PATH_STATE, "deleted")
+    assert attr_eq(r1.findings[i_del], bl_types.ATTR_CONTAINER_HIDDEN_BY_LAYER, l1_dig)
+
+    // Opaque directory deleted
+    let .Some(i_opq) = find_finding_by_path_rule(r1.findings, "/cache/old.env", "test-github-pat") else { assert false; return }
+    assert attr_eq(r1.findings[i_opq], bl_types.ATTR_CONTAINER_PATH_STATE, "deleted")
+    assert attr_eq(r1.findings[i_opq], bl_types.ATTR_CONTAINER_HIDDEN_BY_LAYER, l1_dig)
+
+    // Overwritten in BOTH layer 1 and layer 2 -> earliest hider MUST be layer 1 (not layer 2)!
+    let .Some(i_ovr) = find_finding_by_path_rule(r1.findings, "/shared/cfg.env", "test-github-pat") else { assert false; return }
+    assert attr_eq(r1.findings[i_ovr], bl_types.ATTR_CONTAINER_PATH_STATE, "overwritten")
+    assert attr_eq(r1.findings[i_ovr], bl_types.ATTR_CONTAINER_HIDDEN_BY_LAYER, l1_dig)
+
+    // Metadata, nested zip, plain .gz, @config#decoded, @history/0
+    assert has_finding_path_rule(r1.findings, "/opt/link", "test-github-pat")
+    assert has_finding_path_rule(r1.findings, "/opt/pax.txt", "test-stripe-key")
+    assert has_finding_path_rule(r1.findings, "/plain/fake.gz", "test-github-pat")
+    assert has_finding_path_rule(r1.findings, "/bundles/app.zip!nested/secret.env", "test-stripe-key")
+    assert has_finding_path_rule(r1.findings, "@config#decoded", "test-stripe-key")
+    assert has_finding_path_rule(r1.findings, "@history/0", "test-slack-bot")
+
+    // jobs=4 exact parity with jobs=1
+    let s4 = match (try make_test_scanner()) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    let o4 = ContainerScanOptions.default()
+    o4.layouts.push(dir.clone())
+    o4.jobs = 4u64
+    let r4 = scan_containers(move s4, o4)
+    assert r4.errors.is_empty()
+    assert r4.bytes_scanned == r1.bytes_scanned
+    assert finding_keys_sorted(r4.findings) == finding_keys_sorted(r1.findings)
+    }
+}
+
+test "platform filtering, max-file-size recovery, and prefilter behavior" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let .Ok(dir) = (try make_test_temp_dir("oci-filters")) else { assert false; return }
+    defer { let _ = remove_tree_best_effort(dir) }
+
+    let blobs_dir = "$dir/blobs/sha256"
+    assert (try std.sys.Fs.make_dir_all(blobs_dir)).is_ok()
+    assert (try std.sys.Fs.write("$dir/oci-layout", b"{\"imageLayoutVersion\":\"1.0.0\"}".to_vec())).is_ok()
+
+    let tok_small = test_ghp("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    let tok_big = test_ghp("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+    let l0_b = std.bytes.Bytes.new()
+    tar_push_file(mut l0_b, "small.env", "TOK=$tok_small\n")
+    tar_push_file(mut l0_b, "skipme/huge.env", "PADDING_0123456789012345678901234567890123456789_$tok_big\n")
+    let l0_tar = tar_finish(move l0_b)
+    let l0_diff = bl_container_core.sha256_digest_str(l0_tar.view_of())
+    let .Ok((l0_dig, l0_sz)) = (try write_oci_blob(blobs_dir, l0_tar.view_of())) else { assert false; return }
+
+    let cfg_json = "{\"os\":\"linux\",\"architecture\":\"amd64\",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"$l0_diff\"]}}"
+    let cfg_b: [u8] = cfg_json
+    let .Ok((cfg_dig, cfg_sz)) = (try write_oci_blob(blobs_dir, cfg_b)) else { assert false; return }
+
+    let man_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"$cfg_dig\",\"size\":$cfg_sz},\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"digest\":\"$l0_dig\",\"size\":$l0_sz}]}"
+    let man_b: [u8] = man_json
+    let .Ok((man_dig, man_sz)) = (try write_oci_blob(blobs_dir, man_b)) else { assert false; return }
+
+    let idx_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$man_dig\",\"size\":$man_sz,\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"}}]}"
+    let idx_b: [u8] = idx_json
+    assert (try std.sys.Fs.write("$dir/index.json", idx_b.to_vec())).is_ok()
+
+    // 1. Platform mismatch emits no-matching-platform error
+    let sc1 = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let o1 = ContainerScanOptions.default()
+    o1.layouts.push(dir.clone())
+    o1.platforms.push("linux/arm64")
+    let r1 = scan_containers(move sc1, o1)
+    assert r1.images_scanned == 0u64
+    assert any_err_contains(r1.errors, "no runtime image matches requested platforms")
+
+    // 2. --max-file-size = 50: huge.env errors, small.env is STILL scanned!
+    let sc2 = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let o2 = ContainerScanOptions.default()
+    o2.layouts.push(dir.clone())
+    o2.platforms.push("linux/amd64")
+    o2.max_file_size = 50u64
+    let r2 = scan_containers(move sc2, o2)
+    assert r2.images_scanned == 1u64
+    assert r2.layers_scanned == 1u64
+    assert any_err_contains(r2.errors, "exceeds --max-file-size")
+    assert has_finding_path_rule(r2.findings, "/small.env", "test-github-pat")
+    assert !has_finding_path_rule(r2.findings, "/skipme/huge.env", "test-github-pat")
+
+    // 3. Prefilter skips /skipme/huge.env BEFORE --max-file-size -> zero errors!
+    let sc3 = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let o3 = ContainerScanOptions.default()
+    o3.layouts.push(dir.clone())
+    o3.max_file_size = 50u64
+    o3.prefilter_expr = "attributes[\"path\"] startsWith \"/skipme/\""
+    let r3 = scan_containers(move sc3, o3)
+    assert r3.errors.is_empty()
+    assert has_finding_path_rule(r3.findings, "/small.env", "test-github-pat")
+    assert !has_finding_path_rule(r3.findings, "/skipme/huge.env", "test-github-pat")
+    }
+}
+
+test "corrupt upper layer marks lower layer unknown; digest mismatch fails layer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let .Ok(dir) = (try make_test_temp_dir("oci-corrupt")) else { assert false; return }
+    defer { let _ = remove_tree_best_effort(dir) }
+
+    let blobs_dir = "$dir/blobs/sha256"
+    assert (try std.sys.Fs.make_dir_all(blobs_dir)).is_ok()
+    assert (try std.sys.Fs.write("$dir/oci-layout", b"{\"imageLayoutVersion\":\"1.0.0\"}".to_vec())).is_ok()
+
+    let tok = test_ghp("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC")
+    let l0_b = std.bytes.Bytes.new()
+    tar_push_file(mut l0_b, "base.env", "TOK=$tok\n")
+    let l0_tar = tar_finish(move l0_b)
+    let l0_diff = bl_container_core.sha256_digest_str(l0_tar.view_of())
+    let .Ok((l0_dig, l0_sz)) = (try write_oci_blob(blobs_dir, l0_tar.view_of())) else { assert false; return }
+
+    // Layer 1 has valid gzip header magic but corrupt payload -> fails layer 1, marks layer 0 unknown!
+    let bad_gz: [u8; 8] = [0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    let .Ok((l1_dig, l1_sz)) = (try write_oci_blob(blobs_dir, bad_gz)) else { assert false; return }
+    let fake_diff = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+    let cfg_json = "{\"os\":\"linux\",\"architecture\":\"amd64\",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"$l0_diff\",\"$fake_diff\"]}}"
+    let cfg_b: [u8] = cfg_json
+    let .Ok((cfg_dig, cfg_sz)) = (try write_oci_blob(blobs_dir, cfg_b)) else { assert false; return }
+
+    let man_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"$cfg_dig\",\"size\":$cfg_sz},\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"digest\":\"$l0_dig\",\"size\":$l0_sz},{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"$l1_dig\",\"size\":$l1_sz}]}"
+    let man_b: [u8] = man_json
+    let .Ok((man_dig, man_sz)) = (try write_oci_blob(blobs_dir, man_b)) else { assert false; return }
+
+    let idx_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$man_dig\",\"size\":$man_sz}]}"
+    let idx_b: [u8] = idx_json
+    assert (try std.sys.Fs.write("$dir/index.json", idx_b.to_vec())).is_ok()
+
+    let sc = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let opts = ContainerScanOptions.default()
+    opts.layouts.push(dir.clone())
+    let res = scan_containers(move sc, opts)
+
+    assert res.layers_scanned == 1u64
+    assert any_err_contains(res.errors, "layer 1:")
+    let .Some(idx) = find_finding_by_path_rule(res.findings, "/base.env", "test-github-pat") else { assert false; return }
+    assert attr_eq(res.findings[idx], bl_types.ATTR_CONTAINER_PATH_STATE, "unknown")
+    assert !res.findings[idx].attributes.contains(bl_types.ATTR_CONTAINER_HIDDEN_BY_LAYER)
+
+    // Tamper with layer 0 payload byte (keeping valid tar header checksum and same size) -> digest mismatch!
+    let l0_hex: view str = l0_dig[7u64..l0_dig.len()]
+    let l0_blob_path = "$blobs_dir/${l0_hex.to_owned()}"
+    l0_tar[512u64] = l0_tar[512u64] ^ 1u8
+    assert (try std.sys.Fs.write(l0_blob_path, l0_tar)).is_ok()
+
+    let sc2 = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let opts2 = ContainerScanOptions.default()
+    opts2.layouts.push(dir.clone())
+    let res2 = scan_containers(move sc2, opts2)
+    assert any_err_contains(res2.errors, "digest mismatch")
+    }
+}
+
+test "symlink escape in --oci-layout is rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let .Ok(outer) = (try make_test_temp_dir("oci-escape")) else { assert false; return }
+    defer { let _ = remove_tree_best_effort(outer) }
+
+    let layout = "$outer/layout"
+    let blobs_dir = "$layout/blobs/sha256"
+    assert (try std.sys.Fs.make_dir_all(blobs_dir)).is_ok()
+    assert (try std.sys.Fs.write("$layout/oci-layout", b"{\"imageLayoutVersion\":\"1.0.0\"}".to_vec())).is_ok()
+
+    let outside_file = "$outer/secret.json"
+    let outside_data = b"{\"schemaVersion\":2}"
+    assert (try std.sys.Fs.write(outside_file, outside_data.to_vec())).is_ok()
+    let dig = bl_container_core.sha256_digest_str(outside_data)
+    let hex_v: view str = dig[7u64..dig.len()]
+    let link_path = "$blobs_dir/${hex_v.to_owned()}"
+    // Create symlink escaping layout root
+    if (try std.sys.Fs.symlink(outside_file, link_path)) is .Err(_) {
+        return
+    }
+    let idx_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$dig\",\"size\":${outside_data.len}}]}"
+    let idx_b: [u8] = idx_json
+    assert (try std.sys.Fs.write("$layout/index.json", idx_b.to_vec())).is_ok()
+
+    let sc = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let opts = ContainerScanOptions.default()
+    opts.layouts.push(layout)
+    let res = scan_containers(move sc, opts)
+    assert any_err_contains(res.errors, "escapes container root")
+    }
+}
+
+test "strict corrupt nested zip records error while preserving sibling findings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let .Ok(dir) = (try make_test_temp_dir("oci-badzip")) else { assert false; return }
+    defer { let _ = remove_tree_best_effort(dir) }
+
+    let blobs_dir = "$dir/blobs/sha256"
+    assert (try std.sys.Fs.make_dir_all(blobs_dir)).is_ok()
+    assert (try std.sys.Fs.write("$dir/oci-layout", b"{\"imageLayoutVersion\":\"1.0.0\"}".to_vec())).is_ok()
+
+    let tok = test_ghp("DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD")
+    let bad_zip: [u8; 8] = [0x50u8, 0x4bu8, 0x03u8, 0x04u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    let l0_b = std.bytes.Bytes.new()
+    tar_push_file(mut l0_b, "broken.zip", bad_zip)
+    tar_push_file(mut l0_b, "good.env", "TOK=$tok\n")
+    let l0_tar = tar_finish(move l0_b)
+    let l0_diff = bl_container_core.sha256_digest_str(l0_tar.view_of())
+    let .Ok((l0_dig, l0_sz)) = (try write_oci_blob(blobs_dir, l0_tar.view_of())) else { assert false; return }
+
+    let cfg_json = "{\"os\":\"linux\",\"architecture\":\"amd64\",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"$l0_diff\"]}}"
+    let cfg_b: [u8] = cfg_json
+    let .Ok((cfg_dig, cfg_sz)) = (try write_oci_blob(blobs_dir, cfg_b)) else { assert false; return }
+
+    let man_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"$cfg_dig\",\"size\":$cfg_sz},\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"digest\":\"$l0_dig\",\"size\":$l0_sz}]}"
+    let man_b: [u8] = man_json
+    let .Ok((man_dig, man_sz)) = (try write_oci_blob(blobs_dir, man_b)) else { assert false; return }
+
+    let idx_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$man_dig\",\"size\":$man_sz}]}"
+    let idx_b: [u8] = idx_json
+    assert (try std.sys.Fs.write("$dir/index.json", idx_b.to_vec())).is_ok()
+
+    let sc = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let opts = ContainerScanOptions.default()
+    opts.layouts.push(dir.clone())
+    let res = scan_containers(move sc, opts)
+
+    assert res.layers_scanned == 1u64
+    assert any_err_contains(res.errors, "corrupt zip")
+    assert has_finding_path_rule(res.findings, "/good.env", "test-github-pat")
+    }
+}
+
+test "docker save Podman layer.tar alias, nonzero outer tail rejection, and remote image error continuation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let .Ok(dir) = (try make_test_temp_dir("docker-podman")) else { assert false; return }
+    defer { let _ = remove_tree_best_effort(dir) }
+
+    let tok = test_ghp("EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE")
+    let l0_b = std.bytes.Bytes.new()
+    tar_push_file(mut l0_b, "etc/token.env", "TOK=$tok\n")
+    let l0_tar = tar_finish(move l0_b)
+    let l0_diff = bl_container_core.sha256_digest_str(l0_tar.view_of())
+
+    let cfg_json = "{\"os\":\"linux\",\"architecture\":\"amd64\",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"$l0_diff\"]}}"
+    let cfg_b: [u8] = cfg_json
+    let manifest_json = "[{\"Config\":\"cfg.json\",\"RepoTags\":[\"podman/test:v1\"],\"Layers\":[\"layer2/layer.tar\"]}]"
+    let man_b: [u8] = manifest_json
+
+    // Build uncompressed outer Docker save tar with Podman symlink alias `layer2/layer.tar -> ../layer1/layer.tar`
+    let outer = std.bytes.Bytes.new()
+    tar_push_file(mut outer, "manifest.json", man_b)
+    tar_push_file(mut outer, "cfg.json", cfg_b)
+    tar_push_dir(mut outer, "layer1")
+    tar_push_file(mut outer, "layer1/layer.tar", l0_tar.view_of())
+    tar_push_dir(mut outer, "layer2")
+    tar_push_symlink(mut outer, "layer2/layer.tar", "../layer1/layer.tar")
+    let archive_raw = tar_finish(move outer)
+
+    let arc_path = "$dir/podman.tar"
+    assert (try std.sys.Fs.write(arc_path, archive_raw)).is_ok()
+
+    // Scan with BOTH a remote image (should record error) AND the local archive (should still succeed!)
+    let sc = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let opts = ContainerScanOptions.default()
+    opts.images.push("alpine:latest")
+    opts.archives.push(arc_path.clone())
+    let res = scan_containers(move sc, opts)
+    assert res.images_scanned == 1u64
+    assert res.layers_scanned == 1u64
+    assert any_err_contains(res.errors, "remote registry and daemon container scanning are not enabled")
+    let .Some(fi) = find_finding_by_path_rule(res.findings, "/etc/token.env", "test-github-pat") else { assert false; return }
+    assert attr_eq(res.findings[fi], bl_types.ATTR_CONTAINER_TAGS, "[\"podman/test:v1\"]")
+
+    // Append nonzero trailing JSON after outer tar EOF -> MUST be rejected!
+    let bad_arc_path = "$dir/nonzero-tail.tar"
+    archive_raw.push_bytes(b"{\"error\":\"export failed\"}")
+    assert (try std.sys.Fs.write(bad_arc_path, archive_raw)).is_ok()
+
+    let sc2 = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let opts2 = ContainerScanOptions.default()
+    opts2.archives.push(bad_arc_path)
+    let res2 = scan_containers(move sc2, opts2)
+    assert any_err_contains(res2.errors, "nonzero data after tar end marker")
+
+    // Exceeding --max-archive-size on uncompressed outer tar AND compressed outer .tar.gz
+    let sc3 = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let opts3 = ContainerScanOptions.default()
+    opts3.archives.push(arc_path.clone())
+    opts3.max_archive_size = 1024u64
+    let res3 = scan_containers(move sc3, opts3)
+    assert any_err_contains(res3.errors, "exceeds --max-archive-size")
+
+    let gz_arc_path = "$dir/podman.tar.gz"
+    let .Ok(clean_arc) = (try std.sys.Fs.read(arc_path)) else { assert false; return }
+    let gz_raw = std.compress.gzip.compress(clean_arc.view_of())
+    assert (try std.sys.Fs.write(gz_arc_path, gz_raw)).is_ok()
+
+    let sc4 = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let opts4 = ContainerScanOptions.default()
+    opts4.archives.push(gz_arc_path.clone())
+    opts4.max_archive_size = 1024u64
+    let res4 = scan_containers(move sc4, opts4)
+    assert any_err_contains(res4.errors, "exceeds --max-archive-size")
+
+    // Valid compressed outer .tar.gz with Podman alias succeeds cleanly!
+    let sc5 = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let opts5 = ContainerScanOptions.default()
+    opts5.archives.push(gz_arc_path)
+    let res5 = scan_containers(move sc5, opts5)
+    assert res5.errors.is_empty()
+    assert res5.images_scanned == 1u64
+    assert has_finding_path_rule(res5.findings, "/etc/token.env", "test-github-pat")
+    }
+}
+
+test "OCI JSON and non-JSON artifacts, windows unknown overlay, and inline descriptor data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    let .Ok(dir) = (try make_test_temp_dir("oci-artifacts")) else { assert false; return }
+    defer { let _ = remove_tree_best_effort(dir) }
+
+    let blobs_dir = "$dir/blobs/sha256"
+    assert (try std.sys.Fs.make_dir_all(blobs_dir)).is_ok()
+    assert (try std.sys.Fs.write("$dir/oci-layout", b"{\"imageLayoutVersion\":\"1.0.0\"}".to_vec())).is_ok()
+
+    let tok_art = test_ghp("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF")
+    let tok_win = test_stripe("MMMMNNNNPPPQQQRRRSSSTTTU")
+
+    // Windows layer + JSON artifact
+    let l0_b = std.bytes.Bytes.new()
+    tar_push_file(mut l0_b, "app/win.env", "KEY=$tok_win\n")
+    let l0_tar = tar_finish(move l0_b)
+    let l0_diff = bl_container_core.sha256_digest_str(l0_tar.view_of())
+    let .Ok((l0_dig, l0_sz)) = (try write_oci_blob(blobs_dir, l0_tar.view_of())) else { assert false; return }
+
+    let art_json = "{\"predicate\":{\"token\":\"$tok_art\"}}"
+    let art_b: [u8] = art_json
+    let .Ok((art_dig, art_sz)) = (try write_oci_blob(blobs_dir, art_b)) else { assert false; return }
+
+    let cfg_json = "{\"os\":\"windows\",\"architecture\":\"amd64\",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"$l0_diff\"]}}"
+    let cfg_b: [u8] = cfg_json
+    let .Ok((cfg_dig, cfg_sz)) = (try write_oci_blob(blobs_dir, cfg_b)) else { assert false; return }
+
+    let man_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"$cfg_dig\",\"size\":$cfg_sz},\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"digest\":\"$l0_dig\",\"size\":$l0_sz},{\"mediaType\":\"application/vnd.in-toto+json\",\"digest\":\"$art_dig\",\"size\":$art_sz}]}"
+    let man_b: [u8] = man_json
+    let .Ok((man_dig, man_sz)) = (try write_oci_blob(blobs_dir, man_b)) else { assert false; return }
+
+    let idx_json = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"$man_dig\",\"size\":$man_sz,\"platform\":{\"os\":\"windows\",\"architecture\":\"amd64\"}}]}"
+    let idx_b: [u8] = idx_json
+    assert (try std.sys.Fs.write("$dir/index.json", idx_b.to_vec())).is_ok()
+
+    let sc = match (try make_test_scanner()) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+    let opts = ContainerScanOptions.default()
+    opts.layouts.push(dir.clone())
+    let res = scan_containers(move sc, opts)
+
+    assert res.errors.is_empty()
+    assert res.images_scanned == 1u64
+    assert res.layers_scanned == 2u64
+    let .Some(wi) = find_finding_by_path_rule(res.findings, "/app/win.env", "test-stripe-key") else { assert false; return }
+    assert attr_eq(res.findings[wi], bl_types.ATTR_CONTAINER_PATH_STATE, "unknown")
+
+    let art_path = "@artifact/$art_dig"
+    let .Some(ai) = find_finding_by_path_rule(res.findings, art_path, "test-github-pat") else { assert false; return }
+    assert attr_eq(res.findings[ai], bl_types.ATTR_RESOURCE, bl_types.RESOURCE_CONTAINER_ARTIFACT)
+    assert attr_eq(res.findings[ai], bl_types.ATTR_CONTAINER_REPRESENTATION, "json")
+    }
+}

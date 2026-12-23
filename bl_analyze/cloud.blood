@@ -1,0 +1,1811 @@
+namespace bl_analyze
+
+// Pure-Blood cloud credential validators:
+//   - AWS STS GetCallerIdentity (SigV4 + XML)
+//   - GCP OAuth2 (authorized_user refresh_token + service_account RS256 PKCS#1 v1.5 JWT)
+//   - Azure (Storage SharedKey XML, Service Principal OAuth2, App Config HMAC-SHA256, Service Bus SAS)
+
+const DEFAULT_STS_ENDPOINT: str = "https://sts.amazonaws.com/"
+const STS_REQUEST_BODY: str = "Action=GetCallerIdentity&Version=2011-06-15"
+const SIGV4_ALGORITHM: str = "AWS4-HMAC-SHA256"
+const EMPTY_PAYLOAD_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+const DEFAULT_GCP_TOKEN_ENDPOINT: str = "https://oauth2.googleapis.com/token"
+const GCP_OAUTH_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+const GCP_JWT_BEARER_GRANT: str = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+
+const AZURE_STORAGE_VERSION: str = "2023-11-03"
+const AZURE_APP_CONFIG_VERSION: str = "1.0"
+
+// ---------------------------------------------------------------------------
+// Shared Encoding / Crypto / Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn bytes_to_hex_lower(data: [u8]) -> str {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b = data[i]
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    let sum = std.crypto.sha256(data)
+    bytes_to_hex_lower(sum)
+}
+
+priv fn hmac_sha256_bytes(key: [u8], data: [u8]) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, data)
+}
+
+priv fn base64_encode_std(data: [u8]) -> str {
+    let alpha: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = data.len
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let v: u32 = (data[i].to_u32() << 16u32) | (data[i + 1u64].to_u32() << 8u32) | data[i + 2u64].to_u32()
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 6u32) & 63u32).to_u64()])
+        out.push_byte(alpha[(v & 63u32).to_u64()])
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let v: u32 = data[i].to_u32() << 16u32
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+    } else if rem == 2u64 {
+        let v: u32 = (data[i].to_u32() << 16u32) | (data[i + 1u64].to_u32() << 8u32)
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 6u32) & 63u32).to_u64()])
+        out.push_byte(61u8)
+    }
+    out.into_str_lossy()
+}
+
+priv fn base64_encode_raw_url(data: [u8]) -> str {
+    let alpha: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let n = data.len
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let v: u32 = (data[i].to_u32() << 16u32) | (data[i + 1u64].to_u32() << 8u32) | data[i + 2u64].to_u32()
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 6u32) & 63u32).to_u64()])
+        out.push_byte(alpha[(v & 63u32).to_u64()])
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let v: u32 = data[i].to_u32() << 16u32
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+    } else if rem == 2u64 {
+        let v: u32 = (data[i].to_u32() << 16u32) | (data[i + 1u64].to_u32() << 8u32)
+        out.push_byte(alpha[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(alpha[((v >> 6u32) & 63u32).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+priv fn b64_val(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_i32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 97u8 + 26u8).to_i32() }
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8 + 52u8).to_i32() }
+    if c == 43u8 || c == 45u8 { return 62i32 }
+    if c == 47u8 || c == 95u8 { return 63i32 }
+    -1i32
+}
+
+priv fn base64_decode_strict(s: str) -> Option<Vec<u8>> {
+    let b: [u8] = s
+    // Collect non-whitespace bytes
+    let clean = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == 10u8 || c == 13u8 || c == 32u8 || c == 9u8 {
+            continue
+        }
+        clean.push_byte(c)
+    }
+    let cb = clean.view_of()
+    let n = cb.len
+    if n == 0u64 {
+        return .Some(Vec.new())
+    }
+    if n % 4u64 != 0u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c0 = cb[i]
+        let c1 = cb[i + 1u64]
+        let c2 = cb[i + 2u64]
+        let c3 = cb[i + 3u64]
+        let v0 = b64_val(c0)
+        let v1 = b64_val(c1)
+        if v0 < 0i32 || v1 < 0i32 {
+            return .None
+        }
+        if c2 == 61u8 {
+            if c3 != 61u8 || i + 4u64 != n {
+                return .None
+            }
+            out.push_byte(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+            break
+        }
+        let v2 = b64_val(c2)
+        if v2 < 0i32 {
+            return .None
+        }
+        if c3 == 61u8 {
+            if i + 4u64 != n {
+                return .None
+            }
+            out.push_byte(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+            out.push_byte((((v1 & 0x0Fi32) << 4i32) | (v2 >> 2i32)).to_u8())
+            break
+        }
+        let v3 = b64_val(c3)
+        if v3 < 0i32 {
+            return .None
+        }
+        out.push_byte(((v0 << 2i32) | (v1 >> 4i32)).to_u8())
+        out.push_byte((((v1 & 0x0Fi32) << 4i32) | (v2 >> 2i32)).to_u8())
+        out.push_byte((((v2 & 0x03i32) << 6i32) | v3).to_u8())
+        i += 4u64
+    }
+    .Some(out.into_vec())
+}
+
+priv fn url_query_escape(s: str) -> str {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len + 16u64)
+    for i in 0u64..b.len {
+        let c = b[i]
+        let unreserved = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unreserved {
+            out.push_byte(c)
+        } else if c == 32u8 {
+            out.push_byte(43u8) // '+'
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 0x0Fu8).to_u64()])
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn aws_uri_encode(s: str, encode_slash: bool) -> str {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len + 16u64)
+    for i in 0u64..b.len {
+        let c = b[i]
+        let unreserved = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unreserved || (c == 47u8 && !encode_slash) {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 0x0Fu8).to_u64()])
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn push_pad2(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+priv fn push_pad4(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 1000u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 100u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+priv fn unix_to_utc_parts(secs: i64) -> (i32, u64, u64, u64, u64, u64, u64) {
+    let day_secs: i64 = 86400i64
+    let days: i64 = if secs >= 0i64 {
+        secs / day_secs
+    } else {
+        (secs - (day_secs - 1i64)) / day_secs
+    }
+    let rem: i64 = secs - days * day_secs
+    let hh: u64 = (rem / 3600i64).to_u64()
+    let mm: u64 = ((rem % 3600i64) / 60i64).to_u64()
+    let ss: u64 = (rem % 60i64).to_u64()
+    let clamped = if days < std.time.CIVIL_MIN_DAY {
+        std.time.CIVIL_MIN_DAY
+    } else if days > std.time.CIVIL_MAX_DAY {
+        std.time.CIVIL_MAX_DAY
+    } else {
+        days
+    }
+    let d = std.time.civil_from_days(clamped)
+    // 1970-01-01 was Thursday (4)
+    let wd: u64 = (((days % 7i64) + 7i64 + 4i64) % 7i64).to_u64()
+    (d.year, d.month.to_u64(), d.day.to_u64(), hh, mm, ss, wd)
+}
+
+/// Formats UTC Unix seconds as AWS SigV4 `(YYYYMMDDTHHMMSSZ, YYYYMMDD)`.
+pub fn format_amz_timestamps(secs: i64) -> (str, str) {
+    let (yr, mo, dy, hh, mm, ss, _) = unix_to_utc_parts(secs)
+    let y_u = if yr < 0i32 { 1970u64 } else { yr.to_u64() }
+    let d_buf = std.bytes.Bytes.with_capacity(8u64)
+    push_pad4(mut d_buf, y_u)
+    push_pad2(mut d_buf, mo)
+    push_pad2(mut d_buf, dy)
+    let date_stamp = d_buf.into_str_lossy()
+
+    let a_buf = std.bytes.Bytes.with_capacity(16u64)
+    a_buf.push_str(date_stamp)
+    a_buf.push_byte(84u8) // 'T'
+    push_pad2(mut a_buf, hh)
+    push_pad2(mut a_buf, mm)
+    push_pad2(mut a_buf, ss)
+    a_buf.push_byte(90u8) // 'Z'
+    (a_buf.into_str_lossy(), date_stamp)
+}
+
+/// Formats UTC Unix seconds as RFC 1123 HTTP Date (`Mon, 02 Jan 2006 15:04:05 GMT`).
+pub fn format_http_date(secs: i64) -> str {
+    let (yr, mo, dy, hh, mm, ss, wd) = unix_to_utc_parts(secs)
+    let y_u = if yr < 0i32 { 1970u64 } else { yr.to_u64() }
+    let wday: str = match wd {
+        0u64 => "Sun",
+        1u64 => "Mon",
+        2u64 => "Tue",
+        3u64 => "Wed",
+        4u64 => "Thu",
+        5u64 => "Fri",
+        _ => "Sat",
+    }
+    let mname: str = match mo {
+        1u64 => "Jan",
+        2u64 => "Feb",
+        3u64 => "Mar",
+        4u64 => "Apr",
+        5u64 => "May",
+        6u64 => "Jun",
+        7u64 => "Jul",
+        8u64 => "Aug",
+        9u64 => "Sep",
+        10u64 => "Oct",
+        11u64 => "Nov",
+        _ => "Dec",
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str(wday)
+    out.push_str(", ")
+    push_pad2(mut out, dy)
+    out.push_byte(32u8)
+    out.push_str(mname)
+    out.push_byte(32u8)
+    push_pad4(mut out, y_u)
+    out.push_byte(32u8)
+    push_pad2(mut out, hh)
+    out.push_byte(58u8)
+    push_pad2(mut out, mm)
+    out.push_byte(58u8)
+    push_pad2(mut out, ss)
+    out.push_str(" GMT")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// XML Pull-Scanner Helpers (via pure-Blood `xml.Scanner`)
+// ---------------------------------------------------------------------------
+
+/// Extracts all decoded text values whose ancestor element local-name path matches `target_path`
+/// (e.g. `["GetCallerIdentityResponse", "GetCallerIdentityResult", "Arn"]`).
+pub fn xml_extract_paths(body: [u8], target_path: [str]) -> Option<Vec<str>> {
+    let sc = xml.Scanner.new()
+    sc.push(body)
+    sc.finish()
+    let stack: Vec<str> = Vec.new()
+    let results: Vec<str> = Vec.new()
+    let cur_text = std.bytes.Bytes.new()
+    let capturing: bool = false
+
+    loop {
+        let step = match try { sc.next()? } {
+            .Ok(st) => st,
+            .Err(_) => return .None,
+        }
+        match step {
+            xml.Step.Eof => break,
+            xml.Step.NeedMore => break,
+            xml.Step.Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    xml.TokenKind.StartTag => {
+                        let name = std.text.from_utf8_lossy(token.local(buf))
+                        stack.push(name)
+                        if xml_path_matches(stack, target_path) {
+                            capturing = true
+                            cur_text.clear()
+                        }
+                    },
+                    xml.TokenKind.EmptyTag => {
+                        let name = std.text.from_utf8_lossy(token.local(buf))
+                        stack.push(name)
+                        if xml_path_matches(stack, target_path) {
+                            results.push("")
+                        }
+                        let _ = stack.pop() ?? ""
+                    },
+                    xml.TokenKind.EndTag => {
+                        if capturing && xml_path_matches(stack, target_path) {
+                            results.push(std.text.from_utf8_lossy(cur_text.view_of()))
+                            cur_text.clear()
+                            capturing = false
+                        }
+                        let _ = stack.pop() ?? ""
+                    },
+                    xml.TokenKind.Text => {
+                        if capturing {
+                            xml.decode_into(token.content(buf), mut cur_text)
+                        }
+                    },
+                    xml.TokenKind.Cdata => {
+                        if capturing {
+                            cur_text.push_bytes(token.content(buf))
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+    }
+    .Some(move results)
+}
+
+priv fn xml_path_matches(stack: Vec<str>, target: [str]) -> bool {
+    if stack.len() != target.len() {
+        return false
+    }
+    for i in 0u64..target.len() {
+        if stack[i] != target[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks if XML is well-formed and returns the first element's local name.
+priv fn xml_root_local_name(body: [u8]) -> Option<str> {
+    let sc = xml.Scanner.new()
+    sc.push(body)
+    sc.finish()
+    let root: Option<str> = .None
+    loop {
+        let step = match try { sc.next()? } {
+            .Ok(st) => st,
+            .Err(_) => return .None,
+        }
+        match step {
+            xml.Step.Eof => break,
+            xml.Step.NeedMore => break,
+            xml.Step.Token { token } => {
+                if root is .None {
+                    if token.kind == xml.TokenKind.StartTag || token.kind == xml.TokenKind.EmptyTag {
+                        let buf = sc.buffer()
+                        root = .Some(std.text.from_utf8_lossy(token.local(buf)))
+                    }
+                }
+            },
+        }
+    }
+    root
+}
+
+/// Extracts first text value for any element with the given local name (for `<Error><Code>` etc.).
+priv fn xml_first_by_local(body: [u8], local_name: str) -> Option<str> {
+    let sc = xml.Scanner.new()
+    sc.push(body)
+    sc.finish()
+    let cur = std.bytes.Bytes.new()
+    let capturing: bool = false
+    loop {
+        let step = match try { sc.next()? } {
+            .Ok(st) => st,
+            .Err(_) => return .None,
+        }
+        match step {
+            xml.Step.Eof => break,
+            xml.Step.NeedMore => break,
+            xml.Step.Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    xml.TokenKind.StartTag => {
+                        if token.named(buf, local_name) {
+                            capturing = true
+                            cur.clear()
+                        }
+                    },
+                    xml.TokenKind.EndTag => {
+                        if capturing && token.named(buf, local_name) {
+                            return .Some(std.text.from_utf8_lossy(cur.view_of()))
+                        }
+                    },
+                    xml.TokenKind.Text => {
+                        if capturing {
+                            xml.decode_into(token.content(buf), mut cur)
+                        }
+                    },
+                    xml.TokenKind.Cdata => {
+                        if capturing {
+                            cur.push_bytes(token.content(buf))
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// AWS SigV4 + STS GetCallerIdentity Validator
+// ---------------------------------------------------------------------------
+
+pub fn sigv4_derive_key(secret: str, date_stamp: str, aws_region: str, service: str) -> [u8; 32] {
+    let k_secret = "AWS4${secret}"
+    let k_date = hmac_sha256_bytes(k_secret, date_stamp)
+    let k_region = hmac_sha256_bytes(k_date, aws_region)
+    let k_service = hmac_sha256_bytes(k_region, service)
+    hmac_sha256_bytes(k_service, "aws4_request")
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let prev_ws: bool = false
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 {
+            if !prev_ws {
+                out.push_byte(32u8)
+                prev_ws = true
+            }
+        } else {
+            prev_ws = false
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy().trim().clone()
+}
+
+priv fn build_sigv4_headers(
+    method: str,
+    endpoint: str,
+    body: str,
+    aws_region: str,
+    service: str,
+    access_key: str,
+    secret_key: str,
+    now_secs: i64,
+    extra_headers: Vec<(str, str)>,
+) -> Option<Vec<(str, str)>> {
+    if access_key.is_empty() || secret_key.is_empty() {
+        return .None
+    }
+    let parts = match parse_url_parts(endpoint) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let (amz_date, date_stamp) = format_amz_timestamps(now_secs)
+    let payload_hash = if body.is_empty() {
+        EMPTY_PAYLOAD_SHA256.clone()
+    } else {
+        sha256_hex(body)
+    }
+
+    let out_headers: Vec<(str, str)> = Vec.new()
+    for i in 0u64..extra_headers.len() {
+        let (k, v) = extra_headers[i]
+        out_headers.push((k.clone(), v.clone()))
+    }
+    out_headers.push(("X-Amz-Date", amz_date.clone()))
+    out_headers.push(("X-Amz-Content-Sha256", payload_hash.clone()))
+
+    // Collect signable headers: host + x-amz-* + content-*
+    let sign_list: Vec<(str, str)> = Vec.new()
+    sign_list.push(("host", parts.host.clone()))
+    for i in 0u64..out_headers.len() {
+        let (k, v) = out_headers[i]
+        let lo = ascii_lower_str(k)
+        if lo == "host" || lo == "authorization" {
+            continue
+        }
+        if lo.starts_with("x-amz-") || lo.starts_with("content-") {
+            sign_list.push((lo, collapse_ws(v)))
+        }
+    }
+    // Insertion sort by header name
+    let sn = sign_list.len()
+    let si: u64 = 1u64
+    while si < sn {
+        let j = si
+        while j > 0u64 {
+            let (k_prev, _) = sign_list[j - 1u64]
+            let (k_cur, _) = sign_list[j]
+            if k_prev <= k_cur {
+                break
+            }
+            sign_list.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        si += 1u64
+    }
+
+    let canon_hdrs = std.bytes.Bytes.new()
+    let signed_hdrs = std.bytes.Bytes.new()
+    for i in 0u64..sign_list.len() {
+        let (hk, hv) = sign_list[i]
+        canon_hdrs.push_str(hk)
+        canon_hdrs.push_byte(58u8)
+        canon_hdrs.push_str(hv)
+        canon_hdrs.push_byte(10u8)
+        if i > 0u64 {
+            signed_hdrs.push_byte(59u8)
+        }
+        signed_hdrs.push_str(hk)
+    }
+    let canon_hdrs_str = canon_hdrs.into_str_lossy()
+    let signed_hdrs_str = signed_hdrs.into_str_lossy()
+
+    let canon_uri = if parts.path.is_empty() { "/" } else { aws_uri_encode(parts.path, false) }
+    let canon_query = build_canonical_query(parts.raw_query)
+
+    let canon_req = "${method}\n${canon_uri}\n${canon_query}\n${canon_hdrs_str}\n${signed_hdrs_str}\n${payload_hash}"
+    let scope = "${date_stamp}/${aws_region}/${service}/aws4_request"
+    let canon_hash = sha256_hex(canon_req)
+    let string_to_sign = "${SIGV4_ALGORITHM}\n${amz_date}\n${scope}\n${canon_hash}"
+
+    let signing_key = sigv4_derive_key(secret_key, date_stamp, aws_region, service)
+    let sig_bytes = hmac_sha256_bytes(signing_key, string_to_sign)
+    let signature = bytes_to_hex_lower(sig_bytes)
+
+    let auth = "${SIGV4_ALGORITHM} Credential=${access_key}/${scope}, SignedHeaders=${signed_hdrs_str}, Signature=${signature}"
+    out_headers.push(("Authorization", auth))
+    .Some(move out_headers)
+}
+
+priv fn build_canonical_query(raw_query: str) -> str {
+    if raw_query.is_empty() {
+        return ""
+    }
+    let pairs: Vec<(str, str)> = Vec.new()
+    for part in raw_query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let pb: [u8] = part
+        let eq: u64 = pb.len
+        let i: u64 = 0u64
+        while i < pb.len {
+            if pb[i] == 61u8 {
+                eq = i
+                break
+            }
+            i += 1u64
+        }
+        let k = if eq < pb.len { std.text.from_utf8_lossy(pb[0u64..eq]) } else { part.clone() }
+        let v = if eq < pb.len { std.text.from_utf8_lossy(pb[(eq + 1u64)..pb.len]) } else { "" }
+        pairs.push((aws_uri_encode(k, true), aws_uri_encode(v, true)))
+    }
+    let pn = pairs.len()
+    let pi: u64 = 1u64
+    while pi < pn {
+        let j = pi
+        while j > 0u64 {
+            let (kp, vp) = pairs[j - 1u64]
+            let (kc, vc) = pairs[j]
+            if kp < kc || (kp == kc && vp <= vc) {
+                break
+            }
+            pairs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        pi += 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..pairs.len() {
+        if i > 0u64 {
+            out.push_byte(38u8)
+        }
+        let (k, v) = pairs[i]
+        out.push_str(k)
+        out.push_byte(61u8)
+        out.push_str(v)
+    }
+    out.into_str_lossy()
+}
+
+pub fn aws_validate_impl(
+    opts: RuntimeOptions,
+    rule_id: str,
+    limiter: RequestLimiter,
+    capture: EvalCapture,
+    access_key: str,
+    secret_key: str,
+) -> bl_expr.ExprVal needs { http.Client, std.sys.Clock } {
+    let endpoint = if opts.sts_endpoint.is_empty() {
+        DEFAULT_STS_ENDPOINT
+    } else {
+        opts.sts_endpoint
+    }
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let base_hdrs: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    let signed = match build_sigv4_headers("POST", endpoint, STS_REQUEST_BODY, "us-east-1", "sts", access_key, secret_key, now_secs, base_hdrs) {
+        .Some(h) => move h,
+        .None => return expr_map_status(0i64),
+    }
+
+    let resp = match try {
+        execute_http_raw("POST", endpoint, signed, STS_REQUEST_BODY, opts.timeout_ms, opts.user_agent, rule_id, limiter, capture)?
+    } {
+        .Ok(r) => move r,
+        .Err(_) => return expr_map_status(0i64),
+    }
+
+    let entries: Vec<(str, bl_expr.ExprVal)> = [("status", bl_expr.ExprVal.Int { v: resp.status })]
+    if resp.status == 200i64 {
+        let root_ok = match xml_root_local_name(resp.body.view_of()) {
+            .Some(r) => r == "GetCallerIdentityResponse",
+            .None => false,
+        }
+        if root_ok {
+            let arn = first_xml_val(resp.body.view_of(), ["GetCallerIdentityResponse", "GetCallerIdentityResult", "Arn"])
+            let account = first_xml_val(resp.body.view_of(), ["GetCallerIdentityResponse", "GetCallerIdentityResult", "Account"])
+            let userid = first_xml_val(resp.body.view_of(), ["GetCallerIdentityResponse", "GetCallerIdentityResult", "UserId"])
+            entries.push(("arn", bl_expr.ExprVal.Str { v: arn }))
+            entries.push(("account", bl_expr.ExprVal.Str { v: account }))
+            entries.push(("userid", bl_expr.ExprVal.Str { v: userid }))
+        }
+    } else {
+        let root_ok = match xml_root_local_name(resp.body.view_of()) {
+            .Some(r) => r == "ErrorResponse",
+            .None => false,
+        }
+        if root_ok {
+            let code = first_xml_val(resp.body.view_of(), ["ErrorResponse", "Error", "Code"])
+            let message = first_xml_val(resp.body.view_of(), ["ErrorResponse", "Error", "Message"])
+            entries.push(("error_code", bl_expr.ExprVal.Str { v: code }))
+            entries.push(("error_message", bl_expr.ExprVal.Str { v: message }))
+        } else {
+            entries.push(("error_message", bl_expr.ExprVal.Str { v: "Non-XML error response received" }))
+            entries.push(("error_code", bl_expr.ExprVal.Str { v: "" }))
+        }
+    }
+    bl_expr.ExprVal.Map { entries: move entries }
+}
+
+priv fn first_xml_val(body: [u8], path: [str]) -> str {
+    match xml_extract_paths(body, path) {
+        .Some(v) => if v.is_empty() { "" } else { v[0].clone() },
+        .None => "",
+    }
+}
+
+priv fn expr_map_status(status: i64) -> bl_expr.ExprVal {
+    bl_expr.ExprVal.Map { entries: [("status", bl_expr.ExprVal.Int { v: status })] }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Big-Int Montgomery Arithmetic & RSA PKCS#1 v1.5 SHA-256 Signer
+// ---------------------------------------------------------------------------
+
+// DER DigestInfo prefix for SHA-256 (RFC 8017 §9.2 note 1)
+const SHA256_DIGEST_INFO: [u8; 19] = [
+    0x30u8, 0x31u8, 0x30u8, 0x0Du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8,
+    0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8, 0x05u8,
+    0x00u8, 0x04u8, 0x20u8,
+]
+
+// OID 1.2.840.113549.1.1.1 (rsaEncryption)
+const OID_RSA_ENCRYPTION: [u8; 9] = [
+    0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x01u8,
+]
+
+priv struct RsaPrivKey {
+    n: Vec<u8>,
+    d: Vec<u8>,
+    p: Vec<u8>,
+    q: Vec<u8>,
+    dp: Vec<u8>,
+    dq: Vec<u8>,
+    qinv: Vec<u8>,
+}
+
+priv fn strip_leading_zeros(b: [u8]) -> Vec<u8> {
+    let i: u64 = 0u64
+    while i < b.len() && b[i] == 0u8 {
+        i += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(b.len() - i)
+    while i < b.len() {
+        out.push(b[i])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn decode_pem_first_block(pem: str) -> Option<Vec<u8>> {
+    let pb: [u8] = pem
+    let begin_marker = "-----BEGIN "
+    let end_marker = "-----END "
+    let pos = match try { pem.find(begin_marker)? } {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let after_start = pos + begin_marker.len
+    let after_begin = std.text.from_utf8_lossy(pb[after_start..pb.len])
+    let dash_pos = match try { after_begin.find("-----")? } {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let body_start = after_start + dash_pos + 5u64
+    let rest = std.text.from_utf8_lossy(pb[body_start..pb.len])
+    let end_rel = match try { rest.find(end_marker)? } {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let rb: [u8] = rest
+    let b64_body = std.text.from_utf8_lossy(rb[0u64..end_rel])
+    base64_decode_strict(b64_body)
+}
+
+priv fn parse_pkcs1_rsa_der(der: [u8]) -> Option<RsaPrivKey> {
+    if der.len() > 0xFFFF_FFFFu64 { return .None }
+    let r = tls.DerReader.new(der)
+    let seq = match try { r.expect(der, 0x30u8)? } {
+        .Ok(it) => it,
+        .Err(_) => return .None,
+    }
+    let sr = match try { r.enter(seq)? } {
+        .Ok(c) => c,
+        .Err(_) => return .None,
+    }
+    // version INTEGER
+    let _ver = match try { sr.expect(der, 0x02u8)? } {
+        .Ok(it) => it,
+        .Err(_) => return .None,
+    }
+    let n_it = match try { sr.expect(der, 0x02u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let _e_it = match try { sr.expect(der, 0x02u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let d_it = match try { sr.expect(der, 0x02u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let p_it = match try { sr.expect(der, 0x02u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let q_it = match try { sr.expect(der, 0x02u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let dp_it = match try { sr.expect(der, 0x02u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let dq_it = match try { sr.expect(der, 0x02u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let qi_it = match try { sr.expect(der, 0x02u8)? } { .Ok(it) => it, .Err(_) => return .None }
+
+    let n_sp = match try { tls.der_uint(der, n_it)? } { .Ok(sp) => sp, .Err(_) => return .None }
+    let d_sp = match try { tls.der_uint(der, d_it)? } { .Ok(sp) => sp, .Err(_) => return .None }
+    let p_sp = match try { tls.der_uint(der, p_it)? } { .Ok(sp) => sp, .Err(_) => return .None }
+    let q_sp = match try { tls.der_uint(der, q_it)? } { .Ok(sp) => sp, .Err(_) => return .None }
+    let dp_sp = match try { tls.der_uint(der, dp_it)? } { .Ok(sp) => sp, .Err(_) => return .None }
+    let dq_sp = match try { tls.der_uint(der, dq_it)? } { .Ok(sp) => sp, .Err(_) => return .None }
+    let qi_sp = match try { tls.der_uint(der, qi_it)? } { .Ok(sp) => sp, .Err(_) => return .None }
+
+    let n = strip_leading_zeros(der[n_sp.off..(n_sp.off + n_sp.len)])
+    let d = strip_leading_zeros(der[d_sp.off..(d_sp.off + d_sp.len)])
+    let p = strip_leading_zeros(der[p_sp.off..(p_sp.off + p_sp.len)])
+    let q = strip_leading_zeros(der[q_sp.off..(q_sp.off + q_sp.len)])
+    let dp = strip_leading_zeros(der[dp_sp.off..(dp_sp.off + dp_sp.len)])
+    let dq = strip_leading_zeros(der[dq_sp.off..(dq_sp.off + dq_sp.len)])
+    let qinv = strip_leading_zeros(der[qi_sp.off..(qi_sp.off + qi_sp.len)])
+
+    if n.len() < 64u64 || d.is_empty() || (n[n.len() - 1u64] & 1u8) == 0u8 {
+        return .None
+    }
+    .Some(RsaPrivKey { n: move n, d: move d, p: move p, q: move q, dp: move dp, dq: move dq, qinv: move qinv })
+}
+
+priv fn parse_pkcs8_rsa_der(der: [u8]) -> Option<RsaPrivKey> {
+    if der.len() > 0xFFFF_FFFFu64 { return .None }
+    let r = tls.DerReader.new(der)
+    let seq = match try { r.expect(der, 0x30u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let sr = match try { r.enter(seq)? } { .Ok(c) => c, .Err(_) => return .None }
+    let _ver = match try { sr.expect(der, 0x02u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let alg_seq = match try { sr.expect(der, 0x30u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let ar = match try { sr.enter(alg_seq)? } { .Ok(c) => c, .Err(_) => return .None }
+    let oid_it = match try { ar.expect(der, 0x06u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let oid_sp = match try { tls.der_oid(der, oid_it)? } { .Ok(sp) => sp, .Err(_) => return .None }
+    if !bytes_eq(der[oid_sp.off..(oid_sp.off + oid_sp.len)], OID_RSA_ENCRYPTION) {
+        return .None
+    }
+    let pk_oct = match try { sr.expect(der, 0x04u8)? } { .Ok(it) => it, .Err(_) => return .None }
+    let inner = der[pk_oct.body.off..(pk_oct.body.off + pk_oct.body.len)]
+    parse_pkcs1_rsa_der(inner)
+}
+
+priv fn parse_rsa_private_key_pem(pem: str) -> Option<RsaPrivKey> {
+    let der = match decode_pem_first_block(pem) {
+        .Some(d) => move d,
+        .None => return .None,
+    }
+    if parse_pkcs8_rsa_der(der.view_of()) is .Some(k) {
+        return .Some(move k)
+    }
+    parse_pkcs1_rsa_der(der.view_of())
+}
+
+// --- Big-Int Montgomery Engine (little-endian Vec<u32> limbs, base 2^32, exact u64 accumulator) ---
+
+priv fn be_to_limbs(b: [u8], k: u64) -> Vec<u32> {
+    let limbs: Vec<u32> = Vec.with_capacity(k)
+    for _ in 0u64..k {
+        limbs.push(0u32)
+    }
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let byte_from_lsb = n - 1u64 - i
+        let limb_idx = byte_from_lsb / 4u64
+        let shift = ((byte_from_lsb % 4u64) * 8u64).to_u32()
+        if limb_idx < k {
+            limbs[limb_idx] = limbs[limb_idx] | (b[i].to_u32() << shift)
+        }
+        i += 1u64
+    }
+    move limbs
+}
+
+priv fn limbs_to_be(limbs: [u32], byte_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(byte_len)
+    for i in 0u64..byte_len {
+        let from_lsb = byte_len - 1u64 - i
+        let limb_idx = from_lsb / 4u64
+        let shift = ((from_lsb % 4u64) * 8u64).to_u32()
+        let b: u8 = if limb_idx < limbs.len() {
+            ((limbs[limb_idx] >> shift) & 0xFFu32).to_u8()
+        } else {
+            0u8
+        }
+        out.push(b)
+    }
+    move out
+}
+
+priv fn limbs_gte(a: [u32], b: [u32]) -> bool {
+    let i = a.len()
+    while i > 0u64 {
+        i -= 1u64
+        if a[i] != b[i] {
+            return a[i] > b[i]
+        }
+    }
+    true
+}
+
+priv fn limbs_sub_in_place(mut a: Vec<u32>, b: [u32]) {
+    let borrow: u64 = 0u64
+    for i in 0u64..a.len() {
+        let av = a[i].to_u64()
+        let bv = b[i].to_u64() + borrow
+        if av >= bv {
+            a[i] = (av - bv).to_u32()
+            borrow = 0u64
+        } else {
+            a[i] = ((1u64 << 32u64) + av - bv).to_u32()
+            borrow = 1u64
+        }
+    }
+}
+
+priv fn limbs_double_mod(mut a: Vec<u32>, m: [u32]) {
+    let carry: u32 = 0u32
+    for i in 0u64..a.len() {
+        let next_carry = a[i] >> 31u32
+        a[i] = (a[i] << 1u32) | carry
+        carry = next_carry
+    }
+    if carry != 0u32 || limbs_gte(a.view_of(), m) {
+        limbs_sub_in_place(mut a, m)
+    }
+}
+
+/// Computes `x mod m` for arbitrary big-endian `x` and odd modulus limbs `m` of length `k`.
+priv fn be_mod_limbs(x: [u8], m: [u32], k: u64) -> Vec<u32> {
+    let acc: Vec<u32> = Vec.with_capacity(k)
+    for _ in 0u64..k {
+        acc.push(0u32)
+    }
+    for bi in 0u64..x.len() {
+        let byte = x[bi]
+        let bit_i: u64 = 8u64
+        while bit_i > 0u64 {
+            bit_i -= 1u64
+            limbs_double_mod(mut acc, m)
+            if ((byte >> bit_i.to_u8()) & 1u8) != 0u8 {
+                let carry: u64 = 1u64
+                for li in 0u64..k {
+                    let s = acc[li].to_u64() + carry
+                    acc[li] = (s & 0xFFFF_FFFFu64).to_u32()
+                    carry = s >> 32u64
+                    if carry == 0u64 { break }
+                }
+                if carry != 0u64 || limbs_gte(acc.view_of(), m) {
+                    limbs_sub_in_place(mut acc, m)
+                }
+            }
+        }
+    }
+    move acc
+}
+
+priv fn mont_n0inv(m0: u32) -> u32 {
+    let inv: u64 = 1u64
+    let m0u = m0.to_u64()
+    for _ in 0u64..5u64 {
+        let prod = (m0u * inv) & 0xFFFF_FFFFu64
+        let factor = (0x1_0000_0002u64 - prod) & 0xFFFF_FFFFu64
+        inv = (inv * factor) & 0xFFFF_FFFFu64
+    }
+    ((0x1_0000_0000u64 - inv) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// CIOS Montgomery multiplication: returns `a * b * R^-1 mod m`, where `R = 2^(32*k)`.
+priv fn mont_mul(a: [u32], b: [u32], m: [u32], n0inv: u32) -> Vec<u32> {
+    let k = m.len()
+    let t: Vec<u32> = Vec.with_capacity(k + 2u64)
+    for _ in 0u64..(k + 2u64) {
+        t.push(0u32)
+    }
+    let n0u = n0inv.to_u64()
+    for i in 0u64..k {
+        let ai = a[i].to_u64()
+        let carry: u64 = 0u64
+        for j in 0u64..k {
+            let sum = t[j].to_u64() + ai * b[j].to_u64() + carry
+            t[j] = (sum & 0xFFFF_FFFFu64).to_u32()
+            carry = sum >> 32u64
+        }
+        let s1 = t[k].to_u64() + carry
+        t[k] = (s1 & 0xFFFF_FFFFu64).to_u32()
+        t[k + 1u64] = (s1 >> 32u64).to_u32()
+
+        let u = (t[0].to_u64() * n0u) & 0xFFFF_FFFFu64
+        let m_carry: u64 = (t[0].to_u64() + u * m[0].to_u64()) >> 32u64
+        for j in 1u64..k {
+            let sum = t[j].to_u64() + u * m[j].to_u64() + m_carry
+            t[j - 1u64] = (sum & 0xFFFF_FFFFu64).to_u32()
+            m_carry = sum >> 32u64
+        }
+        let s2 = t[k].to_u64() + m_carry
+        t[k - 1u64] = (s2 & 0xFFFF_FFFFu64).to_u32()
+        t[k] = (t[k + 1u64].to_u64() + (s2 >> 32u64)).to_u32()
+        t[k + 1u64] = 0u32
+    }
+    let out: Vec<u32> = Vec.with_capacity(k)
+    for j in 0u64..k {
+        out.push(t[j])
+    }
+    if t[k] != 0u32 || limbs_gte(out.view_of(), m) {
+        limbs_sub_in_place(mut out, m)
+    }
+    move out
+}
+
+/// Computes `base^exp mod mod_be` where `mod_be` is odd big-endian bytes.
+priv fn bigint_modpow(base_be: [u8], exp_be: [u8], mod_be: [u8]) -> Vec<u32> {
+    let k = (mod_be.len() + 3u64) / 4u64
+    let m = be_to_limbs(mod_be, k)
+    let n0inv = mont_n0inv(m[0])
+    // Compute R^2 mod m by starting at 1 and doubling 64*k times mod m
+    let r2: Vec<u32> = Vec.with_capacity(k)
+    for _ in 0u64..k { r2.push(0u32) }
+    r2[0] = 1u32
+    let total_doublings = 64u64 * k
+    for _ in 0u64..total_doublings {
+        limbs_double_mod(mut r2, m.view_of())
+    }
+    let one: Vec<u32> = Vec.with_capacity(k)
+    for _ in 0u64..k { one.push(0u32) }
+    one[0] = 1u32
+
+    let base_red = be_mod_limbs(base_be, m.view_of(), k)
+    let x_m = mont_mul(base_red.view_of(), r2.view_of(), m.view_of(), n0inv)
+    let acc_m = mont_mul(one.view_of(), r2.view_of(), m.view_of(), n0inv)
+
+    let started: bool = false
+    for bi in 0u64..exp_be.len() {
+        let byte = exp_be[bi]
+        let bit_i: u64 = 8u64
+        while bit_i > 0u64 {
+            bit_i -= 1u64
+            let bit = ((byte >> bit_i.to_u8()) & 1u8) != 0u8
+            if started {
+                acc_m = mont_mul(acc_m.view_of(), acc_m.view_of(), m.view_of(), n0inv)
+                if bit {
+                    acc_m = mont_mul(acc_m.view_of(), x_m.view_of(), m.view_of(), n0inv)
+                }
+            } else if bit {
+                acc_m = x_m.clone()
+                started = true
+            }
+        }
+    }
+    mont_mul(acc_m.view_of(), one.view_of(), m.view_of(), n0inv)
+}
+
+/// Computes `em^d mod n` using CRT `(p, q, dp, dq, qinv)` when available (~4x faster),
+/// falling back to direct `em^d mod n` otherwise.
+priv fn rsa_raw_sign(em: [u8], key: RsaPrivKey) -> Vec<u8> {
+    let k_bytes = key.n.len()
+    let can_crt = !key.p.is_empty() && !key.q.is_empty() && !key.dp.is_empty() && !key.dq.is_empty() && !key.qinv.is_empty()
+        && (key.p[key.p.len() - 1u64] & 1u8) == 1u8 && (key.q[key.q.len() - 1u64] & 1u8) == 1u8
+    if can_crt {
+        let m1 = bigint_modpow(em, key.dp.view_of(), key.p.view_of())
+        let m2 = bigint_modpow(em, key.dq.view_of(), key.q.view_of())
+        let kp = (key.p.len() + 3u64) / 4u64
+        let p_limbs = be_to_limbs(key.p.view_of(), kp)
+        let m2_be = limbs_to_be(m2.view_of(), key.q.len())
+        let m2_mod_p = be_mod_limbs(m2_be.view_of(), p_limbs.view_of(), kp)
+
+        // diff = (m1 - m2_mod_p) mod p
+        let diff = m1.clone()
+        if !limbs_gte(diff.view_of(), m2_mod_p.view_of()) {
+            let c: u64 = 0u64
+            for i in 0u64..kp {
+                let s = diff[i].to_u64() + p_limbs[i].to_u64() + c
+                diff[i] = (s & 0xFFFF_FFFFu64).to_u32()
+                c = s >> 32u64
+            }
+            let borrow: u64 = 0u64
+            for i in 0u64..kp {
+                let dv = diff[i].to_u64()
+                let mv = m2_mod_p[i].to_u64() + borrow
+                if dv >= mv {
+                    diff[i] = (dv - mv).to_u32()
+                    borrow = 0u64
+                } else {
+                    diff[i] = ((1u64 << 32u64) + dv - mv).to_u32()
+                    borrow = 1u64
+                }
+            }
+        } else {
+            limbs_sub_in_place(mut diff, m2_mod_p.view_of())
+        }
+
+        // h = (diff * qinv) mod p using Montgomery multiplication
+        let n0inv_p = mont_n0inv(p_limbs[0])
+        let r2_p: Vec<u32> = Vec.with_capacity(kp)
+        for _ in 0u64..kp { r2_p.push(0u32) }
+        r2_p[0] = 1u32
+        for _ in 0u64..(64u64 * kp) {
+            limbs_double_mod(mut r2_p, p_limbs.view_of())
+        }
+        let qinv_red = be_mod_limbs(key.qinv.view_of(), p_limbs.view_of(), kp)
+        let diff_m = mont_mul(diff.view_of(), r2_p.view_of(), p_limbs.view_of(), n0inv_p)
+        let h_limbs = mont_mul(diff_m.view_of(), qinv_red.view_of(), p_limbs.view_of(), n0inv_p)
+
+        // sig = m2 + h * q
+        let kn = (k_bytes + 3u64) / 4u64
+        let kq = (key.q.len() + 3u64) / 4u64
+        let q_limbs = be_to_limbs(key.q.view_of(), kq)
+        let acc: Vec<u32> = Vec.with_capacity(kn + 2u64)
+        for _ in 0u64..(kn + 2u64) { acc.push(0u32) }
+        for i in 0u64..m2.len() {
+            if i < acc.len() { acc[i] = m2[i] }
+        }
+        for i in 0u64..kp {
+            let hi = h_limbs[i].to_u64()
+            let carry: u64 = 0u64
+            for j in 0u64..kq {
+                let idx = i + j
+                let s = acc[idx].to_u64() + hi * q_limbs[j].to_u64() + carry
+                acc[idx] = (s & 0xFFFF_FFFFu64).to_u32()
+                carry = s >> 32u64
+            }
+            let idx = i + kq
+            while carry != 0u64 && idx < acc.len() {
+                let s = acc[idx].to_u64() + carry
+                acc[idx] = (s & 0xFFFF_FFFFu64).to_u32()
+                carry = s >> 32u64
+                idx += 1u64
+            }
+        }
+        return limbs_to_be(acc.view_of(), k_bytes)
+    }
+
+    let sig_limbs = bigint_modpow(em, key.d.view_of(), key.n.view_of())
+    limbs_to_be(sig_limbs.view_of(), k_bytes)
+}
+
+/// Signs `msg` with RSASSA-PKCS1-v1_5 + SHA-256 (RFC 8017 §8.2.1).
+pub fn rsa_pkcs1_v15_sign_sha256(private_key_pem: str, msg: [u8]) -> Option<Vec<u8>> {
+    let key = match parse_rsa_private_key_pem(private_key_pem) {
+        .Some(k) => move k,
+        .None => return .None,
+    }
+    let k_len = key.n.len()
+    let t_len: u64 = 19u64 + 32u64
+    if k_len < t_len + 11u64 {
+        return .None
+    }
+    let digest = std.crypto.sha256(msg)
+    let em = std.bytes.Bytes.with_capacity(k_len)
+    em.push_byte(0x00u8)
+    em.push_byte(0x01u8)
+    let ps_len = k_len - t_len - 3u64
+    for _ in 0u64..ps_len {
+        em.push_byte(0xFFu8)
+    }
+    em.push_byte(0x00u8)
+    em.push_bytes(SHA256_DIGEST_INFO)
+    em.push_bytes(digest)
+    .Some(rsa_raw_sign(em.view_of(), key))
+}
+
+// ---------------------------------------------------------------------------
+// GCP OAuth2 Validator (service_account RS256 JWT + authorized_user refresh_token)
+// ---------------------------------------------------------------------------
+
+priv struct GcpCred {
+    cred_type: str,
+    project_id: str,
+    private_key: str,
+    client_email: str,
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    token_uri: str,
+}
+
+priv fn clean_gcp_input(input: str) -> str {
+    let s = input.replace(",\\\\n", "\\n")
+    s = s.replace("\\\"\\\\n", "\\n")
+    s = s.replace("\\\\\"", "\"")
+    if s.contains("\\\"type\\\"") {
+        let wrapped = "\"${s}\""
+        if try { bl_expr.parse_json_to_expr_val(wrapped)? } is .Ok(bl_expr.ExprVal.Str { v }) {
+            return v
+        }
+    }
+    s
+}
+
+priv fn clean_gcp_str(s: str) -> str {
+    let t = s.trim().clone()
+    if try { t.find("<mailto:")? } is .Ok(p) {
+        let tb: [u8] = t
+        let after = std.text.from_utf8_lossy(tb[(p + 8u64)..tb.len])
+        if try { after.find("|")? } is .Ok(pipe_p) {
+            let ab: [u8] = after
+            t = std.text.from_utf8_lossy(ab[0u64..pipe_p])
+        } else {
+            t = after
+        }
+    }
+    let tb2: [u8] = t
+    if tb2.len > 0u64 && tb2[0] == 60u8 {
+        t = std.text.from_utf8_lossy(tb2[1u64..tb2.len])
+    }
+    let tb3: [u8] = t
+    if tb3.len > 0u64 && tb3[tb3.len - 1u64] == 62u8 {
+        t = std.text.from_utf8_lossy(tb3[0u64..(tb3.len - 1u64)])
+    }
+    t
+}
+
+priv fn expr_map_str_field(entries: Vec<(str, bl_expr.ExprVal)>, key: str) -> str {
+    for i in 0u64..entries.len() {
+        let (k, v) = entries[i]
+        if k == key {
+            if v is bl_expr.ExprVal.Str { v: s } {
+                return s.clone()
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn parse_gcp_credential(input: str) -> Result<GcpCred, str> {
+    let cleaned = clean_gcp_input(input)
+    let parsed = match try { bl_expr.parse_json_to_expr_val(cleaned)? } {
+        .Ok(v) => move v,
+        .Err(_) => return .Err("invalid JSON"),
+    }
+    let entries = match move parsed {
+        bl_expr.ExprVal.Map { entries } => move entries,
+        _ => return .Err("expected JSON object"),
+    }
+    let cred = GcpCred {
+        cred_type: expr_map_str_field(entries, "type"),
+        project_id: expr_map_str_field(entries, "project_id"),
+        private_key: expr_map_str_field(entries, "private_key"),
+        client_email: clean_gcp_str(expr_map_str_field(entries, "client_email")),
+        client_id: expr_map_str_field(entries, "client_id"),
+        client_secret: expr_map_str_field(entries, "client_secret"),
+        refresh_token: expr_map_str_field(entries, "refresh_token"),
+        token_uri: clean_gcp_str(expr_map_str_field(entries, "token_uri")),
+    }
+    if cred.cred_type == "service_account" {
+        if cred.project_id.is_empty() || cred.client_email.is_empty() || cred.private_key.is_empty() {
+            return .Err("missing required GCP fields: project_id/client_email/private_key")
+        }
+    } else if cred.cred_type == "authorized_user" {
+        if cred.client_id.is_empty() || cred.client_secret.is_empty() || cred.refresh_token.is_empty() {
+            return .Err("missing required GCP fields: client_id/client_secret/refresh_token")
+        }
+    } else {
+        return .Err("missing required GCP fields: supported type")
+    }
+    .Ok(move cred)
+}
+
+priv fn is_allowed_gcp_token_endpoint(raw_url: str) -> bool {
+    let parts = match parse_url_parts(raw_url) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if parts.scheme != "https" { return false }
+    let host = ascii_lower_str(parts.hostname)
+    let path = parts.path.clone()
+    while path.len > 1u64 && path.ends_with("/") {
+        let pb: [u8] = path
+        path = std.text.from_utf8_lossy(pb[0u64..(pb.len - 1u64)])
+    }
+    if host == "oauth2.googleapis.com" && path == "/token" { return true }
+    if host == "accounts.google.com" && path == "/o/oauth2/token" { return true }
+    false
+}
+
+pub fn create_gcp_service_account_jwt(client_email: str, private_key_pem: str, token_uri: str, now_secs: i64) -> Option<str> {
+    let header_json = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}"
+    let exp = now_secs + 3600i64
+    let claims_buf = std.bytes.Bytes.with_capacity(256u64)
+    claims_buf.push_str("{\"aud\":")
+    std.json.push_str(mut claims_buf, token_uri)
+    claims_buf.push_str(",\"exp\":${exp},\"iat\":${now_secs},\"iss\":")
+    std.json.push_str(mut claims_buf, client_email)
+    claims_buf.push_str(",\"scope\":")
+    std.json.push_str(mut claims_buf, GCP_OAUTH_SCOPE)
+    claims_buf.push_byte(125u8)
+    let claims_json = claims_buf.into_str_lossy()
+
+    let enc_hdr = base64_encode_raw_url(header_json)
+    let enc_claims = base64_encode_raw_url(claims_json)
+    let signing_input = "${enc_hdr}.${enc_claims}"
+
+    let sig = match rsa_pkcs1_v15_sign_sha256(private_key_pem, signing_input) {
+        .Some(s) => move s,
+        .None => return .None,
+    }
+    let enc_sig = base64_encode_raw_url(sig.view_of())
+    .Some("${signing_input}.${enc_sig}")
+}
+
+pub fn gcp_validate_impl(
+    opts: RuntimeOptions,
+    rule_id: str,
+    limiter: RequestLimiter,
+    capture: EvalCapture,
+    cred_json: str,
+) -> bl_expr.ExprVal needs { http.Client, std.sys.Clock } {
+    let cred = match parse_gcp_credential(cred_json) {
+        .Ok(c) => move c,
+        .Err(emsg) => return bl_expr.ExprVal.Map {
+            entries: [
+                ("status", bl_expr.ExprVal.Int { v: 400i64 }),
+                ("error_code", bl_expr.ExprVal.Str { v: "invalid_credential_json" }),
+                ("error_message", bl_expr.ExprVal.Str { v: emsg }),
+            ],
+        },
+    }
+
+    let token_url = if cred.token_uri.is_empty() {
+        DEFAULT_GCP_TOKEN_ENDPOINT.clone()
+    } else {
+        cred.token_uri.clone()
+    }
+    if !opts.gcp_token_endpoint.is_empty() {
+        token_url = opts.gcp_token_endpoint.clone()
+    } else if !is_allowed_gcp_token_endpoint(token_url) {
+        return bl_expr.ExprVal.Map {
+            entries: [
+                ("status", bl_expr.ExprVal.Int { v: 0i64 }),
+                ("error_code", bl_expr.ExprVal.Str { v: "unsupported_token_uri" }),
+                ("error_message", bl_expr.ExprVal.Str { v: "GCP token URI is not an allowed Google OAuth endpoint" }),
+            ],
+        }
+    }
+
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let form_body: str = if cred.cred_type == "service_account" {
+        let jwt = match create_gcp_service_account_jwt(cred.client_email, cred.private_key, token_url, now_secs) {
+            .Some(j) => j,
+            .None => return bl_expr.ExprVal.Map {
+                entries: [
+                    ("status", bl_expr.ExprVal.Int { v: 400i64 }),
+                    ("error_code", bl_expr.ExprVal.Str { v: "invalid_credential" }),
+                    ("error_message", bl_expr.ExprVal.Str { v: "failed to sign GCP RSA private key" }),
+                    ("credential_type", bl_expr.ExprVal.Str { v: cred.cred_type.clone() }),
+                ],
+            },
+        }
+        "assertion=${url_query_escape(jwt)}&grant_type=${url_query_escape(GCP_JWT_BEARER_GRANT)}"
+    } else {
+        "client_id=${url_query_escape(cred.client_id)}&client_secret=${url_query_escape(cred.client_secret)}&grant_type=refresh_token&refresh_token=${url_query_escape(cred.refresh_token)}"
+    }
+
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Accept", "application/json"),
+    ]
+    let resp = match try {
+        execute_http_raw("POST", token_url, hdrs, form_body, opts.timeout_ms, opts.user_agent, rule_id, limiter, capture)?
+    } {
+        .Ok(r) => move r,
+        .Err(_) => return expr_map_status(0i64),
+    }
+
+    let out_status = resp.status
+    let err_code = ""
+    let err_msg = ""
+    let body_str = std.text.from_utf8_lossy(resp.body.view_of())
+    match try { bl_expr.parse_json_to_expr_val(body_str)? } {
+        .Ok(bl_expr.ExprVal.Map { entries: je }) => {
+            err_code = expr_map_str_field(je, "error")
+            err_msg = expr_map_str_field(je, "error_description")
+            if resp.status == 200i64 {
+                let tok = expr_map_str_field(je, "access_token")
+                if tok.is_empty() {
+                    out_status = 0i64
+                    err_code = "missing_access_token"
+                    err_msg = "GCP token response did not include access_token"
+                }
+            }
+        },
+        _ => {
+            if resp.status == 200i64 {
+                out_status = 0i64
+                err_code = "invalid_token_response"
+            }
+        },
+    }
+
+    let entries: Vec<(str, bl_expr.ExprVal)> = [
+        ("status", bl_expr.ExprVal.Int { v: out_status }),
+        ("credential_type", bl_expr.ExprVal.Str { v: cred.cred_type.clone() }),
+    ]
+    if !cred.project_id.is_empty() {
+        entries.push(("project_id", bl_expr.ExprVal.Str { v: cred.project_id.clone() }))
+    }
+    if !cred.client_email.is_empty() {
+        entries.push(("client_email", bl_expr.ExprVal.Str { v: cred.client_email.clone() }))
+    }
+    if !cred.client_id.is_empty() {
+        entries.push(("client_id", bl_expr.ExprVal.Str { v: cred.client_id.clone() }))
+    }
+    if !err_code.is_empty() {
+        entries.push(("error_code", bl_expr.ExprVal.Str { v: err_code }))
+    }
+    if !err_msg.is_empty() {
+        entries.push(("error_message", bl_expr.ExprVal.Str { v: err_msg }))
+    }
+    bl_expr.ExprVal.Map { entries: move entries }
+}
+
+// ---------------------------------------------------------------------------
+// Azure Validators (Storage, Service Principal, App Config, Service Bus SAS)
+// ---------------------------------------------------------------------------
+
+priv fn azure_input_err(code: str) -> bl_expr.ExprVal {
+    bl_expr.ExprVal.Map {
+        entries: [
+            ("status", bl_expr.ExprVal.Int { v: 400i64 }),
+            ("error_code", bl_expr.ExprVal.Str { v: code.clone() }),
+        ],
+    }
+}
+
+priv fn azure_hmac_base64(base64_key: str, message: str) -> Option<str> {
+    let key = match base64_decode_strict(base64_key) {
+        .Some(k) => move k,
+        .None => return .None,
+    }
+    let mac = hmac_sha256_bytes(key.view_of(), message)
+    .Some(base64_encode_std(mac))
+}
+
+priv fn azure_add_xml_error(mut entries: Vec<(str, bl_expr.ExprVal)>, body: [u8]) {
+    if xml_first_by_local(body, "Code") is .Some(c) {
+        if !c.is_empty() {
+            entries.push(("error_code", bl_expr.ExprVal.Str { v: c }))
+        }
+    }
+    if xml_first_by_local(body, "Message") is .Some(m) {
+        if !m.is_empty() {
+            entries.push(("error_message", bl_expr.ExprVal.Str { v: m }))
+        }
+    }
+}
+
+priv fn azure_add_json_error(mut entries: Vec<(str, bl_expr.ExprVal)>, body: [u8]) {
+    let body_str = std.text.from_utf8_lossy(body)
+    if try { bl_expr.parse_json_to_expr_val(body_str)? } is .Ok(bl_expr.ExprVal.Map { entries: je }) {
+        let code = expr_map_str_field(je, "error")
+        if code.is_empty() { code = expr_map_str_field(je, "code") }
+        if code.is_empty() { code = expr_map_str_field(je, "Code") }
+        if !code.is_empty() {
+            entries.push(("error_code", bl_expr.ExprVal.Str { v: code }))
+        }
+        let msg = expr_map_str_field(je, "error_description")
+        if msg.is_empty() { msg = expr_map_str_field(je, "message") }
+        if msg.is_empty() { msg = expr_map_str_field(je, "Message") }
+        if !msg.is_empty() {
+            entries.push(("error_message", bl_expr.ExprVal.Str { v: msg }))
+        }
+    }
+}
+
+priv fn azure_err_to_expr(err: RawHttpErr) -> bl_expr.ExprVal {
+    if err.is_nxdomain {
+        return bl_expr.ExprVal.Map {
+            entries: [
+                ("status", bl_expr.ExprVal.Int { v: 404i64 }),
+                ("error_code", bl_expr.ExprVal.Str { v: "NXDOMAIN" }),
+                ("error_message", bl_expr.ExprVal.Str { v: err.msg.clone() }),
+            ],
+        }
+    }
+    bl_expr.ExprVal.Map {
+        entries: [
+            ("status", bl_expr.ExprVal.Int { v: 0i64 }),
+            ("error_message", bl_expr.ExprVal.Str { v: err.msg.clone() }),
+        ],
+    }
+}
+
+priv fn is_valid_azure_tenant(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0u64 || b.len > 128u64 { return false }
+    let c0 = b[0]
+    let ok0 = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) || (c0 >= 48u8 && c0 <= 57u8)
+    if !ok0 { return false }
+    for i in 1u64..b.len {
+        let c = b[i]
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn azure_validate_storage_impl(
+    opts: RuntimeOptions,
+    rule_id: str,
+    limiter: RequestLimiter,
+    capture: EvalCapture,
+    account_raw: str,
+    key_raw: str,
+) -> bl_expr.ExprVal needs { http.Client, std.sys.Clock } {
+    let account = account_raw.trim()
+    let account_key = key_raw.trim()
+    if account.is_empty() || account_key.is_empty() {
+        return azure_input_err("missing_storage_account_or_key")
+    }
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let date_hdr = format_http_date(now_secs)
+    let endpoint = if opts.azure_storage_endpoint.is_empty() {
+        "https://${account}.blob.core.windows.net/?comp=list"
+    } else {
+        opts.azure_storage_endpoint.clone()
+    }
+    let canon_hdrs = "x-ms-date:${date_hdr}\nx-ms-version:${AZURE_STORAGE_VERSION}\n"
+    let string_to_sign = "GET\n\n\n\n\n\n\n\n\n\n\n\n${canon_hdrs}/${account}/\ncomp:list"
+    let sig = match azure_hmac_base64(account_key, string_to_sign) {
+        .Some(s) => s,
+        .None => return azure_input_err("invalid_base64_key"),
+    }
+    let hdrs: Vec<(str, str)> = [
+        ("x-ms-date", date_hdr),
+        ("x-ms-version", AZURE_STORAGE_VERSION),
+        ("Authorization", "SharedKey ${account}:${sig}"),
+    ]
+    let resp = match try {
+        execute_http_raw("GET", endpoint, hdrs, "", opts.timeout_ms, opts.user_agent, rule_id, limiter, capture)?
+    } {
+        .Ok(r) => move r,
+        .Err(err) => return azure_err_to_expr(err),
+    }
+
+    let entries: Vec<(str, bl_expr.ExprVal)> = [
+        ("status", bl_expr.ExprVal.Int { v: resp.status }),
+        ("account", bl_expr.ExprVal.Str { v: account.clone() }),
+    ]
+    if resp.status == 200i64 {
+        let root_ok = match xml_root_local_name(resp.body.view_of()) {
+            .Some(r) => r == "EnumerationResults",
+            .None => false,
+        }
+        if root_ok {
+            let names = match xml_extract_paths(resp.body.view_of(), ["EnumerationResults", "Containers", "Container", "Name"]) {
+                .Some(ns) => move ns,
+                .None => Vec.new(),
+            }
+            let items: Vec<bl_expr.ExprVal> = Vec.with_capacity(names.len())
+            for i in 0u64..names.len() {
+                items.push(bl_expr.ExprVal.Str { v: names[i].clone() })
+            }
+            entries.push(("containers", bl_expr.ExprVal.List { items: move items }))
+        } else {
+            entries[0] = ("status", bl_expr.ExprVal.Int { v: 0i64 })
+            entries.push(("error_code", bl_expr.ExprVal.Str { v: "invalid_storage_response" }))
+        }
+    } else {
+        azure_add_xml_error(mut entries, resp.body.view_of())
+    }
+    bl_expr.ExprVal.Map { entries: move entries }
+}
+
+pub fn azure_validate_service_principal_impl(
+    opts: RuntimeOptions,
+    rule_id: str,
+    limiter: RequestLimiter,
+    capture: EvalCapture,
+    tenant_raw: str,
+    client_id_raw: str,
+    client_secret_raw: str,
+) -> bl_expr.ExprVal needs { http.Client, std.sys.Clock } {
+    let tenant_id = tenant_raw.trim()
+    let client_id = client_id_raw.trim()
+    let client_secret = client_secret_raw.trim()
+    if tenant_id.is_empty() || client_id.is_empty() || client_secret.is_empty() {
+        return azure_input_err("missing_service_principal_fields")
+    }
+    if !is_valid_azure_tenant(tenant_id) {
+        return azure_input_err("invalid_tenant_id")
+    }
+    let endpoint = if opts.azure_token_endpoint.is_empty() {
+        "https://login.microsoftonline.com/${aws_uri_encode(tenant_id, true)}/oauth2/v2.0/token"
+    } else {
+        opts.azure_token_endpoint.clone()
+    }
+    let form_body = "client_id=${url_query_escape(client_id)}&client_secret=${url_query_escape(client_secret)}&grant_type=client_credentials&scope=${url_query_escape("https://management.azure.com/.default")}"
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Accept", "application/json"),
+    ]
+    let resp = match try {
+        execute_http_raw("POST", endpoint, hdrs, form_body, opts.timeout_ms, opts.user_agent, rule_id, limiter, capture)?
+    } {
+        .Ok(r) => move r,
+        .Err(err) => return azure_err_to_expr(err),
+    }
+
+    let out_status = resp.status
+    let entries: Vec<(str, bl_expr.ExprVal)> = [
+        ("status", bl_expr.ExprVal.Int { v: out_status }),
+        ("tenant_id", bl_expr.ExprVal.Str { v: tenant_id.clone() }),
+        ("client_id", bl_expr.ExprVal.Str { v: client_id.clone() }),
+    ]
+    azure_add_json_error(mut entries, resp.body.view_of())
+    if resp.status == 200i64 {
+        let body_str = std.text.from_utf8_lossy(resp.body.view_of())
+        match try { bl_expr.parse_json_to_expr_val(body_str)? } {
+            .Ok(bl_expr.ExprVal.Map { entries: je }) => {
+                if expr_map_str_field(je, "access_token").is_empty() {
+                    entries[0] = ("status", bl_expr.ExprVal.Int { v: 0i64 })
+                    entries.push(("error_code", bl_expr.ExprVal.Str { v: "missing_access_token" }))
+                }
+            },
+            _ => {
+                entries[0] = ("status", bl_expr.ExprVal.Int { v: 0i64 })
+                entries.push(("error_code", bl_expr.ExprVal.Str { v: "invalid_token_response" }))
+            },
+        }
+    }
+    bl_expr.ExprVal.Map { entries: move entries }
+}
+
+pub fn azure_validate_app_config_impl(
+    opts: RuntimeOptions,
+    rule_id: str,
+    limiter: RequestLimiter,
+    capture: EvalCapture,
+    endpoint_raw: str,
+    id_raw: str,
+    secret_raw: str,
+) -> bl_expr.ExprVal needs { http.Client, std.sys.Clock } {
+    let endpoint = endpoint_raw.trim().clone()
+    while endpoint.ends_with("/") {
+        let eb: [u8] = endpoint
+        endpoint = std.text.from_utf8_lossy(eb[0u64..(eb.len - 1u64)])
+    }
+    let id = id_raw.trim()
+    let secret = secret_raw.trim()
+    if endpoint.is_empty() || id.is_empty() || secret.is_empty() {
+        return azure_input_err("missing_app_config_fields")
+    }
+    let u = match parse_url_parts(endpoint) {
+        .Some(p) => p,
+        .None => return azure_input_err("invalid_app_config_endpoint"),
+    }
+    if u.host.is_empty() {
+        return azure_input_err("invalid_app_config_endpoint")
+    }
+    let req_url = "${endpoint}/kv?api-version=${AZURE_APP_CONFIG_VERSION}"
+    let sign_host = u.host.clone()
+    let sign_path = "/kv?api-version=${AZURE_APP_CONFIG_VERSION}"
+    if !opts.azure_app_config_endpoint.is_empty() {
+        req_url = opts.azure_app_config_endpoint.clone()
+        let ou = match parse_url_parts(req_url) {
+            .Some(p) => p,
+            .None => return azure_input_err("invalid_app_config_endpoint"),
+        }
+        if ou.host.is_empty() {
+            return azure_input_err("invalid_app_config_endpoint")
+        }
+        sign_host = ou.host.clone()
+        sign_path = if ou.path.is_empty() { "/" } else { ou.path.clone() }
+        if !ou.raw_query.is_empty() {
+            sign_path = "${sign_path}?${ou.raw_query}"
+        }
+    }
+
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let date_hdr = format_http_date(now_secs)
+    let empty_sha = std.crypto.sha256("")
+    let content_hash = base64_encode_std(empty_sha)
+    let string_to_sign = "GET\n${sign_path}\n${date_hdr};${sign_host};${content_hash}"
+    let sig = match azure_hmac_base64(secret, string_to_sign) {
+        .Some(s) => s,
+        .None => return azure_input_err("invalid_base64_key"),
+    }
+    let hdrs: Vec<(str, str)> = [
+        ("Date", date_hdr),
+        ("x-ms-content-sha256", content_hash),
+        ("Authorization", "HMAC-SHA256 Credential=${id}&SignedHeaders=date;host;x-ms-content-sha256&Signature=${sig}"),
+    ]
+    let resp = match try {
+        execute_http_raw("GET", req_url, hdrs, "", opts.timeout_ms, opts.user_agent, rule_id, limiter, capture)?
+    } {
+        .Ok(r) => move r,
+        .Err(err) => return azure_err_to_expr(err),
+    }
+
+    let entries: Vec<(str, bl_expr.ExprVal)> = [
+        ("status", bl_expr.ExprVal.Int { v: resp.status }),
+        ("endpoint", bl_expr.ExprVal.Str { v: endpoint.clone() }),
+        ("id", bl_expr.ExprVal.Str { v: id.clone() }),
+    ]
+    azure_add_json_error(mut entries, resp.body.view_of())
+    bl_expr.ExprVal.Map { entries: move entries }
+}
+
+priv fn parse_azure_conn_str(s: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for part in s.split(";") {
+        let pb: [u8] = part
+        let eq: u64 = pb.len
+        let i: u64 = 0u64
+        while i < pb.len {
+            if pb[i] == 61u8 {
+                eq = i
+                break
+            }
+            i += 1u64
+        }
+        if eq < pb.len {
+            let k = ascii_lower_str(std.text.from_utf8_lossy(pb[0u64..eq]).trim())
+            let v = std.text.from_utf8_lossy(pb[(eq + 1u64)..pb.len]).trim().clone()
+            out.insert(k, v)
+        }
+    }
+    move out
+}
+
+pub fn azure_validate_service_bus_sas_impl(
+    opts: RuntimeOptions,
+    rule_id: str,
+    limiter: RequestLimiter,
+    capture: EvalCapture,
+    conn_str: str,
+) -> bl_expr.ExprVal needs { http.Client, std.sys.Clock } {
+    let fields = parse_azure_conn_str(conn_str)
+    let endpoint = fields.get("endpoint") ?? ""
+    let key_name = fields.get("sharedaccesskeyname") ?? ""
+    let key = fields.get("sharedaccesskey") ?? ""
+    if endpoint.is_empty() || key_name.is_empty() || key.is_empty() {
+        return azure_input_err("missing_servicebus_connection_fields")
+    }
+    let u = match parse_url_parts(endpoint) {
+        .Some(p) => p,
+        .None => return azure_input_err("invalid_servicebus_endpoint"),
+    }
+    if u.host.is_empty() {
+        return azure_input_err("invalid_servicebus_endpoint")
+    }
+    let host = u.host.clone()
+    let entity_path = fields.get("entitypath") ?? ""
+    while entity_path.starts_with("/") {
+        let epb: [u8] = entity_path
+        entity_path = std.text.from_utf8_lossy(epb[1u64..epb.len])
+    }
+    while entity_path.ends_with("/") {
+        let epb: [u8] = entity_path
+        entity_path = std.text.from_utf8_lossy(epb[0u64..(epb.len - 1u64)])
+    }
+
+    let resource_uri: str = if !entity_path.is_empty() {
+        "https://${host}/${aws_uri_encode(entity_path, true)}"
+    } else {
+        "https://${host}"
+    }
+    let req_url: str = if !entity_path.is_empty() {
+        "${resource_uri}?api-version=2017-04"
+    } else {
+        "https://${host}/$$Resources/Queues?api-version=2021-05"
+    }
+    if !opts.azure_service_bus_endpoint.is_empty() {
+        req_url = opts.azure_service_bus_endpoint.clone()
+        let ou = match parse_url_parts(req_url) {
+            .Some(p) => p,
+            .None => return azure_input_err("invalid_servicebus_endpoint"),
+        }
+        if ou.host.is_empty() {
+            return azure_input_err("invalid_servicebus_endpoint")
+        }
+        resource_uri = "${ou.scheme}://${ou.host}${ou.path}"
+    }
+
+    let expiry = std.sys.Clock.wall().ns / 1_000_000_000i64 + 300i64
+    let encoded_uri = ascii_lower_str(url_query_escape(resource_uri))
+    let to_sign = "${encoded_uri}\n${expiry}"
+    let mac = hmac_sha256_bytes(key, to_sign)
+    let sig = base64_encode_std(mac)
+    let auth = "SharedAccessSignature sr=${encoded_uri}&sig=${url_query_escape(sig)}&se=${expiry}&skn=${url_query_escape(key_name)}"
+
+    let hdrs: Vec<(str, str)> = [
+        ("Authorization", auth),
+        ("Accept", "application/atom+xml, application/json"),
+    ]
+    let resp = match try {
+        execute_http_raw("GET", req_url, hdrs, "", opts.timeout_ms, opts.user_agent, rule_id, limiter, capture)?
+    } {
+        .Ok(r) => move r,
+        .Err(err) => return azure_err_to_expr(err),
+    }
+
+    let entries: Vec<(str, bl_expr.ExprVal)> = [
+        ("status", bl_expr.ExprVal.Int { v: resp.status }),
+        ("host", bl_expr.ExprVal.Str { v: host }),
+    ]
+    if !entity_path.is_empty() {
+        entries.push(("entity_path", bl_expr.ExprVal.Str { v: entity_path }))
+    }
+    azure_add_xml_error(mut entries, resp.body.view_of())
+    azure_add_json_error(mut entries, resp.body.view_of())
+    bl_expr.ExprVal.Map { entries: move entries }
+}

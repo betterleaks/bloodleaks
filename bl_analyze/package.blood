@@ -1,0 +1,14 @@
+Package {
+    name: "bl_analyze"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bl_types" }
+        Dep { name: "bl_expr" }
+        Dep { name: "bl_config" }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

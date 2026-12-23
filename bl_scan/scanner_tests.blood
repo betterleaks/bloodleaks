@@ -1,0 +1,1160 @@
+namespace bl_scan
+
+priv fn fake_ghp() -> str {
+    let p: str = "ghp_"
+    let b: str = "xK9mQ2vR7nL4pT8wZ1cB6jF3hD5yN0sA9eU2"
+    "$p$b"
+}
+
+priv fn fake_aws_key() -> str {
+    let p: str = "AKIA"
+    let b: str = "Q7X2K5M4P6R3T5V7"
+    "$p$b"
+}
+
+priv fn fake_stripe_key() -> str {
+    let p: str = "sk_live_"
+    let b: str = "9mQ2vR7nL4pT8wZ1cB6jF3hD"
+    "$p$b"
+}
+
+priv fn fake_gh_client_id() -> str {
+    let p: str = "Iv1."
+    let b: str = "a9b8c7d6e5f40312"
+    "$p$b"
+}
+
+priv fn fake_gh_client_secret() -> str {
+    let p: str = "9f8e7d6c5b4a3210"
+    let b: str = "fedcba9876543210a1b2c3d4"
+    "$p$b"
+}
+
+priv fn make_default_scanner(opts: bl_types.ScanOptions) -> Scanner fails { bl_config.ConfigError, ScanError } {
+    let cfg = bl_config.default_config()?
+    Scanner.new(cfg, opts)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Redaction tests (Go report/finding_test.go parity)
+// ---------------------------------------------------------------------------
+
+test "mask_secret exact Go parity including banker's rounding and multibyte UTF-8" {
+    assert mask_secret("secret", 0u64) == "secret"
+    assert mask_secret("secret", 100u64) == "REDACTED"
+    assert mask_secret("secret", 250u64) == "REDACTED"
+    assert mask_secret("", 100u64) == ""
+    assert mask_secret("", 50u64) == ""
+    assert mask_secret("secret", 75u64) == "se..."
+    assert mask_secret("secret", 90u64) == "s..."
+    assert mask_secret("secret", 10u64) == "secre..."
+    assert mask_secret("ss", 75u64) == "..."
+    // 5 * 50% = 2.5 -> round_ties_even = 2
+    assert mask_secret("abcde", 50u64) == "ab..."
+    // 7 * 50% = 3.5 -> round_ties_even = 4
+    assert mask_secret("abcdefg", 50u64) == "abcd..."
+    // Multibyte UTF-8 (8 runes, 24 bytes): 8 * 30% = 2.4 -> 2 runes
+    assert mask_secret("日本語パスワード", 70u64) == "日本..."
+}
+
+test "redact_finding masks primary, captures, attributes, path, components, and shorter-secret prefix" {
+    let primary: str = "test-token"
+    let companion: str = "test-token-companion"
+    let both: str = "$primary $companion"
+
+    let p_caps: Map<str, str> = Map.new()
+    p_caps.insert("companion", companion.clone())
+    let c_caps: Map<str, str> = Map.new()
+    c_caps.insert("both", both.clone())
+
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("resource", "fs.content")
+    attrs.insert("custom", companion.clone())
+
+    let comp = bl_types.ComponentFinding {
+        rule_id: "comp-rule",
+        rule_hash: "h1",
+        optional: false,
+        match_info: bl_types.Match {
+            full: both.clone(),
+            value: companion.clone(),
+            entropy_str: "3.50",
+            fingerprint: "fp-c",
+            captures: move c_caps,
+            context: both.clone(),
+            line: both.clone(),
+            line_column_offset: 0u64,
+            value_offset: 12u64,
+        },
+        location: bl_types.Location { path: "$companion.env", start_line: 1u64, end_line: 1u64, start_column: 12u64, end_column: 31u64 },
+        encodings: Vec.new(),
+        decode_depth: 0u64,
+    }
+    let comps: Vec<bl_types.ComponentFinding> = Vec.new()
+    comps.push(move comp)
+    let sets: Vec<bl_types.ComponentSet> = Vec.new()
+    sets.push(bl_types.ComponentSet { components: move comps })
+
+    let f50 = bl_types.Finding {
+        rule_id: "prim-rule",
+        rule_hash: "h0",
+        description: "desc",
+        confidence: "high",
+        encodings: Vec.new(),
+        decode_depth: 0u64,
+        match_info: bl_types.Match {
+            full: both.clone(),
+            value: primary.clone(),
+            entropy_str: "3.12",
+            fingerprint: "fp-p",
+            captures: move p_caps,
+            context: both.clone(),
+            line: both.clone(),
+            line_column_offset: 0u64,
+            value_offset: 1u64,
+        },
+        attributes: move attrs,
+        location: bl_types.Location { path: "$primary.env", start_line: 1u64, end_line: 1u64, start_column: 1u64, end_column: 10u64 },
+        component_sets: move sets,
+        component_sets_truncated: false,
+        tags: Vec.new(),
+    }
+
+    let vals = collect_credential_values(f50)
+    assert vals.len() >= 4u64
+
+    // At 50%, shorter secret ("test-token") inside longer secret's visible prefix truncates
+    // longer secret's visible prefix to "test-..." so "test-token" is never leaked!
+    redact_finding(mut f50, 50u64)
+    assert f50.match_info.full == "test-..."
+    assert f50.match_info.value == "test-..."
+    assert f50.match_info.line == "test-..."
+    assert f50.match_info.context == "test-..."
+    assert f50.match_info.value_offset == 0u64
+    assert f50.location.path == "test-....env"
+    assert f50.attributes.lookup("custom") == .Some("test-...")
+    assert f50.attributes.lookup("resource") == .Some("fs.content")
+    assert f50.match_info.captures.lookup("companion") == .Some("test-...")
+    assert f50.component_sets[0].components[0].match_info.value == "test-..."
+    assert f50.component_sets[0].components[0].location.path == "test-....env"
+    assert f50.component_sets[0].components[0].match_info.captures.lookup("both") == .Some("test-...")
+}
+
+test "redact_source_text masks neighbors and extra secrets while preserving values and updating value_offset" {
+    let suppressed: str = "suppressed-secret-value"
+    let reported: str = "reported-secret-value"
+    let line: str = "client=$suppressed\nsecret=$reported"
+    let val_off: u64 = ("client=$suppressed\nsecret=").len() + 1u64
+
+    let f = bl_types.Finding {
+        rule_id: "r1",
+        rule_hash: "",
+        description: "",
+        confidence: "high",
+        encodings: Vec.new(),
+        decode_depth: 0u64,
+        match_info: bl_types.Match {
+            full: line.clone(),
+            value: reported.clone(),
+            entropy_str: "",
+            fingerprint: "",
+            captures: Map.new(),
+            context: line.clone(),
+            line: line.clone(),
+            line_column_offset: 0u64,
+            value_offset: val_off,
+        },
+        attributes: Map.new(),
+        location: bl_types.Location {},
+        component_sets: Vec.new(),
+        component_sets_truncated: false,
+        tags: Vec.new(),
+    }
+    let findings: Vec<bl_types.Finding> = Vec.new()
+    findings.push(move f)
+    let extra: Vec<str> = Vec.new()
+    extra.push(suppressed.clone())
+
+    redact_source_text(mut findings, 100u64, extra)
+    assert findings[0].match_info.value == reported
+    let want: str = "client=REDACTED\nsecret=REDACTED"
+    assert findings[0].match_info.full == want
+    assert findings[0].match_info.line == want
+    assert findings[0].match_info.context == want
+    assert findings[0].match_info.value_offset == ("client=REDACTED\nsecret=").len() + 1u64
+
+    // Final redact_finding masks value and keeps value_offset intact!
+    redact_finding(mut findings[0], 100u64)
+    assert findings[0].match_info.value == "REDACTED"
+    assert findings[0].match_info.line == want
+    assert findings[0].match_info.value_offset == ("client=REDACTED\nsecret=").len() + 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Default 519-rule config, raw detection, near-miss suppression, Shared<Scanner>
+// ---------------------------------------------------------------------------
+
+test "default 519-rule scanner detects GitHub PAT, AWS key, Stripe key, Discord webhook, and Credential URI" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    assert s.rule_count() == 519u64
+    assert s.config_hash() == "eb63d38b52a4e0d504638da0f30993cced5124ebe7f00cc0f885946332073c24"
+
+    // Prove Scanner is Portable + Shareable by wrapping in std.sync.Shared<Scanner>.
+    let shared_s: std.sync.Shared<Scanner> = std.sync.Shared.new(move s)
+    let shared_s2: std.sync.Shared<Scanner> = shared_s.share()
+    shared_s.with { sc =>
+        let ws = WorkerScratch.new_standalone(sc)
+        defer WorkerScratch.release(move ws)
+
+        let ghp = fake_ghp()
+        let aws = fake_aws_key()
+        let stripe = fake_stripe_key()
+        let content: str = "line 1 clean\ntoken = \"$ghp\"\naws = \"$aws\"\nstripe = \"$stripe\"\n"
+        let findings = sc.scan_string(content, "app/config.py", mut ws)
+        assert findings.len() == 3u64
+
+        let found_ghp: bool = false
+        let found_aws: bool = false
+        let found_stripe: bool = false
+        for f in findings {
+            if f.rule_id == "github-pat" {
+                found_ghp = true
+                assert f.match_info.value == ghp
+                assert f.location.path == "app/config.py"
+                assert f.location.start_line == 2u64
+                assert f.location.end_line == 2u64
+                assert f.location.start_column == 10u64
+                assert f.location.end_column == 49u64
+                assert f.match_info.fingerprint == "554a6b60a076ea55c6014f7320b8566a362b4022ad0d4a07812815ec90366753"
+                assert !f.match_info.entropy_str.is_empty()
+                assert f.confidence == "high"
+                assert f.decode_depth == 0u64
+                assert f.encodings.is_empty()
+                assert f.attributes.lookup("resource") == .Some("fs.content")
+                assert f.attributes.lookup("path") is .None
+            } else if f.rule_id == "aws-access-token" {
+                found_aws = true
+                assert f.match_info.value == aws
+                assert f.location.start_line == 3u64
+                assert f.rule_hash == "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250"
+            } else if f.rule_id == "stripe-access-token" {
+                found_stripe = true
+                assert f.match_info.value == stripe
+                assert f.location.start_line == 4u64
+            }
+        }
+        assert found_ghp && found_aws && found_stripe
+
+        // Test valueGroup + named captures + setConfidence on generic-credential-uri (valueGroup = 4).
+        let uri_pass: str = "xK9mQ2vR7nL4pT8w"
+        let uri_text: str = "db = \"postgres://admin:$uri_pass@db.prod.acme.internal:5432/app\""
+        let uri_findings = sc.scan_string(uri_text, "db.env", mut ws)
+        assert uri_findings.len() == 1u64
+        assert uri_findings[0].rule_id == "generic-credential-uri"
+        assert uri_findings[0].confidence == "medium"
+        assert uri_findings[0].match_info.value == uri_pass
+        assert uri_findings[0].match_info.captures.lookup("scheme") == .Some("postgres")
+        assert uri_findings[0].match_info.captures.lookup("username") == .Some("admin")
+        assert uri_findings[0].match_info.captures.lookup("password") == .Some(uri_pass.clone())
+        assert uri_findings[0].match_info.captures.lookup("host") == .Some("db.prod.acme.internal")
+
+        // Same URI in a test path is downgraded to "low" via setConfidence in the rule's filter!
+        let uri_test_path = sc.scan_string(uri_text, "tests/db_test.env", mut ws)
+        assert uri_test_path.len() == 1u64
+        assert uri_test_path[0].confidence == "low"
+
+        // Example host (example.com) is discarded by generic-credential-uri's hasIgnoredHost filter!
+        let uri_example: str = "db = \"postgres://admin:$uri_pass@db.prod.example.com:5432/app\""
+        assert sc.scan_string(uri_example, "db.env", mut ws).is_empty()
+
+        // Test start_line and start_column_offset rebasing via scan_bytes.
+        let rebased = sc.scan_bytes(ghp, "chunk.txt", 42u64, 10u64, false, "", "fs.content", mut ws)
+        assert rebased.len() == 1u64
+        assert rebased[0].location.start_line == 42u64
+        assert rebased[0].location.end_line == 42u64
+        assert rebased[0].location.start_column == 11u64
+        assert rebased[0].location.end_column == 50u64
+        assert rebased[0].match_info.line_column_offset == 10u64
+    }
+    std.sync.Shared.release(move shared_s2)
+    std.sync.Shared.release(move shared_s)
+}
+
+test "near-miss suppression: AWS example, placeholders, allow signatures, and clean buffer" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+
+    let ghp = fake_ghp()
+    let aws_p: str = "AKIA"
+    let aws_b: str = "IOSFODNN7EXAMPLE"
+    let aws_example: str = "$aws_p$aws_b"
+    let text: str = "aws_key = \"$aws_example\"\napi_key = \"aaaaaaaaaaaaaaaaaaaa\"\napi_key = \"true\"\ntoken1 = \"$ghp\" // gitleaks:allow\ntoken2 = \"$ghp\" # betterleaks:allow\n"
+    let findings = s.scan_string(text, "example.go", mut ws)
+    assert findings.is_empty()
+
+    // Large clean buffer fast path produces 0 findings.
+    let clean = std.bytes.Bytes.with_capacity(65536u64)
+    for _i in 0u64..1024u64 {
+        clean.push_str("2026-01-01 INFO request completed successfully status=200 ms=12\n")
+    }
+    let clean_findings = s.scan_bytes(clean.view_of(), "server.log", 1u64, 0u64, true, "", "fs.content", mut ws)
+    assert clean_findings.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Recursive decoding (single/double base64, hex, percent, unicode, mixed)
+// ---------------------------------------------------------------------------
+
+test "recursive decoding detects base64, double base64, hex, percent, unicode, and mixed chains with exact original coords" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+
+    let ghp = fake_ghp()
+
+    // Single base64 on line 2 at col 9..64
+    let b1: str = "Z2hwX3hLOW1RMnZSN25MNHBUOHdaMWNCNmpGM2hENXlOMHNBOWVVMg=="
+    let f_b1 = s.scan_string("header\npayload=$b1\ntrailer\n", "b1.txt", mut ws)
+    assert f_b1.len() == 1u64
+    assert f_b1[0].rule_id == "github-pat"
+    assert f_b1[0].match_info.value == ghp
+    assert f_b1[0].decode_depth == 1u64
+    assert f_b1[0].encodings.len() == 1u64 && f_b1[0].encodings[0] == "base64"
+    assert f_b1[0].location.start_line == 2u64
+    assert f_b1[0].location.end_line == 2u64
+    assert f_b1[0].location.start_column == 9u64
+    assert f_b1[0].location.end_column == 8u64 + b1.len()
+
+    // Double-nested base64
+    let b2: str = "WjJod1gzaExPVzFSTW5aU04yNU1OSEJVT0hkYU1XTkNObXBHTTJoRU5YbE9NSE5CT1dWVk1nPT0="
+    let f_b2 = s.scan_string("x=$b2", "b2.txt", mut ws)
+    assert f_b2.len() == 1u64
+    assert f_b2[0].rule_id == "github-pat"
+    assert f_b2[0].match_info.value == ghp
+    assert f_b2[0].decode_depth == 2u64
+    assert f_b2[0].encodings.len() == 1u64 && f_b2[0].encodings[0] == "base64"
+    assert f_b2[0].location.start_line == 1u64
+    assert f_b2[0].location.start_column == 3u64
+    assert f_b2[0].location.end_column == 2u64 + b2.len()
+
+    // Hex encoding
+    let hx: str = "6768705f784b396d51327652376e4c34705438775a316342366a4633684435794e30734139655532"
+    let f_hx = s.scan_string("hex=$hx", "hx.txt", mut ws)
+    assert f_hx.len() == 1u64
+    assert f_hx[0].rule_id == "github-pat"
+    assert f_hx[0].match_info.value == ghp
+    assert f_hx[0].decode_depth == 1u64
+    assert f_hx[0].encodings.len() == 1u64 && f_hx[0].encodings[0] == "hex"
+
+    // Percent encoding
+    let pct: str = "%67%68%70%5F%78%4B%39%6D%51%32%76%52%37%6E%4C%34%70%54%38%77%5A%31%63%42%36%6A%46%33%68%44%35%79%4E%30%73%41%39%65%55%32"
+    let f_pct = s.scan_string("q=$pct", "pct.txt", mut ws)
+    assert f_pct.len() == 1u64
+    assert f_pct[0].rule_id == "github-pat"
+    assert f_pct[0].match_info.value == ghp
+    assert f_pct[0].decode_depth == 1u64
+    assert f_pct[0].encodings.len() == 1u64 && f_pct[0].encodings[0] == "percent"
+
+    // Unicode escape encoding
+    let uni: str = "\\u0067\\u0068\\u0070\\u005f\\u0078\\u004b\\u0039\\u006d\\u0051\\u0032\\u0076\\u0052\\u0037\\u006e\\u004c\\u0034\\u0070\\u0054\\u0038\\u0077\\u005a\\u0031\\u0063\\u0042\\u0036\\u006a\\u0046\\u0033\\u0068\\u0044\\u0035\\u0079\\u004e\\u0030\\u0073\\u0041\\u0039\\u0065\\u0055\\u0032"
+    let f_uni = s.scan_string("u=$uni", "uni.txt", mut ws)
+    assert f_uni.len() == 1u64
+    assert f_uni[0].rule_id == "github-pat"
+    assert f_uni[0].match_info.value == ghp
+    assert f_uni[0].decode_depth == 1u64
+    assert f_uni[0].encodings.len() == 1u64 && f_uni[0].encodings[0] == "unicode"
+
+    // Mixed percent + base64 chain
+    let pct_b1: str = "Z2hwX3hLOW1RMnZSN25MNHBUOHdaMWNCNmpGM2hENXlOMHNBOWVVMg%3D%3D"
+    let f_mix = s.scan_string("m=$pct_b1", "mix.txt", mut ws)
+    assert f_mix.len() == 1u64
+    assert f_mix[0].rule_id == "github-pat"
+    assert f_mix[0].match_info.value == ghp
+    assert f_mix[0].decode_depth == 2u64
+    assert f_mix[0].encodings.len() == 2u64
+    assert f_mix[0].encodings[0] == "percent"
+    assert f_mix[0].encodings[1] == "base64"
+
+    // max_decode_depth = 0 disables decoding
+    let opts0 = bl_types.ScanOptions.default()
+    opts0.max_decode_depth = 0u64
+    let s0 = make_default_scanner(opts0)?
+    let ws0 = WorkerScratch.new_standalone(s0)
+    defer WorkerScratch.release(move ws0)
+    assert s0.scan_string("x=$b1", "b1.txt", mut ws0).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Multipart composite rules, proximity gating, standalone dedup, Cartesian cap
+// ---------------------------------------------------------------------------
+
+test "multipart rule github-app-client-secret requires github-app-client-id within 5L" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+
+    let cid = fake_gh_client_id()
+    let csec = fake_gh_client_secret()
+
+    // Within 5L (2 lines apart): accepted with component set attached!
+    let near: str = "GITHUB_CLIENT_ID = \"$cid\"\n# comment\nGITHUB_CLIENT_SECRET = \"$csec\"\n"
+    let f_near = s.scan_string(near, "oauth.env", mut ws)
+    assert f_near.len() == 1u64
+    assert f_near[0].rule_id == "github-app-client-secret"
+    assert f_near[0].match_info.value == csec
+    assert f_near[0].component_sets.len() == 1u64
+    assert f_near[0].component_sets[0].components.len() == 1u64
+    let comp = f_near[0].component_sets[0].components[0]
+    assert comp.rule_id == "github-app-client-id"
+    assert comp.match_info.value == cid
+    assert !comp.match_info.fingerprint.is_empty()
+    assert !comp.match_info.entropy_str.is_empty()
+
+    // 10 lines apart (outside 5L): required component missing -> suppressed!
+    let far: str = "GITHUB_CLIENT_ID = \"$cid\"\n1\n2\n3\n4\n5\n6\n7\n8\n9\nGITHUB_CLIENT_SECRET = \"$csec\"\n"
+    let f_far = s.scan_string(far, "oauth.env", mut ws)
+    let has_gh_secret: bool = false
+    for f in f_far {
+        if f.rule_id == "github-app-client-secret" {
+            has_gh_secret = true
+        }
+    }
+    assert !has_gh_secret
+}
+
+test "custom composite rule deduplicates standalone non-skipReport component and caps Cartesian product at 100" {
+    let comps: Vec<bl_types.Component> = Vec.new()
+    comps.push(bl_types.Component { rule_id: "comp-a", optional: false, within: "" })
+    comps.push(bl_types.Component { rule_id: "comp-b", optional: false, within: "" })
+
+    let rules: Vec<bl_types.Rule> = Vec.new()
+    let kw_p: Vec<str> = Vec.new()
+    kw_p.push("PRIM_")
+    rules.push(bl_types.Rule {
+        id: "primary-rule",
+        regex: "PRIM_[0-9]+",
+        keywords: move kw_p,
+        tags: Vec.new(),
+        confidence: "high",
+        components: move comps,
+    })
+    let kw_a: Vec<str> = Vec.new()
+    kw_a.push("COMPA_")
+    rules.push(bl_types.Rule {
+        id: "comp-a",
+        regex: "COMPA_[0-9]+",
+        keywords: move kw_a,
+        tags: Vec.new(),
+        confidence: "high",
+        skip_report: false,
+        components: Vec.new(),
+    })
+    let kw_b: Vec<str> = Vec.new()
+    kw_b.push("COMPB_")
+    rules.push(bl_types.Rule {
+        id: "comp-b",
+        regex: "COMPB_[0-9]+",
+        keywords: move kw_b,
+        tags: Vec.new(),
+        confidence: "high",
+        skip_report: true,
+        components: Vec.new(),
+    })
+
+    let cfg = bl_types.Config { rules: move rules }
+    let s = Scanner.new(cfg, bl_types.ScanOptions.default())?
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+
+    // 10 COMPA * 11 COMPB = 110 > 100 -> capped at 100 with component_sets_truncated = true;
+    // every COMPA_0..9 appears in the first 100 sets so all 10 standalone COMPA findings are
+    // deduplicated by filter_indexed!
+    let text = std.bytes.Bytes.new()
+    text.push_str("PRIM_1 ")
+    for i in 0u64..10u64 {
+        text.push_str("COMPA_")
+        text.push_u64(i)
+        text.push_byte(32u8)
+    }
+    for j in 0u64..11u64 {
+        text.push_str("COMPB_")
+        text.push_u64(j)
+        text.push_byte(32u8)
+    }
+    let findings = s.scan_bytes(text.view_of(), "many.txt", 1u64, 0u64, true, "", "fs.content", mut ws)
+    assert findings.len() == 1u64
+    assert findings[0].rule_id == "primary-rule"
+    assert findings[0].component_sets.len() == bl_types.MAX_COMPONENT_SETS
+    assert findings[0].component_sets_truncated
+}
+
+test "decoded component attaches to plaintext primary across decode passes without duplicating primary" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+
+    let csec = fake_gh_client_secret()
+    // Base64 of "Iv1.a9b8c7d6e5f40312" is "SXYxLmE5YjhjN2Q2ZTVmNDAzMTI="
+    let cid_b64: str = "SXYxLmE5YjhjN2Q2ZTVmNDAzMTI="
+    let text: str = "GITHUB_CLIENT_ID_B64 = \"$cid_b64\"\nGITHUB_CLIENT_SECRET = \"$csec\"\n"
+    let findings = s.scan_string(text, "decoded_comp.env", mut ws)
+    assert findings.len() == 1u64
+    assert findings[0].rule_id == "github-app-client-secret"
+    assert findings[0].match_info.value == csec
+    assert findings[0].decode_depth == 0u64
+    assert findings[0].component_sets.len() == 1u64
+    let comp = findings[0].component_sets[0].components[0]
+    assert comp.rule_id == "github-app-client-id"
+    assert comp.match_info.value == fake_gh_client_id()
+    assert comp.decode_depth == 1u64
+    assert comp.encodings.len() == 1u64 && comp.encodings[0] == "base64"
+}
+
+// ---------------------------------------------------------------------------
+// 5. Specificity suppression
+// ---------------------------------------------------------------------------
+
+test "specificity suppression: specific rule beats generic-api-key" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+
+    let ghp = fake_ghp()
+    let findings = s.scan_string("api_key = \"$ghp\"", "cfg.py", mut ws)
+    assert findings.len() == 1u64
+    assert findings[0].rule_id == "github-pat"
+}
+
+// ---------------------------------------------------------------------------
+// 6. setConfidence, min_confidence, ignored fingerprints, HMAC, match_context, redact
+// ---------------------------------------------------------------------------
+
+test "setConfidence, min_confidence filtering, ignored fingerprints, HMAC, match_context, and cross-finding redaction" {
+    // Custom rule using setConfidence dynamically
+    let rules: Vec<bl_types.Rule> = Vec.new()
+    let kw: Vec<str> = Vec.new()
+    kw.push("mysecret_")
+    rules.push(bl_types.Rule {
+        id: "dyn-conf-rule",
+        regex: "mysecret_([A-Za-z0-9]{12})",
+        keywords: move kw,
+        tags: Vec.new(),
+        confidence: "low",
+        filter_expr: "finding[\"line\"] contains \"PROD\" ? (setConfidence(\"high\") == \"\" && false) : false",
+        components: Vec.new(),
+    })
+
+    let cfg = bl_types.Config { rules: move rules }
+
+    let opts = bl_types.ScanOptions.default()
+    opts.min_confidence = "high"
+    opts.redact_percent = 100u64
+    opts.match_context = "1L"
+    let s = Scanner.new(cfg, opts)?
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+
+    let text: str = "DEV mysecret_LOWSECRET111 PROD mysecret_HIGHSECRET22"
+    let findings = s.scan_string(text, "env.txt", mut ws)
+    // Only PROD matches? Wait: both are on the same line containing "PROD", so let's separate lines
+    // to test one low-confidence suppressed + one high-confidence kept!
+    assert findings.len() == 2u64
+
+    let text2: str = "DEV mysecret_LOWSECRET111\nPROD mysecret_HIGHSECRET22\n"
+    let f2 = s.scan_string(text2, "env.txt", mut ws)
+    assert f2.len() == 1u64
+    assert f2[0].confidence == "high"
+    assert f2[0].match_info.value == "HIGHSECRET22"
+    // Suppressed low-confidence secret on the adjacent context line MUST be redacted in match_info.context!
+    assert !f2[0].match_info.context.contains("LOWSECRET111")
+    assert f2[0].match_info.context.contains("REDACTED")
+
+    // Test SHA-256 ignored fingerprint suppression + cross-finding partial redaction (50%)
+    let ghp = fake_ghp()
+    let stripe = fake_stripe_key()
+    let fp_ghp: str = "554a6b60a076ea55c6014f7320b8566a362b4022ad0d4a07812815ec90366753"
+
+    let opts_ign = bl_types.ScanOptions.default()
+    opts_ign.ignored_fingerprints.insert(fp_ghp.clone())
+    opts_ign.redact_percent = 50u64
+    let s_ign = make_default_scanner(opts_ign)?
+    let ws_ign = WorkerScratch.new_standalone(s_ign)
+    defer WorkerScratch.release(move ws_ign)
+
+    let same_line: str = "a=\"$ghp\" b=\"$stripe\""
+    let f_ign = s_ign.scan_string(same_line, "both.env", mut ws_ign)
+    assert f_ign.len() == 1u64
+    assert f_ign[0].rule_id == "stripe-access-token"
+    // Value is still unredacted until redact_finding, while source line masks both secrets at 50%!
+    assert f_ign[0].match_info.value == stripe
+    assert !f_ign[0].match_info.line.contains(ghp)
+    assert !f_ign[0].match_info.line.contains(stripe)
+    assert f_ign[0].match_info.line.contains("...")
+
+    // Test HMAC fingerprint mode
+    let hmac_opts = bl_types.ScanOptions.default()
+    let key: Vec<u8> = std.bytes.of_str("test-hmac-key")
+    hmac_opts.hmac_key = Option.Some(move key)
+    let s_hmac = make_default_scanner(hmac_opts)?
+    let ws_hmac = WorkerScratch.new_standalone(s_hmac)
+    defer WorkerScratch.release(move ws_hmac)
+    let f_hmac = s_hmac.scan_string(ghp, "h.txt", mut ws_hmac)
+    assert f_hmac.len() == 1u64
+    assert f_hmac[0].match_info.fingerprint == "hmac-sha256:7ba9a5ee56fab4f29a0e4a925e158463570e1471205cdbe7ae8cde66967f77be"
+}
+
+// ---------------------------------------------------------------------------
+// 7. Path-only rule (pkcs12-file)
+// ---------------------------------------------------------------------------
+
+test "path-only rule pkcs12-file respects first_fragment and matches empty files" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+
+    let empty: Vec<u8> = Vec.new()
+    let f_first = s.scan_bytes(empty.view_of(), "certs/prod.p12", 1u64, 0u64, true, "", "fs.content", mut ws)
+    assert f_first.len() == 1u64
+    assert f_first[0].rule_id == "pkcs12-file"
+    assert f_first[0].match_info.full == "file detected: certs/prod.p12"
+    assert f_first[0].match_info.value == ""
+    assert f_first[0].location.path == "certs/prod.p12"
+    assert f_first[0].location.start_line == 0u64
+
+    // Subsequent fragment of the same file must NOT re-report path-only rule.
+    let f_second = s.scan_bytes("body", "certs/prod.p12", 50u64, 0u64, false, "", "fs.content", mut ws)
+    assert f_second.is_empty()
+
+    // Non-matching path produces 0 findings.
+    let f_other = s.scan_bytes(empty.view_of(), "certs/prod.txt", 1u64, 0u64, true, "", "fs.content", mut ws)
+    assert f_other.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 8. Non-UTF-8 binary payload safety
+// ---------------------------------------------------------------------------
+
+test "non-UTF-8 binary payload containing a secret scans safely without trapping" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+
+    let ghp = fake_ghp()
+    let payload: Vec<u8> = Vec.new()
+    payload.push(0x00u8)
+    payload.push(0xFFu8)
+    payload.push(0xFEu8)
+    payload.push(0x80u8)
+    payload.push(0xC0u8)
+    payload.push(0xAFu8)
+    payload.push(32u8)
+    payload.push_str(ghp)
+    payload.push(32u8)
+    payload.push(0xFFu8)
+    payload.push(0x00u8)
+
+    let findings = s.scan_bytes(payload.view_of(), "blob.bin", 1u64, 0u64, true, "", "fs.content", mut ws)
+    assert findings.len() == 1u64
+    assert findings[0].rule_id == "github-pat"
+    assert findings[0].match_info.value == ghp
+    assert findings[0].location.start_line == 1u64
+    assert findings[0].location.start_column == 8u64
+}
+
+// ---------------------------------------------------------------------------
+// 9. SharedCache sharing compiled regexes + tokenizer across multiple workers
+// ---------------------------------------------------------------------------
+
+test "SharedCache shares compiled matchers and tokenizer across independent WorkerScratch workers" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let cache = s.new_shared_cache()
+    let ws1 = WorkerScratch.new(s, move cache.share())
+    let ws2 = WorkerScratch.new(s, move cache)
+    defer WorkerScratch.release(move ws2)
+    defer WorkerScratch.release(move ws1)
+
+    // Trigger generic-api-key (which evaluates tokenRatio via SharedCache's TokenCounter!)
+    let tok: str = "xK9mQ2vR7nL4pT8wZ1cB6jF3hD"
+    let text: str = "api_key = \"$tok\""
+    let f1 = s.scan_string(text, "w1.py", mut ws1)
+    let f2 = s.scan_string(text, "w2.py", mut ws2)
+    assert f1.len() == 1u64
+    assert f2.len() == 1u64
+    assert f1[0].rule_id == "generic-api-key"
+    assert f2[0].rule_id == "generic-api-key"
+    assert f1[0].match_info.value == tok
+    assert f2[0].match_info.value == tok
+}
+
+test "AWS composite component suppresses generic-api-key and updates plaintext primary with decoded optional component" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+
+    let aws = fake_aws_key()
+    let s1: str = "wJalrXUtnFEMI/K7MDENG/"
+    let s2: str = "bPxRfiCYxK9mQ2vR7n"
+    let aws_sec: str = "$s1$s2"
+
+    // Plaintext AWS access key + AWS secret access key: aws-access-token attaches aws-secret-access-key
+    // and suppresses generic-api-key on BOTH lines!
+    let text: str = "aws_access_key_id = \"$aws\"\naws_secret_access_key = \"$aws_sec\"\n"
+    let findings = s.scan_string(text, "aws.env", mut ws)
+    assert findings.len() == 1u64
+    assert findings[0].rule_id == "aws-access-token"
+    assert findings[0].match_info.value == aws
+    assert findings[0].component_sets.len() == 1u64
+    assert findings[0].component_sets[0].components[0].rule_id == "aws-secret-access-key"
+    assert findings[0].component_sets[0].components[0].match_info.value == aws_sec
+
+    // Plaintext AWS access key on pass 0 + base64-encoded optional AWS secret key on pass 1:
+    // findSamePrimary updates the pass-0 finding in place (still 1 finding, not 2!).
+    let b64_sec: str = "YXdzX3NlY3JldF9hY2Nlc3Nfa2V5ID0gIndKYWxyWFV0bkZFTUkvSzdNREVORy9iUHhSZmlDWXhLOW1RMnZSN24i"
+    let mixed_text: str = "aws_access_key_id = \"$aws\"\nencoded = \"$b64_sec\"\n"
+    let f_mixed = s.scan_string(mixed_text, "aws_mixed.env", mut ws)
+    assert f_mixed.len() == 1u64
+    assert f_mixed[0].rule_id == "aws-access-token"
+    assert f_mixed[0].decode_depth == 0u64
+    assert f_mixed[0].component_sets.len() == 1u64
+    assert f_mixed[0].component_sets[0].components[0].rule_id == "aws-secret-access-key"
+    assert f_mixed[0].component_sets[0].components[0].match_info.value == aws_sec
+    assert f_mixed[0].component_sets[0].components[0].decode_depth == 1u64
+    assert f_mixed[0].component_sets[0].components[0].encodings.len() == 1u64
+    assert f_mixed[0].component_sets[0].components[0].encodings[0] == "base64"
+
+    // Large buffer (>2048 bytes) with sparse capture-group match exercises tight-window capture extraction.
+    let big = std.bytes.Bytes.with_capacity(8192u64)
+    for _i in 0u64..80u64 {
+        big.push_str("0123456789abcdef0123456789abcdef0123456789abcdef\n")
+    }
+    let disc_p: str = "https://discord.com/api/webhooks/123456789012345678/"
+    let disc_t1: str = "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3w"
+    let disc_t2: str = "X4yZ5aB6cD7eF8gH9iJ0kL1mN2oP3qR4sT"
+    let disc_tok: str = "$disc_t1$disc_t2"
+    big.push_str("hook = \"$disc_p$disc_tok\"\n")
+    for _i in 0u64..40u64 {
+        big.push_str("trailing filler line without any secrets at all\n")
+    }
+    let f_big = s.scan_bytes(big.view_of(), "hooks.py", 1u64, 0u64, true, "", "fs.content", mut ws)
+    assert f_big.len() == 1u64
+    assert f_big[0].rule_id == "discord-webhook-url"
+    assert f_big[0].match_info.value == disc_tok
+    assert f_big[0].match_info.captures.lookup("discord_webhook_id") == .Some("123456789012345678")
+    assert f_big[0].location.start_line == 81u64
+}
+
+// ---------------------------------------------------------------------------
+// 10. RE2 UTF-8 + ASCII parity across all 518 default rules
+// ---------------------------------------------------------------------------
+
+test "all 518 default rules compile in UTF-8 ASCII mode and invalid UTF-8 bytes do not trigger generic-password" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let errs: str = ""
+    let nfail: u64 = 0u64
+    for r in s.rules {
+        if r.has_regex {
+            if compile_regex_lazy(r.regex_pat, s.ascii_tables) is .None {
+                nfail = nfail + 1u64
+                if nfail <= 10u64 {
+                    errs.push("[")
+                    errs.push(r.id)
+                    errs.push("] ")
+                }
+            }
+        }
+    }
+    if nfail > 0u64 {
+        let summary: str = "$nfail failed: $errs"
+        assert summary == ""
+    }
+
+    // Invalid UTF-8 bytes inside binary packfiles must NOT match [^...] in generic-password!
+    let ws = WorkerScratch.new_standalone(s)
+    defer WorkerScratch.release(move ws)
+    let bad: Vec<u8> = Vec.new()
+    bad.push_str("PSW=L")
+    bad.push(0x80u8)
+    bad.push(0x1Bu8)
+    bad.push(0xFFu8)
+    bad.push(0xFEu8)
+    bad.push(59u8)
+    let findings = s.scan_bytes(bad.view_of(), ".git/objects/pack/test.pack", 1u64, 0u64, true, "", "fs.content", mut ws)
+    assert findings.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 11. Pre-regex narrowing coverage, guard compilation, and parity tests
+// ---------------------------------------------------------------------------
+
+priv fn clear_scanner_narrowing(mut s: Scanner) {
+    let n: u64 = s.rules.len()
+    for i in 0u64..n {
+        s.rules[i].span_plan = .None
+        s.rules[i].has_search_anchors = false
+        s.rules[i].search_anchors = Vec.new()
+        s.rules[i].requirements = rule_requirements_empty()
+        s.rules[i].assignment_guard = .None
+        s.rules[i].context_guard = .None
+        s.rules[i].anchor_guard = .None
+        s.rules[i].literal_guard = .None
+        s.rules[i].path_suffixes = Vec.new()
+    }
+    for i in 0u64..s.anchor_rule_indexes.len() {
+        s.anchor_rule_indexes[i] = Vec.new()
+    }
+}
+
+priv fn assert_findings_equal(got: Vec<bl_types.Finding>, want: Vec<bl_types.Finding>) {
+    assert got.len() == want.len()
+    for i in 0u64..got.len() {
+        assert got[i].rule_id == want[i].rule_id
+        assert got[i].match_info.value == want[i].match_info.value
+        assert got[i].match_info.full == want[i].match_info.full
+        assert got[i].location == want[i].location
+        assert got[i].decode_depth == want[i].decode_depth
+        assert got[i].encodings == want[i].encodings
+        assert got[i].component_sets.len() == want[i].component_sets.len()
+    }
+}
+
+test "narrowing coverage across all 518 default rules and hot generic rules" {
+    let s = make_default_scanner(bl_types.ScanOptions.default())?
+    let n_regex: u64 = 0u64
+    let n_parsed: u64 = 0u64
+    let n_span: u64 = 0u64
+    let n_assign: u64 = 0u64
+    let n_ctx: u64 = 0u64
+    let n_anchor: u64 = 0u64
+    let n_anchor_guard: u64 = 0u64
+    let n_lit_guard: u64 = 0u64
+    let n_req: u64 = 0u64
+    let n_path_suf: u64 = 0u64
+    let n_ctx_dfa_ok: u64 = 0u64
+    let n_anc_dfa_ok: u64 = 0u64
+
+    for r in s.rules {
+        if !r.path_suffixes.is_empty() {
+            n_path_suf = n_path_suf + 1u64
+        }
+        if !r.has_regex {
+            continue
+        }
+        n_regex = n_regex + 1u64
+        if parse_regex_ast(r.regex_pat) is .Some {
+            n_parsed = n_parsed + 1u64
+        }
+        if r.span_plan is .Some {
+            n_span = n_span + 1u64
+        }
+        if r.assignment_guard is .Some {
+            n_assign = n_assign + 1u64
+        }
+        if r.context_guard is .Some(spec) {
+            n_ctx = n_ctx + 1u64
+            let cg = compile_context_guard(spec)
+            let any_dfa: bool = for b in cg.branches {
+                if b.before is .Some || b.after is .Some { break true }
+            } else { false }
+            if any_dfa { n_ctx_dfa_ok = n_ctx_dfa_ok + 1u64 }
+        }
+        if r.has_search_anchors {
+            n_anchor = n_anchor + 1u64
+        }
+        if r.anchor_guard is .Some(spec) {
+            n_anchor_guard = n_anchor_guard + 1u64
+            let ag = compile_context_guard(spec)
+            let any_dfa: bool = for b in ag.branches {
+                if b.before is .Some || b.after is .Some { break true }
+            } else { false }
+            if any_dfa { n_anc_dfa_ok = n_anc_dfa_ok + 1u64 }
+        }
+        if r.literal_guard is .Some {
+            n_lit_guard = n_lit_guard + 1u64
+        }
+        if r.requirements.required_byte != 0u8
+            || !r.requirements.required_exact.is_empty()
+            || !r.requirements.required_folded.is_empty()
+        {
+            n_req = n_req + 1u64
+        }
+    }
+
+    // All 518 regexes parse cleanly, >90% get a SpanPlan, and all 7 path rules get path suffixes!
+    assert n_regex == 518u64
+    assert n_parsed == 518u64
+    assert n_span * 100u64 >= n_regex * 90u64
+    assert n_path_suf == 7u64
+    assert n_ctx_dfa_ok > 100u64
+
+    // Verify generic-api-key, generic-password, and generic-username specifically!
+    let .Some(gak_idx) = s.rule_index_by_id.lookup("generic-api-key") else { assert false; return () }
+    let gak = s.rules[gak_idx]
+    assert gak.span_plan is .Some(gak_sp) && gak_sp.after_newlines >= 0i64 && gak_sp.after_newlines <= 32i64
+    let .Some(gak_spec) = gak.context_guard else { assert false; return () }
+    let gak_cg = compile_context_guard(gak_spec)
+    assert gak_cg.has_plans
+    for b in gak_cg.branches {
+        assert b.before is .Some || b.after is .Some
+    }
+
+    let .Some(gpw_idx) = s.rule_index_by_id.lookup("generic-password") else { assert false; return () }
+    let gpw = s.rules[gpw_idx]
+    assert gpw.span_plan is .Some(gpw_sp) && gpw_sp.after_newlines >= 0i64 && gpw_sp.after_newlines <= 32i64
+    assert gpw.has_search_anchors
+    let .Some(gpw_spec) = gpw.anchor_guard else { assert false; return () }
+    let gpw_ag = compile_context_guard(gpw_spec)
+    assert gpw_ag.has_plans
+    for b in gpw_ag.branches {
+        assert b.before is .Some || b.after is .Some
+    }
+
+    let .Some(gun_idx) = s.rule_index_by_id.lookup("generic-username") else { assert false; return () }
+    let gun = s.rules[gun_idx]
+    assert gun.span_plan is .Some
+    let .Some(gun_spec) = gun.context_guard else { assert false; return () }
+    let gun_cg = compile_context_guard(gun_spec)
+    for b in gun_cg.branches {
+        assert b.before is .Some || b.after is .Some
+    }
+    assert n_span >= 490u64
+    assert n_assign >= 20u64
+    assert n_ctx >= 280u64
+    assert n_ctx_dfa_ok >= 280u64
+    assert n_anchor >= 25u64
+    assert n_anchor_guard >= 20u64
+    assert n_anc_dfa_ok >= 20u64
+    assert n_lit_guard >= 5u64
+    assert n_req >= 340u64
+}
+
+test "noisy 100KB code and binary packfile scan preserves exact parity with unnarrowed scanner" {
+    let narrowed = make_default_scanner(bl_types.ScanOptions.default())?
+    let original = make_default_scanner(bl_types.ScanOptions.default())?
+    clear_scanner_narrowing(mut original)
+
+    let ws_n = WorkerScratch.new_standalone(narrowed)
+    let ws_o = WorkerScratch.new_standalone(original)
+    defer WorkerScratch.release(move ws_o)
+    defer WorkerScratch.release(move ws_n)
+
+    let ghp = fake_ghp()
+    let aws = fake_aws_key()
+    let buf_b = std.bytes.Bytes.with_capacity(110000u64)
+    for i in 0u64..800u64 {
+        buf_b.push_str("def access_level_for(user, token_count, key_name, api_version):\n")
+        buf_b.push_str("    if password_count == 0 and login(user, auth_state):\n")
+        buf_b.push_str("        return secret_flag + creds_len\n")
+        if i == 150u64 {
+            // Binary packfile noise with invalid UTF-8 bytes after PSW=
+            buf_b.push_str("PSW=L")
+            buf_b.push_byte(0x80u8)
+            buf_b.push_byte(0x1Bu8)
+            buf_b.push_byte(0xFFu8)
+            buf_b.push_byte(0xFEu8)
+            buf_b.push_str(";\n")
+        }
+        if i == 250u64 {
+            buf_b.push_str("gh_token = \"$ghp\"\n")
+        }
+        if i == 500u64 {
+            buf_b.push_str("aws_key = \"$aws\"\n")
+        }
+        if i == 700u64 {
+            buf_b.push_str("db_password = \"Tr0ub4dor&3!xK9m\"\n")
+        }
+    }
+
+    let raw = buf_b.view_of()
+    let got = narrowed.scan_bytes(raw, "src/noisy.py", 1u64, 0u64, true, "", "fs.content", mut ws_n)
+    let want = original.scan_bytes(raw, "src/noisy.py", 1u64, 0u64, true, "", "fs.content", mut ws_o)
+    assert got.len() == 3u64
+    assert_findings_equal(got, want)
+}
+
+test "generic-api-key and generic-password guards reject false hits and preserve structured findings parity" {
+    let narrowed = make_default_scanner(bl_types.ScanOptions.default())?
+    let original = make_default_scanner(bl_types.ScanOptions.default())?
+    clear_scanner_narrowing(mut original)
+
+    let ws_n = WorkerScratch.new_standalone(narrowed)
+    let ws_o = WorkerScratch.new_standalone(original)
+    defer WorkerScratch.release(move ws_o)
+    defer WorkerScratch.release(move ws_n)
+
+    // Verify generic-api-key context guard rejects code false hits directly.
+    let .Some(gak_idx) = narrowed.rule_index_by_id.lookup("generic-api-key") else { assert false; return () }
+    let .Some(gak_spec) = narrowed.rules[gak_idx].context_guard else { assert false; return () }
+    let gak_cg = compile_context_guard(gak_spec)
+    let .Some(acc_pid) = {
+        let found: Option<u64> = .None
+        for b in gak_cg.branches {
+            for k in 0u64..b.words.len() {
+                if b.words[k] == "access" {
+                    // Find pattern_id via Scanner.keyword_rule_indexes isn't needed; check unbound possible via word match!
+                    found = .Some(1u64)
+                }
+            }
+        }
+        found
+    } else { assert false; return () }
+    let _ = acc_pid
+    // Unbind to test matches_word directly on snippets.
+    let gak_unbound = CompiledContextGuard { branches: move gak_cg.branches, has_plans: gak_cg.has_plans, bound: false }
+    assert !context_guard_possible(gak_unbound, 0u64, "def access_level_for(user)", 4u64, 10u64)
+    assert !context_guard_possible(gak_unbound, 0u64, "user.token_count + 1", 5u64, 10u64)
+    assert context_guard_possible(gak_unbound, 0u64, "api_key = 'Zf3D0LXCM3EIMbgJpUNnkRtOfOueHznB'", 0u64, 3u64)
+    assert context_guard_possible(gak_unbound, 0u64, "<cfg:API_KEYS>\n<site>Zf3D0LXCM3EIMbgJpUNnkRtOfOueHznB</site>", 5u64, 8u64)
+
+    // Verify generic-password anchor guard rejects false hits directly.
+    let .Some(gpw_idx) = narrowed.rule_index_by_id.lookup("generic-password") else { assert false; return () }
+    let .Some(gpw_spec) = narrowed.rules[gpw_idx].anchor_guard else { assert false; return () }
+    let gpw_ag = compile_context_guard(gpw_spec)
+    let gpw_unbound = CompiledContextGuard { branches: move gpw_ag.branches, has_plans: gpw_ag.has_plans, bound: false }
+    assert !context_guard_possible(gpw_unbound, 0u64, "password_count = 0", 0u64, 5u64)
+    assert !context_guard_possible(gpw_unbound, 0u64, "login(user, var_name)", 0u64, 5u64)
+    assert !context_guard_possible(gpw_unbound, 0u64, "my_login = 1", 3u64, 8u64)
+    assert !context_guard_possible(gpw_unbound, 0u64, "PSW_FOO = 12345678", 0u64, 3u64)
+    assert context_guard_possible(gpw_unbound, 0u64, "password = \"SuperSecret123!\"", 0u64, 5u64)
+    assert context_guard_possible(gpw_unbound, 0u64, "login(admin, \"p4ssw0rd!\")", 0u64, 5u64)
+    assert context_guard_possible(gpw_unbound, 0u64, "<PASSWORD><![CDATA[p4ss<word!]]></PASSWORD>", 1u64, 6u64)
+
+    // Structured JSON/XML parity vs unnarrowed scanner across separated windows.
+    let tok: str = "Zf3D0LXCM3EIMbgJpUNnkRtOfOueHznB"
+    let ghp = fake_ghp()
+    let filler = std.bytes.Bytes.with_capacity(2048u64)
+    for _i in 0u64..100u64 {
+        filler.push_str("ordinary filler text line\n")
+    }
+    let filler_str: str = filler.to_str()?
+
+    let cases: Vec<str> = Vec.new()
+    cases.push("{\"credential\": {\n\"score\":42,\n\"category\":\"fixture\",\n\"enabled\":true,\n\"expires\":null,\n\"ratio\":-1.25e-3,\n\"value\":\"$tok\"}}")
+    cases.push("<auth></auth>\n<cfg:API_KEYS>\n<production>\n<site>$tok</site\n></production></cfg:API_KEYS>")
+    cases.push("<PASSWORD><![CDATA[p4ss<word!]]></PASSWORD \r\n\t>")
+    cases.push("{\"tokens\": {\n  \"github\": \"$ghp\"\n}}")
+    cases.push("password keyword\nlogin   (admin, \"xK9mQ2vR7nL4pT8w\")")
+    cases.push("login   (admin, \"xK9mQ2vR7nL4pT8w\")")
+
+    for body in cases {
+        let raw: str = "$filler_str$body\n$filler_str$body"
+        let want = original.scan_bytes(raw, "app/config.json", 31u64, 0u64, true, "", "fs.content", mut ws_o)
+        let got = narrowed.scan_bytes(raw, "app/config.json", 31u64, 0u64, true, "", "fs.content", mut ws_n)
+        assert_findings_equal(got, want)
+    }
+}
+
+test "search windows preserve literal anchors, prefix anchors, rejected-hit windows, and boundary anchors" {
+    // 1. Literal-window context-keyword rule (like resend-api-key).
+    let kw1: Vec<str> = Vec.new()
+    kw1.push("resend")
+    let rules1: Vec<bl_types.Rule> = Vec.new()
+    rules1.push(bl_types.Rule {
+        id: "ctx-lit",
+        regex: "\\b(re_[a-z0-9]{8})\\b",
+        keywords: move kw1,
+        tags: Vec.new(),
+        confidence: "high",
+        components: Vec.new(),
+    })
+    let cfg1 = bl_types.Config { rules: move rules1 }
+    let n1 = Scanner.new(cfg1, bl_types.ScanOptions.default())?
+    let o1 = Scanner.new(cfg1, bl_types.ScanOptions.default())?
+    clear_scanner_narrowing(mut o1)
+    assert n1.rules[0].has_search_anchors
+    assert n1.rules[0].span_plan is .Some
+
+    let ws_n1 = WorkerScratch.new_standalone(n1)
+    let ws_o1 = WorkerScratch.new_standalone(o1)
+    defer WorkerScratch.release(move ws_o1)
+    defer WorkerScratch.release(move ws_n1)
+
+    let pad = std.bytes.Bytes.with_capacity(4096u64)
+    for _i in 0u64..150u64 { pad.push_str("ordinary filler line\n") }
+    let pad_s: str = pad.to_str()?
+
+    let lit_inputs: Vec<str> = Vec.new()
+    lit_inputs.push("re_abcd1234")
+    lit_inputs.push("resend\n${pad_s}re_abcd1234")
+    lit_inputs.push("re_abcd1234\n${pad_s}RESEND")
+    lit_inputs.push("resend re_abcd1234 ${pad_s}re_efgh5678")
+    lit_inputs.push("resend pre_abcd1234")
+    for inp in lit_inputs {
+        let want = o1.scan_string(inp, "a.txt", mut ws_o1)
+        let got = n1.scan_string(inp, "a.txt", mut ws_n1)
+        assert_findings_equal(got, want)
+    }
+
+    // 2. Rejected-hit window preservation (Go TestContextGuardKeepsWindowsOfRejectedHits).
+    let kw2: Vec<str> = Vec.new()
+    kw2.push("secret")
+    kw2.push("token")
+    let rules2: Vec<bl_types.Rule> = Vec.new()
+    rules2.push(bl_types.Rule {
+        id: "mismatch",
+        regex: "token[._]production_secret=([a-z])",
+        keywords: move kw2,
+        tags: Vec.new(),
+        confidence: "high",
+        components: Vec.new(),
+    })
+    let cfg2 = bl_types.Config { rules: move rules2 }
+    let n2 = Scanner.new(cfg2, bl_types.ScanOptions.default())?
+    let o2 = Scanner.new(cfg2, bl_types.ScanOptions.default())?
+    clear_scanner_narrowing(mut o2)
+    let ws_n2 = WorkerScratch.new_standalone(n2)
+    let ws_o2 = WorkerScratch.new_standalone(o2)
+    defer WorkerScratch.release(move ws_o2)
+    defer WorkerScratch.release(move ws_n2)
+
+    let m_inp: str = "${pad_s}token_production_secret=b\n${pad_s}"
+    let want2 = o2.scan_string(m_inp, "m.txt", mut ws_o2)
+    let got2 = n2.scan_string(m_inp, "m.txt", mut ws_n2)
+    assert want2.len() == 1u64
+    assert_findings_equal(got2, want2)
+
+    // 3. Synthetic window boundary anchor safety (^ and $ must NEVER falsely match at win_lo > 0 / win_hi < len).
+    let kw3: Vec<str> = Vec.new()
+    kw3.push("anchor")
+    let rules3: Vec<bl_types.Rule> = Vec.new()
+    rules3.push(bl_types.Rule {
+        id: "anchored",
+        regex: "^anchor=([a-z]{6})$",
+        keywords: move kw3,
+        tags: Vec.new(),
+        confidence: "high",
+        components: Vec.new(),
+    })
+    let cfg3 = bl_types.Config { rules: move rules3 }
+    let n3 = Scanner.new(cfg3, bl_types.ScanOptions.default())?
+    let o3 = Scanner.new(cfg3, bl_types.ScanOptions.default())?
+    clear_scanner_narrowing(mut o3)
+    let ws_n3 = WorkerScratch.new_standalone(n3)
+    let ws_o3 = WorkerScratch.new_standalone(o3)
+    defer WorkerScratch.release(move ws_o3)
+    defer WorkerScratch.release(move ws_n3)
+
+    let a_inputs: Vec<str> = Vec.new()
+    a_inputs.push("anchor=abcdef")
+    a_inputs.push("xxxxanchor=abcdef")
+    a_inputs.push("anchor=abcdefxxxx")
+    a_inputs.push("xxxxanchor=anchor=abcdef")
+    for inp in a_inputs {
+        let want3 = o3.scan_string(inp, "anc.txt", mut ws_o3)
+        let got3 = n3.scan_string(inp, "anc.txt", mut ws_n3)
+        assert_findings_equal(got3, want3)
+    }
+}
+
+test "curl-auth-user matches slash after curl and multi-line command" {
+    let cfg = bl_config.default_config()?
+    let s = Scanner.new(cfg, bl_types.ScanOptions.default())?
+    let ws = WorkerScratch.new_standalone(s)
+    let raw = "# https://github.com/curl/curl/pull/1242\n<command>\n-H \"Content-Length: 11\" -u auser:apasswd --digest\n"
+    let found = s.scan_string(raw, "test1284", mut ws)
+    WorkerScratch.release(move ws)
+    let saw_curl: bool = for f in found {
+        if f.rule_id == "curl-auth-user" { break true }
+    } else { false }
+    assert saw_curl
+}

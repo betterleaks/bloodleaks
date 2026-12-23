@@ -1,0 +1,409 @@
+namespace bl_scan
+
+priv struct IndexedSecret {
+    text: str,
+    orig_idx: u64,
+}
+
+priv struct ReplacePair {
+    old: str,
+    repl: str,
+}
+
+priv struct SecretReplacer {
+    pairs: Vec<ReplacePair>,
+    first_mask: [u64; 4],
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()) }
+}
+
+/// Masks `secret` by hiding `percent`% of its Unicode scalar values.
+/// Matches Go `report.MaskSecret` (`percent == 0` unchanged, `percent >= 100` -> `"REDACTED"`).
+pub fn mask_secret(secret: str, percent: u64) -> str {
+    if secret.is_empty() || percent == 0u64 {
+        return secret.clone()
+    }
+    if percent >= 100u64 {
+        return "REDACTED"
+    }
+    let total: u64 = 0u64
+    for _c in secret.chars() {
+        total = total + 1u64
+    }
+    if total == 0u64 {
+        return secret.clone()
+    }
+    let prc: f64 = (100u64 - percent).to_f64()
+    let keep_f: f64 = std.f64.round_ties_even(total.to_f64() * prc / 100.0)
+    let keep: u64 = if keep_f <= 0.0 {
+        0u64
+    } else {
+        let k: u64 = keep_f.to_u64()
+        if k > total { total } else { k }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(secret.len() + 3u64)
+    let taken: u64 = 0u64
+    for c in secret.chars() {
+        if taken >= keep {
+            break
+        }
+        let _ = out.push_scalar(c)
+        taken = taken + 1u64
+    }
+    out.push_str("...")
+    bytes_to_str_lossy(out)
+}
+
+priv fn append_match_values(m: bl_types.Match, mut out: Vec<str>) {
+    if !m.value.is_empty() {
+        out.push(m.value.clone())
+    }
+    m.captures.for_each { _k, v =>
+        if !v.is_empty() {
+            out.push(v.clone())
+        }
+    }
+}
+
+/// Collects all non-empty primary and component credential values and capture values
+/// from `f` for redaction, matching Go `Finding.CredentialValues()`.
+pub fn collect_credential_values(f: bl_types.Finding) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    append_match_values(f.match_info, mut out)
+    for set in f.component_sets {
+        for comp in set.components {
+            append_match_values(comp.match_info, mut out)
+        }
+    }
+    out
+}
+
+priv fn prepare_secrets(raw_secrets: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let indexed: Vec<IndexedSecret> = Vec.with_capacity(raw_secrets.len())
+    let idx: u64 = 0u64
+    for s in raw_secrets {
+        if s.is_empty() || seen.contains(s) {
+            idx = idx + 1u64
+            continue
+        }
+        seen.insert(s.clone())
+        indexed.push(IndexedSecret { text: s.clone(), orig_idx: idx })
+        idx = idx + 1u64
+    }
+    indexed.sort_by { a, b =>
+        let al: u64 = a.text.len()
+        let bl: u64 = b.text.len()
+        if al > bl {
+            std.Ordering.Less
+        } else if al < bl {
+            std.Ordering.Greater
+        } else if a.orig_idx < b.orig_idx {
+            std.Ordering.Less
+        } else if a.orig_idx > b.orig_idx {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(indexed.len())
+    for item in move indexed {
+        out.push(move item.text)
+    }
+    out
+}
+
+priv fn trim_ellipsis_len(s: [u8]) -> u64 {
+    if s.len >= 3u64
+        && s[s.len - 3u64] == 46u8
+        && s[s.len - 2u64] == 46u8
+        && s[s.len - 1u64] == 46u8
+    {
+        s.len - 3u64
+    } else {
+        s.len
+    }
+}
+
+priv fn bytes_eq_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len > hay.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle.len {
+        if hay[pos + i] != needle[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn find_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len == 0u64 {
+        return .Some(0u64)
+    }
+    if needle.len > hay.len {
+        return .None
+    }
+    let limit: u64 = hay.len - needle.len + 1u64
+    let first: u8 = needle[0]
+    let pos: u64 = 0u64
+    while pos < limit {
+        let hit: u64 = std.bytes.find_byte(hay, pos, limit, first)
+        if hit >= limit {
+            return .None
+        }
+        if bytes_eq_at(hay, hit, needle) {
+            return .Some(hit)
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn build_secret_replacer(secrets: Vec<str>, percent: u64) -> SecretReplacer {
+    let pairs: Vec<ReplacePair> = Vec.with_capacity(secrets.len())
+    let first_mask: [u64; 4] = [0u64; 4]
+    let n: u64 = secrets.len()
+    for i in 0u64..n {
+        let secret = secrets[i]
+        let sb: [u8] = secret
+        if sb.len == 0u64 {
+            continue
+        }
+        let b0: u64 = sb[0].to_u64()
+        first_mask[b0 >> 6u64] = first_mask[b0 >> 6u64] | (1u64 << (b0 & 63u64))
+
+        let masked: str = if percent >= 100u64 {
+            "REDACTED"
+        } else {
+            let cur: str = mask_secret(secret, percent)
+            for j in 0u64..n {
+                let other = secrets[j]
+                if other.len() < secret.len() {
+                    let cur_b: [u8] = cur
+                    let vis_len: u64 = trim_ellipsis_len(cur_b)
+                    let vis: [u8] = cur_b[0u64..vis_len]
+                    let other_b: [u8] = other
+                    if find_subslice(vis, other_b) is .Some(hit_idx) {
+                        let other_masked: str = mask_secret(other, percent)
+                        let om_b: [u8] = other_masked
+                        let keep: u64 = trim_ellipsis_len(om_b)
+                        let cut: u64 = hit_idx + keep
+                        let clamped: u64 = if cut <= vis_len { cut } else { vis_len }
+                        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(clamped + 3u64)
+                        out.push_bytes(vis[0u64..clamped])
+                        out.push_str("...")
+                        cur = bytes_to_str_lossy(out)
+                    }
+                }
+            }
+            cur
+        }
+        pairs.push(ReplacePair { old: secret.clone(), repl: move masked })
+    }
+    SecretReplacer { pairs: move pairs, first_mask }
+}
+
+/// Applies all `(old, repl)` pairs in a single left-to-right pass (longest match first),
+/// matching Go `strings.NewReplacer` over longest-first pairs.
+priv fn SecretReplacer.replace(r: SecretReplacer, input: str) -> str {
+    if r.pairs.is_empty() || input.is_empty() {
+        return input.clone()
+    }
+    let hay: [u8] = input
+    let n: u64 = hay.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_match: bool = false
+    let copy_start: u64 = 0u64
+    let pos: u64 = 0u64
+    let npairs: u64 = r.pairs.len()
+
+    while pos < n {
+        let b: u64 = hay[pos].to_u64()
+        if (r.first_mask[b >> 6u64] & (1u64 << (b & 63u64))) != 0u64 {
+            let matched_idx: Option<u64> = .None
+            let pi: u64 = 0u64
+            while pi < npairs {
+                let old_b: [u8] = r.pairs[pi].old
+                if bytes_eq_at(hay, pos, old_b) {
+                    matched_idx = .Some(pi)
+                    break
+                }
+                pi = pi + 1u64
+            }
+            if matched_idx is .Some(mi) {
+                if !has_match {
+                    out = std.bytes.Bytes.with_capacity(n + 16u64)
+                    has_match = true
+                }
+                if pos > copy_start {
+                    out.push_bytes(hay[copy_start..pos])
+                }
+                out.push_str(r.pairs[mi].repl)
+                pos = pos + r.pairs[mi].old.len()
+                copy_start = pos
+                continue
+            }
+        }
+        pos = pos + 1u64
+    }
+
+    if !has_match {
+        return input.clone()
+    }
+    if copy_start < n {
+        out.push_bytes(hay[copy_start..n])
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn slice_str_lossy(raw: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi {
+        return ""
+    }
+    std.text.from_utf8_lossy(raw[lo..hi])
+}
+
+/// Applies `r` to `line` and preserves/updates the 1-based `value_offset` when
+/// splitting around the value produces the exact same output as replacing the whole line.
+/// Matches Go `report.replaceMatchLine`.
+priv fn replace_match_line(
+    line: str,
+    value: str,
+    masked_value: str,
+    value_offset: u64,
+    r: SecretReplacer,
+) -> (str, u64) {
+    let full: str = r.replace(line)
+    if value_offset == 0u64 {
+        return (move full, 0u64)
+    }
+    let off: u64 = value_offset - 1u64
+    let lb: [u8] = line
+    let vb: [u8] = value
+    let mvb: [u8] = masked_value
+    let fb: [u8] = full
+
+    if vb.len > 0u64 && off + vb.len <= lb.len && bytes_eq_at(lb, off, vb) {
+        let prefix: str = r.replace(slice_str_lossy(lb, 0u64, off))
+        let val: str = r.replace(slice_str_lossy(lb, off, off + vb.len))
+        let suffix: str = r.replace(slice_str_lossy(lb, off + vb.len, lb.len))
+        let pb: [u8] = prefix
+        let rvb: [u8] = val
+        let sb: [u8] = suffix
+        if pb.len + rvb.len + sb.len == fb.len
+            && bytes_eq_at(fb, 0u64, pb)
+            && bytes_eq_at(fb, pb.len, rvb)
+            && bytes_eq_at(fb, pb.len + rvb.len, sb)
+        {
+            return (move full, pb.len + 1u64)
+        }
+    } else if mvb.len > 0u64 && off + mvb.len <= lb.len && bytes_eq_at(lb, off, mvb) {
+        let prefix: str = r.replace(slice_str_lossy(lb, 0u64, off))
+        let suffix: str = r.replace(slice_str_lossy(lb, off + mvb.len, lb.len))
+        let pb: [u8] = prefix
+        let sb: [u8] = suffix
+        if pb.len + mvb.len + sb.len == fb.len
+            && bytes_eq_at(fb, 0u64, pb)
+            && bytes_eq_at(fb, pb.len, mvb)
+            && bytes_eq_at(fb, pb.len + mvb.len, sb)
+        {
+            return (move full, pb.len + 1u64)
+        }
+    }
+    (move full, 0u64)
+}
+
+priv fn redact_map_values(m: Map<str, str>, r: SecretReplacer) -> Map<str, str> {
+    if m.is_empty() {
+        return Map.new<str, str>()
+    }
+    let out: Map<str, str> = Map.new()
+    m.for_each { k, v =>
+        out.insert(k.clone(), r.replace(v))
+    }
+    out
+}
+
+priv fn redact_match_source_text(mut m: bl_types.Match, r: SecretReplacer) {
+    let masked_value: str = r.replace(m.value)
+    m.full = r.replace(m.full)
+    let line_res = replace_match_line(m.line, m.value, masked_value, m.value_offset, r)
+    m.line = move line_res.0
+    m.value_offset = line_res.1
+    m.context = r.replace(m.context)
+}
+
+priv fn redact_match_all(mut m: bl_types.Match, r: SecretReplacer) {
+    let old_value: str = m.value.clone()
+    m.full = r.replace(m.full)
+    m.value = r.replace(m.value)
+    m.captures = redact_map_values(m.captures, r)
+    let line_res = replace_match_line(m.line, old_value, m.value, m.value_offset, r)
+    m.line = move line_res.0
+    m.value_offset = line_res.1
+    m.context = r.replace(m.context)
+}
+
+/// Masks every credential value from `findings` plus `extra_secrets` across source text
+/// fields (`full`, `line`, `context`) of all findings and components, keeping `value` and
+/// `captures` intact until final `redact_finding`. Matches Go `report.RedactSourceText`.
+pub fn redact_source_text(mut findings: Vec<bl_types.Finding>, percent: u64, extra_secrets: Vec<str>) {
+    if percent == 0u64 || findings.is_empty() || (findings.len() < 2u64 && extra_secrets.is_empty()) {
+        return
+    }
+    let all_secrets: Vec<str> = Vec.with_capacity(extra_secrets.len() + findings.len())
+    for s in extra_secrets {
+        if !s.is_empty() {
+            all_secrets.push(s.clone())
+        }
+    }
+    for f in findings {
+        append_match_values(f.match_info, mut all_secrets)
+        for set in f.component_sets {
+            for comp in set.components {
+                append_match_values(comp.match_info, mut all_secrets)
+            }
+        }
+    }
+    let ordered: Vec<str> = prepare_secrets(all_secrets)
+    if ordered.is_empty() {
+        return
+    }
+    let replacer: SecretReplacer = build_secret_replacer(ordered, percent)
+    for f in mut findings {
+        redact_match_source_text(mut f.match_info, replacer)
+        for set in mut f.component_sets {
+            for comp in mut set.components {
+                redact_match_source_text(mut comp.match_info, replacer)
+            }
+        }
+    }
+}
+
+/// Masks all credential values of `f` across `location.path`, `attributes` values,
+/// `match_info` fields, and all components in `component_sets`. Matches Go `Finding.Redact`.
+pub fn redact_finding(mut f: bl_types.Finding, percent: u64) {
+    if percent == 0u64 {
+        return
+    }
+    let raw_secrets: Vec<str> = collect_credential_values(f)
+    let ordered: Vec<str> = prepare_secrets(raw_secrets)
+    if ordered.is_empty() {
+        return
+    }
+    let replacer: SecretReplacer = build_secret_replacer(ordered, percent)
+    f.location.path = replacer.replace(f.location.path)
+    f.attributes = redact_map_values(f.attributes, replacer)
+    redact_match_all(mut f.match_info, replacer)
+    for set in mut f.component_sets {
+        for comp in mut set.components {
+            comp.location.path = replacer.replace(comp.location.path)
+            redact_match_all(mut comp.match_info, replacer)
+        }
+    }
+}

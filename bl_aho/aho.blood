@@ -1,0 +1,1060 @@
+namespace bl_aho
+
+const LONG_S_0: u8 = 0xC5u8 // "ſ" (U+017F) UTF-8 = [0xC5, 0xBF]
+const LONG_S_1: u8 = 0xBFu8
+const KELVIN_0: u8 = 0xE2u8 // "K" (U+212A) UTF-8 = [0xE2, 0x84, 0xAA]
+const KELVIN_1: u8 = 0x84u8
+const KELVIN_2: u8 = 0xAAu8
+
+// Packed into DFA transition entries so the hot loop checks both match outputs
+// and Unicode fold lead bytes with a single bit test.
+const SPECIAL_BIT: u32 = 0x80000000u32
+const UNICODE_BIT: u32 = 0x40000000u32
+const STATE_MASK: u32 = 0x3FFFFFFFu32
+const NO_EDGE: u32 = 0xFFFFFFFFu32
+
+@derive(Copy, std.Eq)
+pub struct Match {
+    pub pattern_id: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Flat-DFA multi-pattern Aho-Corasick matcher with byte equivalence classes,
+/// BFS-reordered states, CSR output tables, 64 KiB prefix-pair skipping with
+/// adaptive dense/sparse switching, 4-lane dense ILP scanning, and Unicode
+/// simple-folding for `ſ` (U+017F -> 's') and `K` (U+212A -> 'k').
+pub struct Matcher {
+    priv transitions: buf<u32>,
+    priv shift: u32,
+    priv classes: [u8; 256],
+    priv has_prefix_pairs: bool,
+    priv prefix_pairs: buf<u8>,
+    priv out_off: buf<u32>,
+    priv out_len: buf<u32>,
+    priv out_pat: buf<u32>,
+    priv out_plen: buf<u32>,
+    priv pattern_count: u64,
+    priv max_length: u64,
+    priv fold_ascii: bool,
+    priv root_has_outputs: bool,
+}
+
+@derive(Copy)
+priv struct ByteExp {
+    len: u64,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+}
+
+@derive(Copy)
+priv struct LaneHit {
+    rel_end: u32,
+    state: u32,
+}
+
+@inline
+priv fn fold_byte(b: u8, enabled: bool) -> u8 {
+    if enabled && b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+@inline
+priv fn bit_len_u32(x: u32) -> u32 {
+    if x == 0u32 { 0u32 } else { 32u32 - std.u32.leading_zeros(x) }
+}
+
+@inline
+priv fn is_ascii_slice(bs: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] >= 128u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn folded_byte_expansions(b: u8) -> ([ByteExp; 3], u64) {
+    let zero = ByteExp { len: 0u64, b0: 0u8, b1: 0u8, b2: 0u8 }
+    let out: [ByteExp; 3] = [zero; 3]
+    let f: u8 = fold_byte(b, true)
+    if f >= 97u8 && f <= 122u8 {
+        let hi: u8 = f - 32u8
+        out[0] = ByteExp { len: 1u64, b0: f, b1: 0u8, b2: 0u8 }
+        out[1] = ByteExp { len: 1u64, b0: hi, b1: 0u8, b2: 0u8 }
+        if f == 115u8 {
+            out[2] = ByteExp { len: 2u64, b0: LONG_S_0, b1: LONG_S_1, b2: 0u8 }
+            return (out, 3u64)
+        }
+        if f == 107u8 {
+            out[2] = ByteExp { len: 3u64, b0: KELVIN_0, b1: KELVIN_1, b2: KELVIN_2 }
+            return (out, 3u64)
+        }
+        return (out, 2u64)
+    }
+    out[0] = ByteExp { len: 1u64, b0: f, b1: 0u8, b2: 0u8 }
+    (out, 1u64)
+}
+
+priv fn append_exp(mut dst: [u8; 9], pos: u64, e: ByteExp) -> u64 {
+    let p: u64 = pos
+    if e.len >= 1u64 {
+        dst[p] = e.b0
+        p = p + 1u64
+    }
+    if e.len >= 2u64 {
+        dst[p] = e.b1
+        p = p + 1u64
+    }
+    if e.len >= 3u64 {
+        dst[p] = e.b2
+        p = p + 1u64
+    }
+    p
+}
+
+priv fn compile_prefix_pairs(patterns: Vec<str>, fold_ascii: bool) -> buf<u8> {
+    let pairs: buf<u8> = std.buf.filled<u8>(65536u64, 0u8)
+    let n: u64 = patterns.len()
+    if !fold_ascii {
+        let id: u64 = 0u64
+        while id < n {
+            let pb: [u8] = patterns[id]
+            let k0: u64 = pb[0].to_u64() | (pb[1].to_u64() << 8u64)
+            let k1: u64 = pb[1].to_u64() | (pb[2].to_u64() << 8u64)
+            pairs.set(k0, 1u8)
+            pairs.set(k1, 1u8)
+            id = id + 1u64
+        }
+        return pairs
+    }
+
+    let id: u64 = 0u64
+    while id < n {
+        let pb: [u8] = patterns[id]
+        if is_ascii_slice(pb) {
+            let r0 = folded_byte_expansions(pb[0])
+            let r1 = folded_byte_expansions(pb[1])
+            let r2 = folded_byte_expansions(pb[2])
+            let e0s: [ByteExp; 3] = r0.0
+            let c0: u64 = r0.1
+            let e1s: [ByteExp; 3] = r1.0
+            let c1: u64 = r1.1
+            let e2s: [ByteExp; 3] = r2.0
+            let c2: u64 = r2.1
+            let i0: u64 = 0u64
+            while i0 < c0 {
+                let i1: u64 = 0u64
+                while i1 < c1 {
+                    let i2: u64 = 0u64
+                    while i2 < c2 {
+                        let tmp: [u8; 9] = [0u8; 9]
+                        let p: u64 = 0u64
+                        p = append_exp(mut tmp, p, e0s[i0])
+                        p = append_exp(mut tmp, p, e1s[i1])
+                        let _ = append_exp(mut tmp, p, e2s[i2])
+                        let k0: u64 = tmp[0].to_u64() | (tmp[1].to_u64() << 8u64)
+                        let k1: u64 = tmp[1].to_u64() | (tmp[2].to_u64() << 8u64)
+                        pairs.set(k0, 1u8)
+                        pairs.set(k1, 1u8)
+                        i2 = i2 + 1u64
+                    }
+                    i1 = i1 + 1u64
+                }
+                i0 = i0 + 1u64
+            }
+        }
+        id = id + 1u64
+    }
+    pairs
+}
+
+pub fn Matcher.compile(patterns: Vec<str>, fold_ascii: bool) -> Matcher {
+    let pat_count: u64 = patterns.len()
+    if pat_count == 0u64 {
+        return Matcher {
+            transitions: std.buf.new<u32>(),
+            shift: 0u32,
+            classes: [0u8; 256],
+            has_prefix_pairs: false,
+            prefix_pairs: std.buf.new<u8>(),
+            out_off: std.buf.new<u32>(),
+            out_len: std.buf.new<u32>(),
+            out_pat: std.buf.new<u32>(),
+            out_plen: std.buf.new<u32>(),
+            pattern_count: 0u64,
+            max_length: 0u64,
+            fold_ascii,
+            root_has_outputs: false,
+        }
+    }
+
+    // Flat forward-star trie storage (zero per-node heap allocations).
+    let node_head: buf<u32> = std.buf.new<u32>()
+    let orig_out_head: buf<u32> = std.buf.new<u32>()
+    let orig_out_tail: buf<u32> = std.buf.new<u32>()
+    node_head.push(NO_EDGE)
+    orig_out_head.push(NO_EDGE)
+    orig_out_tail.push(NO_EDGE)
+
+    let edge_byte: buf<u8> = std.buf.new<u8>()
+    let edge_child: buf<u32> = std.buf.new<u32>()
+    let edge_next: buf<u32> = std.buf.new<u32>()
+
+    let orig_out_pat: buf<u32> = std.buf.new<u32>()
+    let orig_out_next: buf<u32> = std.buf.new<u32>()
+    let pat_lengths: buf<u32> = std.buf.new<u32>()
+    pat_lengths.reserve(pat_count)
+
+    let root_next: [u32; 256] = [0u32; 256]
+    let alphabet: [bool; 256] = [false; 256]
+    let max_length: u64 = 0u64
+    let min_len: u64 = std.u64.MAX
+
+    let id: u64 = 0u64
+    while id < pat_count {
+        let pat: [u8] = patterns[id]
+        let plen: u64 = pat.len
+        pat_lengths.push(plen.to_u32())
+        if plen < min_len {
+            min_len = plen
+        }
+        let reachable: bool = !fold_ascii || is_ascii_slice(pat)
+        if reachable {
+            if plen > max_length {
+                max_length = plen
+            }
+            let state: u32 = 0u32
+            let j: u64 = 0u64
+            while j < plen {
+                let b: u8 = fold_byte(pat[j], fold_ascii)
+                let bu: u64 = b.to_u64()
+                alphabet[bu] = true
+                if state == 0u32 {
+                    let ch: u32 = root_next[bu]
+                    if ch == 0u32 {
+                        let new_id: u32 = node_head.len().to_u32()
+                        node_head.push(NO_EDGE)
+                        orig_out_head.push(NO_EDGE)
+                        orig_out_tail.push(NO_EDGE)
+                        root_next[bu] = new_id
+                        let e_idx: u32 = edge_byte.len().to_u32()
+                        edge_byte.push(b)
+                        edge_child.push(new_id)
+                        edge_next.push(node_head.get(0u64))
+                        node_head.set(0u64, e_idx)
+                        state = new_id
+                    } else {
+                        state = ch
+                    }
+                } else {
+                    let e: u32 = node_head.get(state.to_u64())
+                    let found: u32 = 0u32
+                    while e != NO_EDGE {
+                        if edge_byte.get(e.to_u64()) == b {
+                            found = edge_child.get(e.to_u64())
+                            break
+                        }
+                        e = edge_next.get(e.to_u64())
+                    }
+                    if found == 0u32 {
+                        let new_id: u32 = node_head.len().to_u32()
+                        node_head.push(NO_EDGE)
+                        orig_out_head.push(NO_EDGE)
+                        orig_out_tail.push(NO_EDGE)
+                        let e_idx: u32 = edge_byte.len().to_u32()
+                        edge_byte.push(b)
+                        edge_child.push(new_id)
+                        edge_next.push(node_head.get(state.to_u64()))
+                        node_head.set(state.to_u64(), e_idx)
+                        state = new_id
+                    } else {
+                        state = found
+                    }
+                }
+                j = j + 1u64
+            }
+            let o_idx: u32 = orig_out_pat.len().to_u32()
+            orig_out_pat.push(id.to_u32())
+            orig_out_next.push(NO_EDGE)
+            let tail: u32 = orig_out_tail.get(state.to_u64())
+            if tail == NO_EDGE {
+                orig_out_head.set(state.to_u64(), o_idx)
+            } else {
+                orig_out_next.set(tail.to_u64(), o_idx)
+            }
+            orig_out_tail.set(state.to_u64(), o_idx)
+        }
+        id = id + 1u64
+    }
+
+    // Build byte equivalence classes: unused bytes collapse to column 0.
+    let raw_classes: [u8; 256] = [0u8; 256]
+    let reps: buf<u8> = std.buf.new<u8>()
+    let b0: u64 = 0u64
+    while b0 < 256u64 {
+        if !alphabet[b0] {
+            reps.push(b0.to_u8())
+            break
+        }
+        b0 = b0 + 1u64
+    }
+    let b1: u64 = 0u64
+    while b1 < 256u64 {
+        if alphabet[b1] {
+            raw_classes[b1] = reps.len().to_u8()
+            reps.push(b1.to_u8())
+        }
+        b1 = b1 + 1u64
+    }
+
+    let root_has_outputs: bool = orig_out_head.get(0u64) != NO_EDGE
+    let need_long_s: bool = fold_ascii && (alphabet[115u64] || root_has_outputs)
+    let need_kelvin: bool = fold_ascii && (alphabet[107u64] || root_has_outputs)
+    let has_unicode: bool = need_long_s || need_kelvin
+    let unicode_class: u64 = std.u64.MAX
+    if has_unicode {
+        unicode_class = reps.len()
+        reps.push(0u8)
+    }
+
+    let rep_count: u64 = reps.len()
+    let shift: u32 = if rep_count > 1u64 { bit_len_u32((rep_count - 1u64).to_u32()) } else { 0u32 }
+    let width: u64 = 1u64 << shift.to_u64()
+
+    // Reorder states in BFS depth order so hot shallow states sit contiguously in L1d.
+    let num_nodes: u64 = node_head.len()
+    let remap: buf<u32> = std.buf.filled<u32>(num_nodes, 0u32)
+    let order: buf<u32> = std.buf.new<u32>()
+    order.reserve(num_nodes)
+    order.push(0u32)
+    let scratch_child: [u32; 256] = [0u32; 256]
+
+    let head: u64 = 0u64
+    while head < order.len() {
+        let old: u32 = order.get(head)
+        head = head + 1u64
+        let e: u32 = node_head.get(old.to_u64())
+        while e != NO_EDGE {
+            let eb: u64 = edge_byte.get(e.to_u64()).to_u64()
+            scratch_child[eb] = edge_child.get(e.to_u64())
+            e = edge_next.get(e.to_u64())
+        }
+        let cls: u64 = 0u64
+        while cls < rep_count {
+            if cls != unicode_class {
+                let rb: u64 = reps.get(cls).to_u64()
+                let child: u32 = scratch_child[rb]
+                if child != 0u32 && remap.get(child.to_u64()) == 0u32 {
+                    remap.set(child.to_u64(), order.len().to_u32())
+                    order.push(child)
+                }
+            }
+            cls = cls + 1u64
+        }
+        let e2: u32 = node_head.get(old.to_u64())
+        while e2 != NO_EDGE {
+            let eb: u64 = edge_byte.get(e2.to_u64()).to_u64()
+            scratch_child[eb] = 0u32
+            e2 = edge_next.get(e2.to_u64())
+        }
+    }
+
+    // Build flat DFA transitions and CSR output arrays in BFS order.
+    // Because `order` is in BFS order, every state `new_s >= 1` has `fail[new_s] < new_s`
+    // and its parent `< new_s`, so one linear pass resolves all failure links and outputs.
+    let final_nodes: u64 = order.len()
+    let transitions: buf<u32> = std.buf.filled<u32>(final_nodes * width, 0u32)
+    let fail: buf<u32> = std.buf.filled<u32>(final_nodes, 0u32)
+    let out_off: buf<u32> = std.buf.filled<u32>(final_nodes, 0u32)
+    let out_len: buf<u32> = std.buf.filled<u32>(final_nodes, 0u32)
+    let out_pat: buf<u32> = std.buf.new<u32>()
+    let out_plen: buf<u32> = std.buf.new<u32>()
+
+    // State 0 (root).
+    out_off.set(0u64, 0u32)
+    let o0: u32 = orig_out_head.get(0u64)
+    while o0 != NO_EDGE {
+        let pid: u32 = orig_out_pat.get(o0.to_u64())
+        out_pat.push(pid)
+        out_plen.push(pat_lengths.get(pid.to_u64()))
+        o0 = orig_out_next.get(o0.to_u64())
+    }
+    out_len.set(0u64, out_pat.len().to_u32())
+
+    let e0: u32 = node_head.get(0u64)
+    while e0 != NO_EDGE {
+        let eb: u64 = edge_byte.get(e0.to_u64()).to_u64()
+        let new_child: u32 = remap.get(edge_child.get(e0.to_u64()).to_u64())
+        let cls: u64 = raw_classes[eb].to_u64()
+        transitions.set(cls, new_child << shift)
+        e0 = edge_next.get(e0.to_u64())
+    }
+
+    // States 1..final_nodes.
+    let new_s: u64 = 1u64
+    while new_s < final_nodes {
+        let old_id: u32 = order.get(new_s)
+        let f: u32 = fail.get(new_s)
+
+        let start_off: u32 = out_pat.len().to_u32()
+        out_off.set(new_s, start_off)
+        let oe: u32 = orig_out_head.get(old_id.to_u64())
+        while oe != NO_EDGE {
+            let pid: u32 = orig_out_pat.get(oe.to_u64())
+            out_pat.push(pid)
+            out_plen.push(pat_lengths.get(pid.to_u64()))
+            oe = orig_out_next.get(oe.to_u64())
+        }
+        let f_off: u64 = out_off.get(f.to_u64()).to_u64()
+        let f_cnt: u64 = out_len.get(f.to_u64()).to_u64()
+        let fk: u64 = 0u64
+        while fk < f_cnt {
+            out_pat.push(out_pat.get(f_off + fk))
+            out_plen.push(out_plen.get(f_off + fk))
+            fk = fk + 1u64
+        }
+        out_len.set(new_s, out_pat.len().to_u32() - start_off)
+
+        let e: u32 = node_head.get(old_id.to_u64())
+        while e != NO_EDGE {
+            let eb: u64 = edge_byte.get(e.to_u64()).to_u64()
+            scratch_child[eb] = remap.get(edge_child.get(e.to_u64()).to_u64())
+            e = edge_next.get(e.to_u64())
+        }
+
+        let base: u64 = new_s * width
+        let fail_base: u64 = f.to_u64() * width
+        let cls: u64 = 0u64
+        while cls < rep_count {
+            if cls != unicode_class {
+                let rb: u64 = reps.get(cls).to_u64()
+                let child: u32 = scratch_child[rb]
+                let fail_trans: u32 = transitions.get(fail_base + cls)
+                if child != 0u32 {
+                    fail.set(child.to_u64(), fail_trans >> shift)
+                    transitions.set(base + cls, child << shift)
+                } else {
+                    transitions.set(base + cls, fail_trans)
+                }
+            }
+            cls = cls + 1u64
+        }
+
+        let e2: u32 = node_head.get(old_id.to_u64())
+        while e2 != NO_EDGE {
+            let eb: u64 = edge_byte.get(e2.to_u64()).to_u64()
+            scratch_child[eb] = 0u32
+            e2 = edge_next.get(e2.to_u64())
+        }
+        new_s = new_s + 1u64
+    }
+
+    // Mark every transition whose destination has outputs.
+    let tlen: u64 = transitions.len()
+    let ti: u64 = 0u64
+    while ti < tlen {
+        let dst: u32 = transitions.get(ti)
+        let dst_state: u64 = (dst >> shift).to_u64()
+        if out_len.get(dst_state) > 0u32 {
+            transitions.set(ti, dst | SPECIAL_BIT)
+        }
+        ti = ti + 1u64
+    }
+
+    // Populate Unicode fold sentinel column.
+    if has_unicode {
+        let s: u64 = 0u64
+        while s < final_nodes {
+            let entry: u32 = (s.to_u32() << shift) | SPECIAL_BIT | UNICODE_BIT
+            transitions.set(s * width + unicode_class, entry)
+            s = s + 1u64
+        }
+    }
+
+    // Final byte class lookup table with ASCII folding and Unicode lead bytes baked in.
+    let classes: [u8; 256] = [0u8; 256]
+    let bi: u64 = 0u64
+    while bi < 256u64 {
+        if fold_ascii && bi >= 128u64 {
+            classes[bi] = 0u8
+        } else {
+            let fb: u64 = fold_byte(bi.to_u8(), fold_ascii).to_u64()
+            classes[bi] = raw_classes[fb]
+        }
+        bi = bi + 1u64
+    }
+    if need_long_s {
+        classes[LONG_S_0.to_u64()] = unicode_class.to_u8()
+    }
+    if need_kelvin {
+        classes[KELVIN_0.to_u64()] = unicode_class.to_u8()
+    }
+
+    let has_prefix_pairs: bool = min_len >= 3u64
+    let prefix_pairs: buf<u8> = if has_prefix_pairs {
+        compile_prefix_pairs(patterns, fold_ascii)
+    } else {
+        std.buf.new<u8>()
+    }
+
+    Matcher {
+        transitions,
+        shift,
+        classes,
+        has_prefix_pairs,
+        prefix_pairs,
+        out_off,
+        out_len,
+        out_pat,
+        out_plen,
+        pattern_count: pat_count,
+        max_length,
+        fold_ascii,
+        root_has_outputs,
+    }
+}
+
+pub fn Matcher.pattern_count(m: Matcher) -> u64 { m.pattern_count }
+pub fn Matcher.is_empty(m: Matcher) -> bool { m.pattern_count == 0u64 }
+
+@inline
+@overflow(wrap)
+priv fn skip_prefix_pairs(pairs: [u8], text: [u8], from: u64) -> u64 {
+    if pairs.len < 65536u64 || text.len <= from || text.len - from < 3u64 {
+        return from
+    }
+    let pos: u64 = from + 1u64
+    let n: u64 = text.len
+    while n - pos >= 8u64 {
+        let w: u64 = std.bytes.load_u64_le(text, pos)
+        let p0: u64 = w & 0xFFFFu64
+        let p1: u64 = (w >> 16u64) & 0xFFFFu64
+        let p2: u64 = (w >> 32u64) & 0xFFFFu64
+        let p3: u64 = (w >> 48u64) & 0xFFFFu64
+        if (pairs[p0] | pairs[p1] | pairs[p2] | pairs[p3]) != 0u8 {
+            break
+        }
+        pos = pos + 8u64
+    }
+    while n - pos >= 2u64 {
+        let p: u64 = text[pos].to_u64() | (text[pos + 1u64].to_u64() << 8u64)
+        if pairs[p] != 0u8 {
+            break
+        }
+        pos = pos + 2u64
+    }
+    pos - 1u64
+}
+
+@inline
+@overflow(wrap)
+priv fn is_prefix_pairs_dense(pairs: [u8], text: [u8], from: u64, to: u64) -> bool {
+    if pairs.len < 65536u64 || to <= from || to - from < 64u64 {
+        return true
+    }
+    let hits: u64 = 0u64
+    let off: u64 = 0u64
+    while off < 64u64 {
+        let idx: u64 = from + off
+        let p: u64 = text[idx].to_u64() | (text[idx + 1u64].to_u64() << 8u64)
+        hits = hits + pairs[p].to_u64()
+        off = off + 4u64
+    }
+    hits >= 4u64
+}
+
+@inline
+priv fn is_unicode_fold_at(text: [u8], pos: u64) -> bool {
+    let b: u8 = text[pos]
+    if b == LONG_S_0 {
+        return pos + 1u64 < text.len && text[pos + 1u64] == LONG_S_1
+    }
+    if b == KELVIN_0 {
+        return pos + 2u64 < text.len && text[pos + 1u64] == KELVIN_1 && text[pos + 2u64] == KELVIN_2
+    }
+    false
+}
+
+/// Scans 4 contiguous sub-ranges of `text[start..end]` in lockstep to overlap
+/// 4 independent DFA transition load chains. Buffers hits per lane and emits
+/// them in exact end-offset order. Returns `(next_i, next_state, stopped, ok)`;
+/// if `ok == false`, nothing was emitted and the caller falls back to single-lane.
+@overflow(wrap)
+priv fn visit_dense4(
+    m: Matcher,
+    transitions: [u32],
+    out_off: [u32],
+    out_len: [u32],
+    out_pat: [u32],
+    out_plen: [u32],
+    text: [u8],
+    start: u64,
+    end: u64,
+    state_in: u32,
+    on_match: |u64, u64, u64| -> bool from { on_match },
+) -> (u64, u32, bool, bool) {
+    let lane_len: u64 = (end - start) / 4u64
+    let p0: u64 = start
+    let p1: u64 = p0 + lane_len
+    let p2: u64 = p1 + lane_len
+    let p3: u64 = p2 + lane_len
+
+    let max_len: u64 = m.max_length
+    let w1: u64 = p1 - max_len
+    let w2: u64 = p2 - max_len
+    let w3: u64 = p3 - max_len
+    if m.fold_ascii && (text[w1] | text[w2] | text[w3]) >= 128u8 {
+        return (start, state_in, false, false)
+    }
+
+    let s1: u32 = 0u32
+    let s2: u32 = 0u32
+    let s3: u32 = 0u32
+    let wt1: [u8] = text[w1..p1]
+    let wt2: [u8] = text[w2..p2]
+    let wt3: [u8] = text[w3..p3]
+    if wt1.len == max_len && wt2.len == max_len && wt3.len == max_len {
+        let wk: u64 = 0u64
+        while wk < max_len {
+            let r1: u32 = transitions[(s1 + m.classes[wt1[wk].to_u64()].to_u32()).to_u64()]
+            let r2: u32 = transitions[(s2 + m.classes[wt2[wk].to_u64()].to_u32()).to_u64()]
+            let r3: u32 = transitions[(s3 + m.classes[wt3[wk].to_u64()].to_u32()).to_u64()]
+            if ((r1 | r2 | r3) & UNICODE_BIT) != 0u32 {
+                if (r1 & UNICODE_BIT) != 0u32 {
+                    if is_unicode_fold_at(text, w1 + wk) {
+                        return (start, state_in, false, false)
+                    }
+                    r1 = 0u32
+                }
+                if (r2 & UNICODE_BIT) != 0u32 {
+                    if is_unicode_fold_at(text, w2 + wk) {
+                        return (start, state_in, false, false)
+                    }
+                    r2 = 0u32
+                }
+                if (r3 & UNICODE_BIT) != 0u32 {
+                    if is_unicode_fold_at(text, w3 + wk) {
+                        return (start, state_in, false, false)
+                    }
+                    r3 = 0u32
+                }
+            }
+            s1 = r1 & STATE_MASK
+            s2 = r2 & STATE_MASK
+            s3 = r3 & STATE_MASK
+            wk = wk + 1u64
+        }
+    }
+
+    let s0: u32 = state_in
+    let t0: [u8] = text[p0..p1]
+    let t1: [u8] = text[p1..p2]
+    let t2: [u8] = text[p2..p3]
+    let t3: [u8] = text[p3..p3 + lane_len]
+    let zero_hit = LaneHit { rel_end: 0u32, state: 0u32 }
+    let h0: [LaneHit; 128] = [zero_hit; 128]
+    let h1: [LaneHit; 128] = [zero_hit; 128]
+    let h2: [LaneHit; 128] = [zero_hit; 128]
+    let h3: [LaneHit; 128] = [zero_hit; 128]
+    let n0: u64 = 0u64
+    let n1: u64 = 0u64
+    let n2: u64 = 0u64
+    let n3: u64 = 0u64
+
+    if t0.len == lane_len && t1.len == lane_len && t2.len == lane_len && t3.len == lane_len {
+        let k: u64 = 0u64
+        while k < lane_len {
+            let r0: u32 = transitions[(s0 + m.classes[t0[k].to_u64()].to_u32()).to_u64()]
+            let r1: u32 = transitions[(s1 + m.classes[t1[k].to_u64()].to_u32()).to_u64()]
+            let r2: u32 = transitions[(s2 + m.classes[t2[k].to_u64()].to_u32()).to_u64()]
+            let r3: u32 = transitions[(s3 + m.classes[t3[k].to_u64()].to_u32()).to_u64()]
+            let any_special: u32 = r0 | r1 | r2 | r3
+            if (any_special & SPECIAL_BIT) != 0u32 {
+                if (any_special & UNICODE_BIT) != 0u32 {
+                    if (r0 & UNICODE_BIT) != 0u32 {
+                        if is_unicode_fold_at(text, p0 + k) {
+                            return (start, state_in, false, false)
+                        }
+                        r0 = 0u32
+                    }
+                    if (r1 & UNICODE_BIT) != 0u32 {
+                        if is_unicode_fold_at(text, p1 + k) {
+                            return (start, state_in, false, false)
+                        }
+                        r1 = 0u32
+                    }
+                    if (r2 & UNICODE_BIT) != 0u32 {
+                        if is_unicode_fold_at(text, p2 + k) {
+                            return (start, state_in, false, false)
+                        }
+                        r2 = 0u32
+                    }
+                    if (r3 & UNICODE_BIT) != 0u32 {
+                        if is_unicode_fold_at(text, p3 + k) {
+                            return (start, state_in, false, false)
+                        }
+                        r3 = 0u32
+                    }
+                }
+                if (r0 & SPECIAL_BIT) != 0u32 {
+                    r0 = r0 & STATE_MASK
+                    if n0 == 128u64 { return (start, state_in, false, false) }
+                    h0[n0] = LaneHit { rel_end: (k + 1u64).to_u32(), state: r0 }
+                    n0 = n0 + 1u64
+                }
+                if (r1 & SPECIAL_BIT) != 0u32 {
+                    r1 = r1 & STATE_MASK
+                    if n1 == 128u64 { return (start, state_in, false, false) }
+                    h1[n1] = LaneHit { rel_end: (k + 1u64).to_u32(), state: r1 }
+                    n1 = n1 + 1u64
+                }
+                if (r2 & SPECIAL_BIT) != 0u32 {
+                    r2 = r2 & STATE_MASK
+                    if n2 == 128u64 { return (start, state_in, false, false) }
+                    h2[n2] = LaneHit { rel_end: (k + 1u64).to_u32(), state: r2 }
+                    n2 = n2 + 1u64
+                }
+                if (r3 & SPECIAL_BIT) != 0u32 {
+                    r3 = r3 & STATE_MASK
+                    if n3 == 128u64 { return (start, state_in, false, false) }
+                    h3[n3] = LaneHit { rel_end: (k + 1u64).to_u32(), state: r3 }
+                    n3 = n3 + 1u64
+                }
+            }
+            s0 = r0
+            s1 = r1
+            s2 = r2
+            s3 = r3
+            k = k + 1u64
+        }
+    }
+
+    let next_pos: u64 = p3 + lane_len
+    if (n0 | n1 | n2 | n3) != 0u64 {
+        let shift: u32 = m.shift
+        let idx0: u64 = 0u64
+        while idx0 < n0 {
+            let h = h0[idx0]
+            let pos: u64 = p0 + h.rel_end.to_u64()
+            let sid: u64 = (h.state >> shift).to_u64()
+            let off: u64 = out_off[sid].to_u64()
+            let end_o: u64 = off + out_len[sid].to_u64()
+            let oi: u64 = off
+            while oi < end_o {
+                let pid: u64 = out_pat[oi].to_u64()
+                let plen: u64 = out_plen[oi].to_u64()
+                if !on_match(pid, pos - plen, pos) {
+                    return (next_pos, s3, true, true)
+                }
+                oi = oi + 1u64
+            }
+            idx0 = idx0 + 1u64
+        }
+        let idx1: u64 = 0u64
+        while idx1 < n1 {
+            let h = h1[idx1]
+            let pos: u64 = p1 + h.rel_end.to_u64()
+            let sid: u64 = (h.state >> shift).to_u64()
+            let off: u64 = out_off[sid].to_u64()
+            let end_o: u64 = off + out_len[sid].to_u64()
+            let oi: u64 = off
+            while oi < end_o {
+                let pid: u64 = out_pat[oi].to_u64()
+                let plen: u64 = out_plen[oi].to_u64()
+                if !on_match(pid, pos - plen, pos) {
+                    return (next_pos, s3, true, true)
+                }
+                oi = oi + 1u64
+            }
+            idx1 = idx1 + 1u64
+        }
+        let idx2: u64 = 0u64
+        while idx2 < n2 {
+            let h = h2[idx2]
+            let pos: u64 = p2 + h.rel_end.to_u64()
+            let sid: u64 = (h.state >> shift).to_u64()
+            let off: u64 = out_off[sid].to_u64()
+            let end_o: u64 = off + out_len[sid].to_u64()
+            let oi: u64 = off
+            while oi < end_o {
+                let pid: u64 = out_pat[oi].to_u64()
+                let plen: u64 = out_plen[oi].to_u64()
+                if !on_match(pid, pos - plen, pos) {
+                    return (next_pos, s3, true, true)
+                }
+                oi = oi + 1u64
+            }
+            idx2 = idx2 + 1u64
+        }
+        let idx3: u64 = 0u64
+        while idx3 < n3 {
+            let h = h3[idx3]
+            let pos: u64 = p3 + h.rel_end.to_u64()
+            let sid: u64 = (h.state >> shift).to_u64()
+            let off: u64 = out_off[sid].to_u64()
+            let end_o: u64 = off + out_len[sid].to_u64()
+            let oi: u64 = off
+            while oi < end_o {
+                let pid: u64 = out_pat[oi].to_u64()
+                let plen: u64 = out_plen[oi].to_u64()
+                if !on_match(pid, pos - plen, pos) {
+                    return (next_pos, s3, true, true)
+                }
+                oi = oi + 1u64
+            }
+            idx3 = idx3 + 1u64
+        }
+    }
+    (next_pos, s3, false, true)
+}
+
+/// Cold path: tracks exact source byte offsets while an active DFA prefix may
+/// contain multi-byte simple-folded runes (`ſ`, `K`), returning to byte mode
+/// once all subsequent starts are single-byte ASCII again.
+@cold
+@overflow(wrap)
+priv fn visit_unicode(
+    m: Matcher,
+    transitions: [u32],
+    out_off: [u32],
+    out_len: [u32],
+    out_pat: [u32],
+    out_plen: [u32],
+    text: [u8],
+    offset: u64,
+    state_in: u32,
+    mut large_starts: buf<u64>,
+    on_match: |u64, u64, u64| -> bool from { on_match },
+) -> (u64, u32, bool) {
+    let use_large: bool = m.max_length > 128u64
+    let local_starts: [u64; 128] = [0u64; 128]
+    if use_large && large_starts.len() < m.max_length {
+        large_starts = std.buf.filled<u64>(m.max_length, 0u64)
+    }
+    let ring_len: u64 = if use_large { large_starts.len() } else { 128u64 }
+
+    let shift: u32 = m.shift
+    let state: u32 = state_in
+    let last_fold_end: u64 = offset
+    let position: u64 = 0u64
+    let i: u64 = offset
+    let n: u64 = text.len
+
+    while i < n {
+        let start: u64 = i
+        let b: u8 = text[i]
+        if b < 128u8 {
+            i = i + 1u64
+        } else if b == LONG_S_0 && i + 1u64 < n && text[i + 1u64] == LONG_S_1 {
+            b = 115u8 // 's'
+            i = i + 2u64
+            last_fold_end = i
+        } else if b == KELVIN_0 && i + 2u64 < n && text[i + 1u64] == KELVIN_1 && text[i + 2u64] == KELVIN_2 {
+            b = 107u8 // 'k'
+            i = i + 3u64
+            last_fold_end = i
+        } else {
+            return (i + 1u64, 0u32, false)
+        }
+
+        let slot: u64 = position % ring_len
+        if use_large {
+            large_starts.set(slot, start)
+        } else {
+            local_starts[slot] = start
+        }
+        position = position + 1u64
+
+        let cls: u32 = m.classes[b.to_u64()].to_u32()
+        state = transitions[(state + cls).to_u64()] & STATE_MASK
+        let sid: u64 = (state >> shift).to_u64()
+        let off: u64 = out_off[sid].to_u64()
+        let cnt: u64 = out_len[sid].to_u64()
+        let end_k: u64 = off + cnt
+        let k: u64 = off
+        while k < end_k {
+            let pid: u64 = out_pat[k].to_u64()
+            let plen: u64 = out_plen[k].to_u64()
+            let match_start: u64 = if plen == 0u64 {
+                i
+            } else if plen <= position {
+                let pslot: u64 = (position - plen) % ring_len
+                if use_large { large_starts.get(pslot) } else { local_starts[pslot] }
+            } else {
+                offset - (plen - position)
+            }
+            if !on_match(pid, match_start, i) {
+                return (n, 0u32, true)
+            }
+            k = k + 1u64
+        }
+
+        if state == 0u32 || i - last_fold_end >= m.max_length {
+            return (i, state, false)
+        }
+    }
+    (n, state, false)
+}
+
+@overflow(wrap)
+pub fn Matcher.visit(m: Matcher, text: [u8], on_match: |u64, u64, u64| -> bool from { on_match }) {
+    if m.pattern_count == 0u64 || text.len == 0u64 {
+        return
+    }
+    let transitions: [u32] = m.transitions.slice(0u64, m.transitions.len())
+    let out_off: [u32] = m.out_off.slice(0u64, m.out_off.len())
+    let out_len: [u32] = m.out_len.slice(0u64, m.out_len.len())
+    let out_pat: [u32] = m.out_pat.slice(0u64, m.out_pat.len())
+    let out_plen: [u32] = m.out_plen.slice(0u64, m.out_plen.len())
+    let pairs: [u8] = m.prefix_pairs.slice(0u64, m.prefix_pairs.len())
+    let shift: u32 = m.shift
+    let text_len: u64 = text.len
+
+    let state: u32 = 0u32
+    let large_starts: buf<u64> = std.buf.new<u64>()
+    let next_sample: u64 = 0u64
+    let sparse: bool = false
+    let i: u64 = 0u64
+
+    while i < text_len {
+        if i >= next_sample {
+            let rem: u64 = text_len - i
+            let step: u64 = if rem < 4096u64 { rem } else { 4096u64 }
+            next_sample = i + step
+            sparse = m.has_prefix_pairs && !is_prefix_pairs_dense(pairs, text, i, next_sample)
+        }
+        let chunk_end: u64 = next_sample
+
+        if sparse {
+            if state == 0u32 {
+                i = skip_prefix_pairs(pairs, text, i)
+                if i >= text_len {
+                    break
+                }
+            }
+            let min_end: u64 = if text_len - i < 2u64 { text_len } else { i + 2u64 }
+            while i < text_len {
+                let cls: u32 = m.classes[text[i].to_u64()].to_u32()
+                let next: u32 = transitions[(state + cls).to_u64()]
+                if (next & SPECIAL_BIT) != 0u32 {
+                    if (next & UNICODE_BIT) != 0u32 {
+                        let prev_state: u32 = next & STATE_MASK
+                        if is_unicode_fold_at(text, i) {
+                            let res = visit_unicode(
+                                m, transitions, out_off, out_len, out_pat, out_plen,
+                                text, i, prev_state, mut large_starts, on_match,
+                            )
+                            if res.2 { return }
+                            i = res.0
+                            state = res.1
+                        } else {
+                            state = 0u32
+                            i = i + 1u64
+                        }
+                    } else {
+                        i = i + 1u64
+                        state = next & STATE_MASK
+                        let sid: u64 = (state >> shift).to_u64()
+                        let off: u64 = out_off[sid].to_u64()
+                        let end_k: u64 = off + out_len[sid].to_u64()
+                        let k: u64 = off
+                        while k < end_k {
+                            let pid: u64 = out_pat[k].to_u64()
+                            let plen: u64 = out_plen[k].to_u64()
+                            if !on_match(pid, i - plen, i) {
+                                return
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                    if state == 0u32 && i >= min_end {
+                        break
+                    }
+                } else {
+                    state = next
+                    i = i + 1u64
+                    if state == 0u32 && i >= min_end {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+
+        if m.max_length > 0u64 && !m.root_has_outputs && chunk_end - i >= 4u64 * (m.max_length + 64u64) {
+            let d4 = visit_dense4(
+                m, transitions, out_off, out_len, out_pat, out_plen,
+                text, i, chunk_end, state, on_match,
+            )
+            if d4.3 {
+                if d4.2 { return }
+                i = d4.0
+                state = d4.1
+            }
+        }
+
+        let chunk: [u8] = text[0u64..chunk_end]
+        while i < chunk.len {
+            let cls: u32 = m.classes[chunk[i].to_u64()].to_u32()
+            let next: u32 = transitions[(state + cls).to_u64()]
+            if (next & SPECIAL_BIT) != 0u32 {
+                if (next & UNICODE_BIT) != 0u32 {
+                    let prev_state: u32 = next & STATE_MASK
+                    if is_unicode_fold_at(text, i) {
+                        let res = visit_unicode(
+                            m, transitions, out_off, out_len, out_pat, out_plen,
+                            text, i, prev_state, mut large_starts, on_match,
+                        )
+                        if res.2 { return }
+                        i = res.0
+                        state = res.1
+                    } else {
+                        state = 0u32
+                        i = i + 1u64
+                    }
+                } else {
+                    i = i + 1u64
+                    state = next & STATE_MASK
+                    let sid: u64 = (state >> shift).to_u64()
+                    let off: u64 = out_off[sid].to_u64()
+                    let end_k: u64 = off + out_len[sid].to_u64()
+                    let k: u64 = off
+                    while k < end_k {
+                        let pid: u64 = out_pat[k].to_u64()
+                        let plen: u64 = out_plen[k].to_u64()
+                        if !on_match(pid, i - plen, i) {
+                            return
+                        }
+                        k = k + 1u64
+                    }
+                }
+            } else {
+                state = next
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+pub fn Matcher.contains_any(m: Matcher, text: [u8]) -> bool {
+    let found: bool = false
+    m.visit(text, |_, _, _| {
+        found = true
+        false
+    })
+    found
+}
+
+pub fn Matcher.find_all_into(m: Matcher, text: [u8], mut out: Vec<Match>) {
+    m.visit(text, |pattern_id, start, end| {
+        out.push(Match { pattern_id, start, end })
+        true
+    })
+}

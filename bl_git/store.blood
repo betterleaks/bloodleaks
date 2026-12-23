@@ -1,0 +1,3192 @@
+namespace bl_git
+
+priv const SMALL_PACK_MEM_MAX_BYTES: u64 = 25_165_824u64      // 24 MiB
+priv const SMALL_PACK_MEM_TOTAL_MAX: u64 = 33_554_432u64      // 32 MiB
+priv const LARGE_PACK_THRESHOLD_BYTES: u64 = 536_870_912u64   // 512 MiB
+priv const PACK_WINDOW_BYTES: u64 = 16_384u64                 // 16 KiB
+priv const PACK_WINDOW_SHIFT: u64 = 14u64
+priv const PACK_WINDOW_BUDGET: u64 = 33_554_432u64            // 32 MiB
+priv const PACK_LARGE_WINDOW_BYTES: u64 = 8_192u64            // 8 KiB
+priv const PACK_LARGE_WINDOW_SHIFT: u64 = 13u64
+priv const PACK_LARGE_WINDOW_BUDGET: u64 = 67_108_864u64      // 64 MiB
+priv const PACK_WINDOW_SHARDS: u64 = 16u64
+priv const PACK_WINDOW_BYPASS_BYTES: u64 = 65_536u64          // 64 KiB
+priv const MAX_PACK_IDX_BYTES: u64 = 536_870_912u64           // 512 MiB
+
+priv const CACHE_SHARDS: u64 = 16u64
+priv const CACHE_SMALL_BUDGET_BYTES: u64 = 25_165_824u64      // 24 MiB
+priv const CACHE_MEDIUM_BUDGET_BYTES: u64 = 67_108_864u64     // 64 MiB
+priv const CACHE_LARGE_BUDGET_BYTES: u64 = 134_217_728u64     // 128 MiB
+priv const MAX_CACHED_OBJECT_BYTES: u64 = 8_388_608u64        // 8 MiB
+priv const MAX_CACHED_TREE_BYTES: u64 = 524_288u64            // 512 KiB
+priv const CACHE_ENTRY_OVERHEAD: u64 = 160u64
+
+priv const MAX_DELTA_CHAIN: u64 = 10_000u64
+priv const MAX_TAG_NESTING: u64 = 32u64
+priv const BLOB_SNIFF_MIN_BYTES: u64 = 65_536u64              // 64 KiB
+priv const DELTA_SNIFF_MIN_BYTES: u64 = 1_048_576u64          // 1 MiB
+priv const LOOSE_SNIFF_THRESHOLD_BYTES: u64 = 16_384u64       // 16 KiB
+priv const SCRATCH_MAX_RETAIN_BYTES: u64 = 1_048_576u64       // 1 MiB
+priv const ARCHIVE_PROBE_MIN_BYTES: u64 = 512u64
+
+// ---------------------------------------------------------------------------
+// Archive Magic & Path Detection (matches sources/filesystem/archive_probe.go)
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_zlib_magic(first: u8, second: u8) -> bool {
+    if (first & 0x0fu8) != 8u8 || first > 0x78u8 || (second & 0x20u8) != 0u8 {
+        return false
+    }
+    let word = (first.to_u64() << 8u64) | second.to_u64()
+    (word % 31u64) == 0u64
+}
+
+priv fn could_be_tar_block(h: [u8]) -> bool {
+    if h.len < ARCHIVE_PROBE_MIN_BYTES {
+        return false
+    }
+    let start: u64 = 148u64
+    let end: u64 = 156u64
+    while start < end && (h[start] == 32u8 || h[start] == 0u8) {
+        start += 1u64
+    }
+    while end > start && (h[end - 1u64] == 32u8 || h[end - 1u64] == 0u8) {
+        end -= 1u64
+    }
+    let want: i64 = 0i64
+    for i in start..end {
+        let c = h[i]
+        if c == 0u8 {
+            break
+        }
+        if c < 48u8 || c > 55u8 { // '0'..'7'
+            return false
+        }
+        want = (want << 3i64) | (c - 48u8).to_i64()
+    }
+    let unsigned_sum: i64 = 0i64
+    let signed_sum: i64 = 0i64
+    let non_zero = false
+    for i in 0u64..ARCHIVE_PROBE_MIN_BYTES {
+        let raw_c = h[i]
+        if raw_c != 0u8 {
+            non_zero = true
+        }
+        let c = if i >= 148u64 && i < 156u64 { 32u8 } else { raw_c }
+        unsigned_sum += c.to_i64()
+        let sc: i64 = if c >= 128u8 { c.to_i64() - 256i64 } else { c.to_i64() }
+        signed_sum += sc
+    }
+    non_zero && (want == unsigned_sum || want == signed_sum)
+}
+
+/// Reports whether the leading bytes (`<= 512`) match any built-in compression or archive magic.
+pub fn maybe_archive_magic(head: [u8]) -> bool {
+    if head.len < 2u64 {
+        return false
+    }
+    let b0 = head[0]
+    let b1 = head[1]
+    // Gzip: 1f 8b
+    if b0 == 0x1fu8 && b1 == 0x8bu8 {
+        return true
+    }
+    // Zstd: 28 b5 2f fd
+    if head.len >= 4u64 && b0 == 0x28u8 && b1 == 0xb5u8 && head[2] == 0x2fu8 && head[3] == 0xfdu8 {
+        return true
+    }
+    // Bz2: "BZh"
+    if head.len >= 3u64 && b0 == 66u8 && b1 == 90u8 && head[2] == 104u8 {
+        return true
+    }
+    // XZ: fd 37 7a 58 5a 00
+    if head.len >= 6u64
+        && b0 == 0xfdu8
+        && b1 == 0x37u8
+        && head[2] == 0x7au8
+        && head[3] == 0x58u8
+        && head[4] == 0x5au8
+        && head[5] == 0x00u8
+    {
+        return true
+    }
+    // LZ4: 04 22 4d 18
+    if head.len >= 4u64 && b0 == 0x04u8 && b1 == 0x22u8 && head[2] == 0x4du8 && head[3] == 0x18u8 {
+        return true
+    }
+    // Lzip: "LZIP"
+    if head.len >= 4u64 && b0 == 76u8 && b1 == 90u8 && head[2] == 73u8 && head[3] == 80u8 {
+        return true
+    }
+    // MinLZ / Snappy framing: ff 06 00 00
+    if head.len >= 4u64 && b0 == 0xffu8 && b1 == 0x06u8 && head[2] == 0x00u8 && head[3] == 0x00u8 {
+        return true
+    }
+    // ZIP: PK\x03\x04 or PK\x05\x06
+    if head.len >= 4u64
+        && b0 == 80u8
+        && b1 == 75u8
+        && ((head[2] == 3u8 && head[3] == 4u8) || (head[2] == 5u8 && head[3] == 6u8))
+    {
+        return true
+    }
+    // RAR: Rar!\x1a\x07
+    if head.len >= 6u64
+        && b0 == 82u8
+        && b1 == 97u8
+        && head[2] == 114u8
+        && head[3] == 33u8
+        && head[4] == 0x1au8
+        && head[5] == 0x07u8
+    {
+        return true
+    }
+    // 7z: 7z\xbc\xaf\x27\x1c
+    if head.len >= 6u64
+        && b0 == 55u8
+        && b1 == 122u8
+        && head[2] == 0xbcu8
+        && head[3] == 0xafu8
+        && head[4] == 0x27u8
+        && head[5] == 0x1cu8
+    {
+        return true
+    }
+    // Tar: 512-byte header with valid octal checksum
+    if could_be_tar_block(head) {
+        return true
+    }
+    // RFC 1950 non-FDICT zlib header
+    is_valid_zlib_magic(b0, b1)
+}
+
+priv fn ascii_eq_fold_bytes(a: [u8], lit: [u8]) -> bool {
+    if a.len != lit.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if std.text.ascii_lower(a[i]) != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_archive_ext_bytes(ext: [u8]) -> bool {
+    if ext.len == 3u64 {
+        ascii_eq_fold_bytes(ext, b".gz")
+            || ascii_eq_fold_bytes(ext, b".xz")
+            || ascii_eq_fold_bytes(ext, b".lz")
+            || ascii_eq_fold_bytes(ext, b".mz")
+            || ascii_eq_fold_bytes(ext, b".sz")
+            || ascii_eq_fold_bytes(ext, b".s2")
+            || ascii_eq_fold_bytes(ext, b".br")
+            || ascii_eq_fold_bytes(ext, b".zz")
+            || ascii_eq_fold_bytes(ext, b".7z")
+    } else if ext.len == 4u64 {
+        ascii_eq_fold_bytes(ext, b".tgz")
+            || ascii_eq_fold_bytes(ext, b".zip")
+            || ascii_eq_fold_bytes(ext, b".tar")
+            || ascii_eq_fold_bytes(ext, b".rar")
+            || ascii_eq_fold_bytes(ext, b".bz2")
+            || ascii_eq_fold_bytes(ext, b".lz4")
+            || ascii_eq_fold_bytes(ext, b".zst")
+    } else {
+        false
+    }
+}
+
+/// Reports whether `path` has a built-in archive/compressed file extension (including `.tar.*`).
+pub fn maybe_archive_path(path: str) -> bool {
+    let b: [u8] = path
+    let end = b.len
+    while end > 0u64 && (b[end - 1u64] == 47u8 || b[end - 1u64] == 92u8) {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return false
+    }
+    let start = end
+    while start > 0u64 && b[start - 1u64] != 47u8 && b[start - 1u64] != 92u8 {
+        start -= 1u64
+    }
+    let base = b[start..end]
+    let .Some(last_dot) = std.bytes.rfind_byte(base, 46u8) else {
+        return false
+    }
+    if is_archive_ext_bytes(base[last_dot..base.len]) {
+        return true
+    }
+    let pos: u64 = 0u64
+    while pos < last_dot {
+        let dot = std.bytes.find_byte(base, pos, last_dot, 46u8)
+        if dot >= last_dot {
+            return false
+        }
+        let seg_start = dot + 1u64
+        let next_dot = std.bytes.find_byte(base, seg_start, last_dot, 46u8)
+        let seg_end = if next_dot < last_dot { next_dot } else { last_dot }
+        if ascii_eq_fold_bytes(base[seg_start..seg_end], b"tar") {
+            return true
+        }
+        pos = seg_start
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Public Blob Outcome & Worker Scratch Types
+// ---------------------------------------------------------------------------
+
+/// Result of reading a blob for scanning, including early binary-skip and size-limit outcomes.
+pub enum BlobReadResult {
+    Bytes { data: Vec<u8> },
+    SkippedBinary,
+    TooLarge { size: u64 },
+}
+
+/// Zero-copy blob read outcome holding either an owned `Vec<u8>` or a shared cache handle.
+pub linear enum BlobRef {
+    Owned { data: Vec<u8> },
+    Cached { data: std.sync.Shared<Vec<u8>> },
+    SkippedBinary,
+    TooLarge { size: u64 },
+}
+
+pub fn BlobRef.release(move b: BlobRef) {
+    match move b {
+        .Cached { data } => std.sync.Shared.release(move data),
+        .Owned { .. } | .SkippedBinary | .TooLarge { .. } => {},
+    }
+}
+
+priv struct DeltaLink {
+    id: bl_git_core.Hash,
+    pack_idx: u64,
+    data_offset: u64,
+    record_end: u64,
+    size: u64,
+}
+
+/// Reusable per-worker scratch buffers for inflation and delta chain reconstruction.
+pub struct StoreScratch {
+    pub inflate_scratch: std.compress.deflate.InflateScratch,
+    pub comp_buf: std.bytes.Bytes,
+    pub inflate_buf: Vec<u8>,
+    pub delta_chain: bl_git_core.DeltaChain,
+    pub prefix_buf: Vec<u8>,
+    pub delta_buf: Vec<u8>,
+    priv chain_buf: Vec<DeltaLink>,
+}
+
+pub fn StoreScratch.new() -> StoreScratch {
+    StoreScratch {
+        inflate_scratch: std.compress.deflate.InflateScratch.new(),
+        comp_buf: std.bytes.Bytes.with_capacity(65_536u64),
+        inflate_buf: Vec.with_capacity_u8(65_536u64),
+        delta_chain: bl_git_core.DeltaChain.new(0u64),
+        prefix_buf: Vec.with_capacity_u8(bl_git_core.BINARY_SNIFF_BYTES),
+        delta_buf: Vec.with_capacity_u8(16_384u64),
+        chain_buf: Vec.with_capacity(32u64),
+    }
+}
+
+priv fn trim_scratch_if_huge(mut s: StoreScratch) {
+    if s.comp_buf.cap() > SCRATCH_MAX_RETAIN_BYTES {
+        s.comp_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    }
+    if s.inflate_buf.cap() > SCRATCH_MAX_RETAIN_BYTES {
+        s.inflate_buf = Vec.with_capacity_u8(65_536u64)
+    }
+    if s.delta_buf.cap() > SCRATCH_MAX_RETAIN_BYTES {
+        s.delta_buf = Vec.with_capacity_u8(16_384u64)
+    }
+    bl_git_core.DeltaChain.trim_if_large(mut s.delta_chain, SCRATCH_MAX_RETAIN_BYTES)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded 16-Shard CLOCK PackWindows Cache
+// ---------------------------------------------------------------------------
+
+priv linear struct WindowSlot {
+    block_idx: u64,
+    accessed: bool,
+    data: std.sync.Shared<Vec<u8>>,
+}
+
+priv linear struct WindowShard {
+    index: Map<u64, u64>,
+    slots: Vec<WindowSlot>,
+    max_slots: u64,
+    hand: u64,
+}
+
+priv fn drop_window_shard(move sh: WindowShard) {
+    let WindowShard { index: _, slots, max_slots: _, hand: _ } = move sh
+    slots.drain_with({ move slot =>
+        let WindowSlot { block_idx: _, accessed: _, data } = move slot
+        std.sync.Shared.release(move data)
+    })
+}
+
+priv fn make_window_shards(total_slots: u64) -> Vec<std.sync.Shared<std.sync.Mutex<WindowShard>>> {
+    let per_shard = if total_slots / PACK_WINDOW_SHARDS >= 2u64 {
+        total_slots / PACK_WINDOW_SHARDS
+    } else {
+        2u64
+    }
+    let shards: Vec<std.sync.Shared<std.sync.Mutex<WindowShard>>> =
+        Vec.with_capacity(PACK_WINDOW_SHARDS)
+    for _ in 0u64..PACK_WINDOW_SHARDS {
+        let sh = WindowShard {
+            index: Map.new<u64, u64>(),
+            slots: Vec.with_capacity<WindowSlot>(per_shard),
+            max_slots: per_shard,
+            hand: 0u64,
+        }
+        shards.push(std.sync.Shared.new_mutex(move sh))
+    }
+    shards
+}
+
+priv fn window_shard_get(
+    shard_lock: std.sync.Shared<std.sync.Mutex<WindowShard>>,
+    block_idx: u64,
+) -> Option<std.sync.Shared<Vec<u8>>> {
+    std.sync.Shared.with_mutex(shard_lock, { mut sh =>
+        match sh.index.lookup(block_idx) {
+            .Some(pos) => {
+                sh.slots[pos].accessed = true
+                .Some(std.sync.Shared.share(sh.slots[pos].data))
+            },
+            .None => .None,
+        }
+    })
+}
+
+priv fn window_shard_put(
+    shard_lock: std.sync.Shared<std.sync.Mutex<WindowShard>>,
+    block_idx: u64,
+    move data: std.sync.Shared<Vec<u8>>,
+) {
+    std.sync.Shared.with_mutex(shard_lock, { mut sh =>
+        if sh.index.contains(block_idx) {
+            std.sync.Shared.release(move data)
+            return
+        }
+        if sh.slots.len() >= sh.max_slots && !sh.slots.is_empty() {
+            let n = sh.slots.len()
+            let victim: u64 = for _ in 0u64..(n * 2u64) {
+                if sh.hand >= n {
+                    sh.hand = 0u64
+                }
+                let k = sh.hand
+                sh.hand += 1u64
+                if sh.slots[k].accessed {
+                    sh.slots[k].accessed = false
+                } else {
+                    break k
+                }
+            } else {
+                if sh.hand < n { sh.hand } else { 0u64 }
+            }
+            let evicted_res: Result<WindowSlot, std.NotFound> = try sh.slots.swap_remove(victim)
+            match move evicted_res {
+                .Ok(evicted) => {
+                    let WindowSlot { block_idx: ev_idx, accessed: _, data: ev_data } = move evicted
+                    let _ = sh.index.remove(ev_idx)
+                    if victim < sh.slots.len() {
+                        let moved_idx = sh.slots[victim].block_idx
+                        sh.index.insert(moved_idx, victim)
+                    }
+                    std.sync.Shared.release(move ev_data)
+                },
+                .Err(_) => {},
+            }
+        }
+        let pos = sh.slots.len()
+        sh.slots.push(WindowSlot {
+            block_idx: block_idx,
+            accessed: true,
+            data: move data,
+        })
+        sh.index.insert(block_idx, pos)
+    })
+}
+
+priv fn acquire_pack_window(
+    fd: std.os.Fd,
+    pack_data_end: u64,
+    windows: Vec<std.sync.Shared<std.sync.Mutex<WindowShard>>>,
+    block_size: u64,
+    block_shift: u64,
+    block_idx: u64,
+) -> std.sync.Shared<Vec<u8>> needs { std.sys.Fs } fails { GitError } {
+    let shard_idx = block_idx & (PACK_WINDOW_SHARDS - 1u64)
+    if window_shard_get(windows[shard_idx], block_idx) is .Some(hit) {
+        return hit
+    }
+
+    let block_off = block_idx << block_shift
+    if block_off >= pack_data_end {
+        fail GitError { msg: "git pack window offset out of bounds" }
+    }
+    let rem = pack_data_end - block_off
+    let want = if rem < block_size { rem } else { block_size }
+    let tmp = std.bytes.Bytes.with_capacity(want)
+    read_exact_at_bytes(fd, block_off, want, mut tmp)?
+    let block = std.sync.Shared.new(tmp.into_vec())
+    window_shard_put(windows[shard_idx], block_idx, std.sync.Shared.share(block))
+    block
+}
+
+// ---------------------------------------------------------------------------
+// Bounded 16-Shard Priority-CLOCK Shared Object Cache
+// ---------------------------------------------------------------------------
+
+priv linear struct CacheEntry {
+    hash: bl_git_core.Hash,
+    obj_type: bl_git_core.ObjectType,
+    data: std.sync.Shared<Vec<u8>>,
+    cost: u64,
+    chance: u8,
+}
+
+priv linear struct CacheShard {
+    index: Map<bl_git_core.Hash, u64>,
+    slots: Vec<CacheEntry>,
+    bytes: u64,
+    max_bytes: u64,
+    max_item_bytes: u64,
+    hand: u64,
+}
+
+priv fn drop_cache_shard(move sh: CacheShard) {
+    let CacheShard { index: _, slots, bytes: _, max_bytes: _, max_item_bytes: _, hand: _ } = move sh
+    slots.drain_with({ move e =>
+        let CacheEntry { hash: _, obj_type: _, data, cost: _, chance: _ } = move e
+        std.sync.Shared.release(move data)
+    })
+}
+
+priv fn make_cache_shards(total_budget: u64) -> Vec<std.sync.Shared<std.sync.Mutex<CacheShard>>> {
+    let per_shard = total_budget / CACHE_SHARDS
+    let half_shard = per_shard / 2u64
+    let max_item = if half_shard < MAX_CACHED_OBJECT_BYTES {
+        half_shard
+    } else {
+        MAX_CACHED_OBJECT_BYTES
+    }
+    let shards: Vec<std.sync.Shared<std.sync.Mutex<CacheShard>>> = Vec.with_capacity(CACHE_SHARDS)
+    for _ in 0u64..CACHE_SHARDS {
+        let sh = CacheShard {
+            index: Map.new<bl_git_core.Hash, u64>(),
+            slots: Vec.with_capacity<CacheEntry>(256u64),
+            bytes: 0u64,
+            max_bytes: per_shard,
+            max_item_bytes: max_item,
+            hand: 0u64,
+        }
+        shards.push(std.sync.Shared.new_mutex(move sh))
+    }
+    shards
+}
+
+priv fn cache_shard_get(
+    shard: std.sync.Shared<std.sync.Mutex<CacheShard>>,
+    h: bl_git_core.Hash,
+) -> Option<(bl_git_core.ObjectType, std.sync.Shared<Vec<u8>>)> {
+    std.sync.Shared.with_mutex(shard, { mut sh =>
+        match sh.index.lookup(h) {
+            .Some(pos) => {
+                if sh.slots[pos].chance < 3u8 {
+                    sh.slots[pos].chance += 1u8
+                }
+                let t = sh.slots[pos].obj_type
+                let shared = std.sync.Shared.share(sh.slots[pos].data)
+                .Some((t, move shared))
+            },
+            .None => .None,
+        }
+    })
+}
+
+priv fn cache_get(
+    cache_shards: std.sync.Shared<Vec<std.sync.Shared<std.sync.Mutex<CacheShard>>>>,
+    h: bl_git_core.Hash,
+) -> Option<(bl_git_core.ObjectType, std.sync.Shared<Vec<u8>>)> {
+    let shard_idx = (h.bytes[0] & 15u8).to_u64()
+    std.sync.Shared.with(cache_shards, { shards =>
+        cache_shard_get(shards[shard_idx], h)
+    })
+}
+
+priv fn cache_shard_peek_header(
+    shard: std.sync.Shared<std.sync.Mutex<CacheShard>>,
+    h: bl_git_core.Hash,
+) -> Option<(bl_git_core.ObjectType, u64)> {
+    std.sync.Shared.with_mutex(shard, { mut sh =>
+        match sh.index.lookup(h) {
+            .Some(pos) => {
+                let t = sh.slots[pos].obj_type
+                let sz = std.sync.Shared.with(sh.slots[pos].data, { v => v.len() })
+                .Some((t, sz))
+            },
+            .None => .None,
+        }
+    })
+}
+
+priv fn cache_peek_header(
+    cache_shards: std.sync.Shared<Vec<std.sync.Shared<std.sync.Mutex<CacheShard>>>>,
+    h: bl_git_core.Hash,
+) -> Option<(bl_git_core.ObjectType, u64)> {
+    let shard_idx = (h.bytes[0] & 15u8).to_u64()
+    std.sync.Shared.with(cache_shards, { shards =>
+        cache_shard_peek_header(shards[shard_idx], h)
+    })
+}
+
+priv fn cache_shard_put(
+    shard: std.sync.Shared<std.sync.Mutex<CacheShard>>,
+    h: bl_git_core.Hash,
+    obj_type: bl_git_core.ObjectType,
+    move data: std.sync.Shared<Vec<u8>>,
+    size: u64,
+    cost: u64,
+    chance: u8,
+) {
+    std.sync.Shared.with_mutex(shard, { mut sh =>
+        if size > sh.max_item_bytes || cost > sh.max_bytes {
+            std.sync.Shared.release(move data)
+            return
+        }
+        if sh.index.contains(h) {
+            std.sync.Shared.release(move data)
+            return
+        }
+        while sh.bytes + cost > sh.max_bytes && !sh.slots.is_empty() {
+            let n = sh.slots.len()
+            let victim: u64 = for _ in 0u64..(n * 4u64) {
+                if sh.hand >= n {
+                    sh.hand = 0u64
+                }
+                let k = sh.hand
+                sh.hand += 1u64
+                if sh.slots[k].chance == 0u8 {
+                    break k
+                }
+                sh.slots[k].chance -= 1u8
+            } else {
+                if sh.hand < n { sh.hand } else { 0u64 }
+            }
+            let evicted_res: Result<CacheEntry, std.NotFound> = try sh.slots.swap_remove(victim)
+            match move evicted_res {
+                .Ok(evicted) => {
+                    let CacheEntry {
+                        hash: ev_hash,
+                        obj_type: _,
+                        data: ev_data,
+                        cost: ev_cost,
+                        chance: _,
+                    } = move evicted
+                    let _ = sh.index.remove(ev_hash)
+                    if victim < sh.slots.len() {
+                        let moved_h = sh.slots[victim].hash
+                        sh.index.insert(moved_h, victim)
+                    }
+                    sh.bytes -= ev_cost
+                    std.sync.Shared.release(move ev_data)
+                },
+                .Err(_) => break,
+            }
+        }
+        if sh.bytes + cost > sh.max_bytes {
+            std.sync.Shared.release(move data)
+            return
+        }
+        let pos = sh.slots.len()
+        sh.slots.push(CacheEntry {
+            hash: h,
+            obj_type: obj_type,
+            data: move data,
+            cost: cost,
+            chance: chance,
+        })
+        sh.index.insert(h, pos)
+        sh.bytes += cost
+    })
+}
+
+priv fn cache_put(
+    cache_shards: std.sync.Shared<Vec<std.sync.Shared<std.sync.Mutex<CacheShard>>>>,
+    h: bl_git_core.Hash,
+    obj_type: bl_git_core.ObjectType,
+    move data: std.sync.Shared<Vec<u8>>,
+    chance: u8,
+) {
+    let size = std.sync.Shared.with(data, { v => v.len() })
+    if obj_type == .Tree && size > MAX_CACHED_TREE_BYTES && chance < 2u8 {
+        std.sync.Shared.release(move data)
+        return
+    }
+    let cost = size + CACHE_ENTRY_OVERHEAD
+    let shard_idx = (h.bytes[0] & 15u8).to_u64()
+    let shard = std.sync.Shared.with(cache_shards, { shards =>
+        std.sync.Shared.share(shards[shard_idx])
+    })
+    cache_shard_put(shard, h, obj_type, move data, size, cost, chance)
+    std.sync.Shared.release_mutex_with(move shard, { move inner =>
+        drop_cache_shard(move inner)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Packfile Storage & Hybrid I/O (in-memory for small packs, PackWindows for large)
+// ---------------------------------------------------------------------------
+
+priv struct StoreMeta {
+    layout: RepoLayout,
+    max_blob_bytes: u64,
+    object_limit: u64,
+}
+
+priv struct PackMeta {
+    index: bl_git_core.PackIndex,
+    rev: bl_git_core.PackRevIndex,
+    pack_data_end: u64,
+    hash_len: u8,
+    in_memory: Option<Vec<u8>>,
+    file_idx: Option<u64>,
+    block_size: u64,
+    block_shift: u64,
+}
+
+/// Thread-safe, bounded-RSS Git packfile and loose object store.
+/// Small packs (`<= 24 MiB`, cumulative `<= 32 MiB`) are held in zero-lock shared memory;
+/// larger packs stream lock-free via `std.os.Fd` (`read_at`) and 16-shard CLOCK `PackWindows`.
+pub linear struct ObjectStore {
+    priv meta: std.sync.Shared<StoreMeta>,
+    priv packs: std.sync.Shared<Vec<PackMeta>>,
+    priv pack_fds: std.sync.Shared<Vec<std.os.Fd>>,
+    priv pack_windows: std.sync.Shared<Vec<Vec<std.sync.Shared<std.sync.Mutex<WindowShard>>>>>,
+    priv cache_shards: std.sync.Shared<Vec<std.sync.Shared<std.sync.Mutex<CacheShard>>>>,
+}
+
+priv struct PackCandidate {
+    base_path: str,
+    pack_hash: bl_git_core.Hash,
+}
+
+priv fn read_exact_at_bytes(
+    fd: std.os.Fd,
+    at: u64,
+    len: u64,
+    mut buf: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { GitError } {
+    let got: u64 = 0u64
+    while got < len {
+        let want = len - got
+        let res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, at + got, want, mut buf)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail GitError { msg: "unexpected EOF reading git packfile" }
+                }
+                got += n
+            },
+            .Err(err) => fail io_err_msg("failed to read git packfile", err),
+        }
+    }
+}
+
+priv fn close_fds_vec(move fds: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    fds.drain_with({ move f =>
+        std.sys.Fs.close_quiet(move f)
+    })
+}
+
+priv fn clone_git_config(cfg: bl_git_core.GitConfig) -> bl_git_core.GitConfig {
+    let remotes: Map<str, str> = Map.new()
+    for k in cfg.remotes.keys_view() {
+        if cfg.remotes.get_view(k) is .Some(v) {
+            remotes.insert(k.clone(), v.to_owned())
+        }
+    }
+    let promisor_remotes: Set<str> = Set.new()
+    for k in cfg.promisor_remotes.items_view() {
+        promisor_remotes.insert(k.clone())
+    }
+    let branch_remotes: Map<str, str> = Map.new()
+    for k in cfg.branch_remotes.keys_view() {
+        if cfg.branch_remotes.get_view(k) is .Some(v) {
+            branch_remotes.insert(k.clone(), v.to_owned())
+        }
+    }
+    let instead_of: Vec<(str, str)> = Vec.with_capacity(cfg.instead_of.len())
+    for i in 0u64..cfg.instead_of.len() {
+        instead_of.push((cfg.instead_of[i].0.clone(), cfg.instead_of[i].1.clone()))
+    }
+    let unknown_extensions: Vec<str> = Vec.with_capacity(cfg.unknown_extensions.len())
+    for i in 0u64..cfg.unknown_extensions.len() {
+        unknown_extensions.push(cfg.unknown_extensions[i].clone())
+    }
+    bl_git_core.GitConfig {
+        format_version: cfg.format_version,
+        object_format: cfg.object_format.clone(),
+        ref_storage: cfg.ref_storage.clone(),
+        worktree_config: cfg.worktree_config,
+        partial_clone: cfg.partial_clone,
+        remotes: move remotes,
+        promisor_remotes: move promisor_remotes,
+        branch_remotes: move branch_remotes,
+        instead_of: move instead_of,
+        unknown_extensions: move unknown_extensions,
+        v1_only_extension_seen: cfg.v1_only_extension_seen,
+    }
+}
+
+priv fn clone_repo_layout(layout: RepoLayout) -> RepoLayout {
+    let obj_dirs: Vec<str> = Vec.with_capacity(layout.object_dirs.len())
+    for d in layout.object_dirs {
+        obj_dirs.push(d.clone())
+    }
+    let shallow: Set<bl_git_core.Hash> = Set.new()
+    for h in layout.shallow.items_view() {
+        shallow.insert(h)
+    }
+    RepoLayout {
+        root: layout.root.clone(),
+        git_dir: layout.git_dir.clone(),
+        common_dir: layout.common_dir.clone(),
+        object_dirs: move obj_dirs,
+        hash_len: layout.hash_len,
+        sha256: layout.sha256,
+        config: clone_git_config(layout.config),
+        shallow: move shallow,
+        is_shallow: layout.is_shallow,
+        partial_clone: layout.partial_clone,
+        head_branch: layout.head_branch.clone(),
+        remote_info: bl_git_core.RemoteInfo {
+            url: layout.remote_info.url.clone(),
+            platform: layout.remote_info.platform.clone(),
+        },
+        ref_storage: layout.ref_storage.clone(),
+    }
+}
+
+/// Opens all packfiles in `layout.object_dirs` with hybrid in-memory/PackWindows I/O
+/// and initializes the 16-shard bounded object cache.
+pub fn ObjectStore.open(
+    layout: RepoLayout,
+    max_blob_bytes: u64,
+) -> ObjectStore needs { std.sys.Fs } fails { GitError } {
+    open_store_with_mem_cap(
+        layout,
+        max_blob_bytes,
+        SMALL_PACK_MEM_MAX_BYTES,
+        SMALL_PACK_MEM_TOTAL_MAX,
+    )?
+}
+
+priv fn open_store_with_mem_cap(
+    layout: RepoLayout,
+    max_blob_bytes: u64,
+    small_pack_max: u64,
+    small_pack_total_max: u64,
+) -> ObjectStore needs { std.sys.Fs } fails { GitError } {
+    let hash_len = layout.hash_len
+    let expected_hex = hash_len.to_u64() * 2u64
+    let candidates: Vec<PackCandidate> = Vec.new()
+
+    for obj_dir in layout.object_dirs {
+        let pack_dir = std.path.join(obj_dir, "pack")
+        let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(pack_dir)
+        let entries = match move list_res {
+            .Ok(es) => move es,
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.NotFound || err.kind is std.sys.IoKind.NotDir {
+                    continue
+                }
+                fail io_err_msg("failed to list pack directory", err)
+            },
+        }
+        for e in move entries {
+            let name = e.name
+            if !name.starts_with("pack-") || !name.ends_with(".idx") {
+                continue
+            }
+            if name.len() != 5u64 + expected_hex + 4u64 {
+                fail GitError { msg: "invalid pack filename: $name" }
+            }
+            let nb: [u8] = name
+            let hex_str = std.text.from_utf8_lossy(nb[5u64..5u64 + expected_hex])
+            if !is_hex_str_len(hex_str, expected_hex) {
+                fail GitError { msg: "invalid pack filename: $name" }
+            }
+            let h_res: Result<bl_git_core.Hash, bl_git_core.CoreError> =
+                try bl_git_core.Hash.from_hex(hex_str)
+            let pack_hash = match h_res {
+                .Ok(h) => h,
+                .Err(_) => fail GitError { msg: "invalid pack filename: $name" },
+            }
+            let base_name = "pack-$hex_str"
+            candidates.push(PackCandidate {
+                base_path: std.path.join(pack_dir, base_name),
+                pack_hash: pack_hash,
+            })
+        }
+    }
+
+    let packs: Vec<PackMeta> = Vec.with_capacity<PackMeta>(candidates.len())
+    let pack_fds: Vec<std.os.Fd> = Vec.new<std.os.Fd>()
+    let file_pack_sizes: Vec<u64> = Vec.new<u64>()
+    let mapped_total: u64 = 0u64
+    let total_pack_bytes: u64 = 0u64
+    let unmapped_bytes: u64 = 0u64
+
+    for cand in move candidates {
+        let idx_path = "${cand.base_path}.idx"
+        let idx_opt_res: Result<Option<Vec<u8>>, GitError> =
+            try read_limited_bytes(idx_path, MAX_PACK_IDX_BYTES, false)
+        let idx_raw = match move idx_opt_res {
+            .Ok(.Some(b)) => move b,
+            .Ok(.None) => {
+                close_fds_vec(move pack_fds)
+                fail GitError { msg: "missing pack index: $idx_path" }
+            },
+            .Err(err) => {
+                close_fds_vec(move pack_fds)
+                fail err
+            },
+        }
+
+        let idx_res: Result<bl_git_core.PackIndex, bl_git_core.CoreError> =
+            try bl_git_core.PackIndex.parse(move idx_raw, hash_len, .Some(cand.pack_hash))
+        let idx = match move idx_res {
+            .Ok(i) => move i,
+            .Err(err) => {
+                close_fds_vec(move pack_fds)
+                fail GitError { msg: err.msg }
+            },
+        }
+
+        let rev_path = "${cand.base_path}.rev"
+        let rev_opt_res: Result<Option<Vec<u8>>, GitError> =
+            try read_limited_bytes(rev_path, MAX_PACK_IDX_BYTES, false)
+        let rev = match move rev_opt_res {
+            .Ok(.Some(rev_raw)) => {
+                let parsed_rev: Result<bl_git_core.PackRevIndex, bl_git_core.CoreError> =
+                    try bl_git_core.PackRevIndex.parse(rev_raw.view_of(), idx, hash_len)
+                match move parsed_rev {
+                    .Ok(r) => move r,
+                    .Err(err) => {
+                        close_fds_vec(move pack_fds)
+                        fail GitError { msg: err.msg }
+                    },
+                }
+            },
+            .Ok(.None) => bl_git_core.PackRevIndex.build(idx),
+            .Err(err) => {
+                close_fds_vec(move pack_fds)
+                fail err
+            },
+        }
+
+        let pack_path = "${cand.base_path}.pack"
+        let fd_res: Result<std.os.Fd, std.sys.IoError> =
+            try std.sys.Fs.open(pack_path, std.sys.OpenHow.ReadNonBlock)
+        let fd = match move fd_res {
+            .Ok(f) => f,
+            .Err(err) => {
+                close_fds_vec(move pack_fds)
+                fail io_err_msg("failed to open git packfile", err)
+            },
+        }
+
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+        let st = match st_res {
+            .Ok(s) => s,
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move fd)
+                close_fds_vec(move pack_fds)
+                fail io_err_msg("failed to stat git packfile", err)
+            },
+        }
+        let hlen_u64 = hash_len.to_u64()
+        if !(st.kind is std.sys.FileKind.File) || st.len < 12u64 + hlen_u64 {
+            std.sys.Fs.close_quiet(move fd)
+            close_fds_vec(move pack_fds)
+            fail GitError { msg: "invalid git packfile: $pack_path" }
+        }
+        let pack_data_end = st.len - hlen_u64
+
+        // Validate 12-byte PACK header and count match.
+        let hdr_buf = std.bytes.Bytes.with_capacity(12u64)
+        let hdr_read_res: Result<(), GitError> = try read_exact_at_bytes(fd, 0u64, 12u64, mut hdr_buf)
+        if hdr_read_res is .Err(err) {
+            std.sys.Fs.close_quiet(move fd)
+            close_fds_vec(move pack_fds)
+            fail err
+        }
+        let hdr_parse_res: Result<(u32, u32), bl_git_core.CoreError> =
+            try bl_git_core.parse_pack_file_header(hdr_buf.view_of())
+        let (_, pack_obj_count) = match hdr_parse_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move fd)
+                close_fds_vec(move pack_fds)
+                fail GitError { msg: err.msg }
+            },
+        }
+        if pack_obj_count != idx.count {
+            std.sys.Fs.close_quiet(move fd)
+            close_fds_vec(move pack_fds)
+            fail GitError { msg: "git pack/index object count mismatch" }
+        }
+
+        // Validate trailing pack checksum matches pack filename / index checksum.
+        let ftr_buf = std.bytes.Bytes.with_capacity(hlen_u64)
+        let ftr_read_res: Result<(), GitError> =
+            try read_exact_at_bytes(fd, pack_data_end, hlen_u64, mut ftr_buf)
+        if ftr_read_res is .Err(err) {
+            std.sys.Fs.close_quiet(move fd)
+            close_fds_vec(move pack_fds)
+            fail err
+        }
+        if !bl_git_core.Hash.slice_eq(cand.pack_hash, ftr_buf.view_of()) {
+            std.sys.Fs.close_quiet(move fd)
+            close_fds_vec(move pack_fds)
+            fail GitError { msg: "git pack/index checksum mismatch" }
+        }
+
+        total_pack_bytes += pack_data_end
+        if st.len <= small_pack_max && mapped_total + st.len <= small_pack_total_max {
+            let pack_buf = std.bytes.Bytes.with_capacity(pack_data_end)
+            let read_pack_res: Result<(), GitError> =
+                try read_exact_at_bytes(fd, 0u64, pack_data_end, mut pack_buf)
+            match read_pack_res {
+                .Ok(_) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    mapped_total += st.len
+                    packs.push(PackMeta {
+                        index: move idx,
+                        rev: move rev,
+                        pack_data_end: pack_data_end,
+                        hash_len: hash_len,
+                        in_memory: .Some(pack_buf.into_vec()),
+                        file_idx: .None,
+                        block_size: 0u64,
+                        block_shift: 0u64,
+                    })
+                },
+                .Err(_) => {
+                    let fidx = pack_fds.len()
+                    pack_fds.push(move fd)
+                    file_pack_sizes.push(pack_data_end)
+                    unmapped_bytes += pack_data_end
+                    packs.push(PackMeta {
+                        index: move idx,
+                        rev: move rev,
+                        pack_data_end: pack_data_end,
+                        hash_len: hash_len,
+                        in_memory: .None,
+                        file_idx: .Some(fidx),
+                        block_size: 0u64,
+                        block_shift: 0u64,
+                    })
+                },
+            }
+        } else {
+            let fidx = pack_fds.len()
+            pack_fds.push(move fd)
+            file_pack_sizes.push(pack_data_end)
+            unmapped_bytes += pack_data_end
+            packs.push(PackMeta {
+                index: move idx,
+                rev: move rev,
+                pack_data_end: pack_data_end,
+                hash_len: hash_len,
+                in_memory: .None,
+                file_idx: .Some(fidx),
+                block_size: 0u64,
+                block_shift: 0u64,
+            })
+        }
+    }
+
+    let block_size = if total_pack_bytes > LARGE_PACK_THRESHOLD_BYTES {
+        PACK_LARGE_WINDOW_BYTES
+    } else {
+        PACK_WINDOW_BYTES
+    }
+    let block_shift = if total_pack_bytes > LARGE_PACK_THRESHOLD_BYTES {
+        PACK_LARGE_WINDOW_SHIFT
+    } else {
+        PACK_WINDOW_SHIFT
+    }
+    let win_budget = if total_pack_bytes > LARGE_PACK_THRESHOLD_BYTES {
+        PACK_LARGE_WINDOW_BUDGET
+    } else {
+        PACK_WINDOW_BUDGET
+    }
+    let total_windows = win_budget / block_size
+
+    for i in 0u64..packs.len() {
+        if packs[i].file_idx is .Some(_) {
+            packs[i].block_size = block_size
+            packs[i].block_shift = block_shift
+        }
+    }
+
+    let pack_windows: Vec<Vec<std.sync.Shared<std.sync.Mutex<WindowShard>>>> =
+        Vec.with_capacity(file_pack_sizes.len())
+    for i in 0u64..file_pack_sizes.len() {
+        let psize = file_pack_sizes[i]
+        let file_blocks = (psize + block_size - 1u64) / block_size
+        let share: u64 = if unmapped_bytes > 0u64 {
+            let proportional = (total_windows * psize) / unmapped_bytes
+            if proportional < 32u64 { 32u64 } else { proportional }
+        } else {
+            32u64
+        }
+        let slots = if file_blocks < share { file_blocks } else { share }
+        pack_windows.push(make_window_shards(slots))
+    }
+
+    let cache_budget = if total_pack_bytes <= SMALL_PACK_MEM_MAX_BYTES {
+        CACHE_SMALL_BUDGET_BYTES
+    } else if total_pack_bytes <= LARGE_PACK_THRESHOLD_BYTES {
+        CACHE_MEDIUM_BUDGET_BYTES
+    } else {
+        CACHE_LARGE_BUDGET_BYTES
+    }
+    let cache_shards = make_cache_shards(cache_budget)
+
+    let eff_max_blob = if max_blob_bytes == 0u64 {
+        DEFAULT_MAX_BLOB_BYTES
+    } else {
+        max_blob_bytes
+    }
+    let object_limit = if eff_max_blob > DEFAULT_MAX_BLOB_BYTES {
+        eff_max_blob
+    } else {
+        DEFAULT_MAX_BLOB_BYTES
+    }
+
+    let meta = StoreMeta {
+        layout: clone_repo_layout(layout),
+        max_blob_bytes: eff_max_blob,
+        object_limit: object_limit,
+    }
+    ObjectStore {
+        meta: std.sync.Shared.new(move meta),
+        packs: std.sync.Shared.new(move packs),
+        pack_fds: std.sync.Shared.new(move pack_fds),
+        pack_windows: std.sync.Shared.new(move pack_windows),
+        cache_shards: std.sync.Shared.new(move cache_shards),
+    }
+}
+
+/// Clones a shared handle to `store` (cheap atomic refcount increments for worker threads).
+pub fn ObjectStore.share(store: ObjectStore) -> ObjectStore {
+    ObjectStore {
+        meta: std.sync.Shared.share(store.meta),
+        packs: std.sync.Shared.share(store.packs),
+        pack_fds: std.sync.Shared.share(store.pack_fds),
+        pack_windows: std.sync.Shared.share(store.pack_windows),
+        cache_shards: std.sync.Shared.share(store.cache_shards),
+    }
+}
+
+/// Releases a handle to `store`, closing all packfile descriptors and caches on last drop.
+pub fn ObjectStore.release(move store: ObjectStore) needs { std.sys.Fs } {
+    let ObjectStore { meta, packs, pack_fds, pack_windows, cache_shards } = move store
+    std.sync.Shared.release(move meta)
+    std.sync.Shared.release(move packs)
+    std.sync.Shared.release_with(move cache_shards, { move shards =>
+        shards.drain_with({ move sh =>
+            std.sync.Shared.release_mutex_with(move sh, { move inner =>
+                drop_cache_shard(move inner)
+            })
+        })
+    })
+    std.sync.Shared.release_with(move pack_windows, { move all_wins =>
+        all_wins.drain_with({ move pack_wins =>
+            pack_wins.drain_with({ move sh =>
+                std.sync.Shared.release_mutex_with(move sh, { move inner =>
+                    drop_window_shard(move inner)
+                })
+            })
+        })
+    })
+    std.sync.Shared.release_with(move pack_fds, { move fds =>
+        close_fds_vec(move fds)
+    })
+}
+
+/// Returns the hash byte length (`20` for SHA-1, `32` for SHA-256).
+pub fn ObjectStore.hash_len(store: ObjectStore) -> u8 {
+    std.sync.Shared.with(store.meta, { m => m.layout.hash_len })
+}
+
+/// Returns the number of loaded packfiles.
+pub fn ObjectStore.pack_count(store: ObjectStore) -> u64 {
+    std.sync.Shared.with(store.packs, { ps => ps.len() })
+}
+
+// ---------------------------------------------------------------------------
+// Packfile Low-Level Record Reading & Inflation
+// ---------------------------------------------------------------------------
+
+priv fn missing_object_error(layout: RepoLayout, h: bl_git_core.Hash) -> GitError {
+    let hex = bl_git_core.Hash.to_hex(h)
+    if layout.partial_clone {
+        GitError { msg: "partial clone is missing required Git object $hex" }
+    } else {
+        GitError { msg: "git object not found: $hex" }
+    }
+}
+
+priv fn pack_read_bytes_into(
+    store: ObjectStore,
+    pack_idx: u64,
+    off: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { GitError } {
+    let res: Result<(), GitError> = std.sync.Shared.with(store.packs, { packs =>
+        let pack = packs[pack_idx]
+        if off > pack.pack_data_end || len > pack.pack_data_end - off {
+            return .Err(GitError { msg: "git pack offset out of bounds" })
+        }
+        if pack.in_memory is .Some(data) {
+            let slice = data.view_of()
+            into.push_bytes(slice[off..off + len])
+            return .Ok(())
+        }
+        let .Some(fidx) = pack.file_idx else {
+            return .Err(GitError { msg: "internal error: pack has neither memory nor file backing" })
+        }
+        let pack_data_end = pack.pack_data_end
+        let block_size = pack.block_size
+        let block_shift = pack.block_shift
+        std.sync.Shared.with(store.pack_fds, { fds =>
+            let fd = fds[fidx]
+            if len > PACK_WINDOW_BYPASS_BYTES {
+                return try read_exact_at_bytes(fd, off, len, mut into)
+            }
+            std.sync.Shared.with(store.pack_windows, { all_wins =>
+                let windows = all_wins[fidx]
+                let cur = off
+                let rem = len
+                while rem > 0u64 {
+                    let blk_idx = cur >> block_shift
+                    let blk_res: Result<std.sync.Shared<Vec<u8>>, GitError> = try acquire_pack_window(
+                        fd,
+                        pack_data_end,
+                        windows,
+                        block_size,
+                        block_shift,
+                        blk_idx,
+                    )
+                    let blk = match move blk_res {
+                        .Ok(b) => move b,
+                        .Err(e) => return .Err(e),
+                    }
+                    let blk_off = blk_idx << block_shift
+                    let rel = cur - blk_off
+                    let copied = std.sync.Shared.with(blk, { v =>
+                        let bv = v.view_of()
+                        if rel >= bv.len {
+                            0u64
+                        } else {
+                            let avail = bv.len - rel
+                            let take = if rem < avail { rem } else { avail }
+                            into.push_bytes(bv[rel..rel + take])
+                            take
+                        }
+                    })
+                    std.sync.Shared.release(move blk)
+                    if copied == 0u64 {
+                        return .Err(GitError { msg: "unexpected EOF reading git pack window" })
+                    }
+                    cur += copied
+                    rem -= copied
+                }
+                .Ok(())
+            })
+        })
+    })
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+priv fn pack_read_record_header(
+    store: ObjectStore,
+    pack_idx: u64,
+    offset: u64,
+) -> bl_git_core.PackRecordHeader needs { std.sys.Fs } fails { GitError } {
+    let res: Result<bl_git_core.PackRecordHeader, GitError> =
+        std.sync.Shared.with(store.packs, { packs =>
+            let pack = packs[pack_idx]
+            if offset < 12u64 || offset >= pack.pack_data_end {
+                return .Err(GitError { msg: "git pack offset out of bounds" })
+            }
+            let avail = pack.pack_data_end - offset
+            let probe_len = if avail < 48u64 { avail } else { 48u64 }
+            if pack.in_memory is .Some(data) {
+                let slice = data.view_of()
+                return match (try bl_git_core.parse_pack_record_header(
+                    slice[offset..offset + probe_len],
+                    offset,
+                    pack.hash_len,
+                )) {
+                    .Ok(h) => .Ok(h),
+                    .Err(e) => .Err(GitError { msg: e.msg }),
+                }
+            }
+            let .Some(fidx) = pack.file_idx else {
+                return .Err(GitError { msg: "internal error: pack has neither memory nor file backing" })
+            }
+            let start_blk = offset >> pack.block_shift
+            let end_blk = (offset + probe_len - 1u64) >> pack.block_shift
+            if start_blk == end_blk {
+                return std.sync.Shared.with(store.pack_fds, { fds =>
+                    std.sync.Shared.with(store.pack_windows, { all_wins =>
+                        let blk_res: Result<std.sync.Shared<Vec<u8>>, GitError> =
+                            try acquire_pack_window(
+                                fds[fidx],
+                                pack.pack_data_end,
+                                all_wins[fidx],
+                                pack.block_size,
+                                pack.block_shift,
+                                start_blk,
+                            )
+                        let blk = match move blk_res {
+                            .Ok(b) => move b,
+                            .Err(e) => return .Err(e),
+                        }
+                        let rel = offset - (start_blk << pack.block_shift)
+                        let parsed: Result<bl_git_core.PackRecordHeader, GitError> =
+                            std.sync.Shared.with(blk, { v =>
+                                let bv = v.view_of()
+                                if rel + probe_len > bv.len {
+                                    .Err(GitError { msg: "truncated git pack record header" })
+                                } else {
+                                    match (try bl_git_core.parse_pack_record_header(
+                                        bv[rel..rel + probe_len],
+                                        offset,
+                                        pack.hash_len,
+                                    )) {
+                                        .Ok(h) => .Ok(h),
+                                        .Err(e) => .Err(GitError { msg: e.msg }),
+                                    }
+                                }
+                            })
+                        std.sync.Shared.release(move blk)
+                        parsed
+                    })
+                })
+            }
+            let hdr_buf = std.bytes.Bytes.with_capacity(probe_len)
+            let read_r: Result<(), GitError> =
+                try pack_read_bytes_into(store, pack_idx, offset, probe_len, mut hdr_buf)
+            if read_r is .Err(e) {
+                return .Err(e)
+            }
+            match (try bl_git_core.parse_pack_record_header(
+                hdr_buf.view_of(),
+                offset,
+                pack.hash_len,
+            )) {
+                .Ok(h) => .Ok(h),
+                .Err(e) => .Err(GitError { msg: e.msg }),
+            }
+        })
+    match res {
+        .Ok(h) => h,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn inflate_exact_slice(
+    comp: [u8],
+    expected_size: u64,
+    mut inf_scratch: std.compress.deflate.InflateScratch,
+    mut out: Vec<u8>,
+) fails { GitError } {
+    out.clear()
+    let opts = std.compress.deflate.Options {
+        max_out: expected_size,
+        size_hint: expected_size,
+    }
+    let res: Result<std.compress.deflate.InflatedInto, std.compress.deflate.Error> =
+        try std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+            comp,
+            opts,
+            mut inf_scratch,
+            mut out,
+        )
+    let inf = match res {
+        .Ok(v) => v,
+        .Err(_) => fail GitError { msg: "failed to inflate git packed object" },
+    }
+    if inf.written != expected_size {
+        fail GitError { msg: "git packed object size mismatch" }
+    }
+}
+
+/// Inflates a packfile record's compressed payload `[data_off..record_end]` into `out`,
+/// using zero-copy slices for in-memory small packs and single-window hits.
+priv fn pack_inflate_record_into(
+    store: ObjectStore,
+    pack_idx: u64,
+    data_off: u64,
+    record_end: u64,
+    expected_size: u64,
+    mut inf_scratch: std.compress.deflate.InflateScratch,
+    mut comp_buf: std.bytes.Bytes,
+    mut out: Vec<u8>,
+) needs { std.sys.Fs } fails { GitError } {
+    let res: Result<(), GitError> = std.sync.Shared.with(store.packs, { packs =>
+        let pack = packs[pack_idx]
+        if data_off >= record_end || record_end > pack.pack_data_end {
+            return .Err(GitError { msg: "git pack offset out of bounds" })
+        }
+        let comp_len = record_end - data_off
+        if pack.in_memory is .Some(data) {
+            let slice = data.view_of()
+            return try inflate_exact_slice(
+                slice[data_off..record_end],
+                expected_size,
+                mut inf_scratch,
+                mut out,
+            )
+        }
+        let .Some(fidx) = pack.file_idx else {
+            return .Err(GitError { msg: "internal error: pack has neither memory nor file backing" })
+        }
+        let start_blk = data_off >> pack.block_shift
+        let end_blk = (record_end - 1u64) >> pack.block_shift
+        if comp_len <= PACK_WINDOW_BYPASS_BYTES && start_blk == end_blk {
+            return std.sync.Shared.with(store.pack_fds, { fds =>
+                std.sync.Shared.with(store.pack_windows, { all_wins =>
+                    let blk_res: Result<std.sync.Shared<Vec<u8>>, GitError> =
+                        try acquire_pack_window(
+                            fds[fidx],
+                            pack.pack_data_end,
+                            all_wins[fidx],
+                            pack.block_size,
+                            pack.block_shift,
+                            start_blk,
+                        )
+                    let blk = match move blk_res {
+                        .Ok(b) => move b,
+                        .Err(e) => return .Err(e),
+                    }
+                    let rel = data_off - (start_blk << pack.block_shift)
+                    let ir: Result<(), GitError> = std.sync.Shared.with(blk, { v =>
+                        let bv = v.view_of()
+                        if rel + comp_len > bv.len {
+                            .Err(GitError { msg: "truncated git pack window" })
+                        } else {
+                            try inflate_exact_slice(
+                                bv[rel..rel + comp_len],
+                                expected_size,
+                                mut inf_scratch,
+                                mut out,
+                            )
+                        }
+                    })
+                    std.sync.Shared.release(move blk)
+                    ir
+                })
+            })
+        }
+        comp_buf.clear()
+        let rr: Result<(), GitError> =
+            try pack_read_bytes_into(store, pack_idx, data_off, comp_len, mut comp_buf)
+        if rr is .Err(e) {
+            return .Err(e)
+        }
+        try inflate_exact_slice(comp_buf.view_of(), expected_size, mut inf_scratch, mut out)
+    })
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+/// Inflates at most `max_prefix` uncompressed bytes of a packed record into `scratch.prefix_buf`
+/// without reading or decompressing the remainder of large pack records.
+priv fn pack_inflate_prefix_into(
+    store: ObjectStore,
+    pack_idx: u64,
+    data_off: u64,
+    record_end: u64,
+    max_prefix: u64,
+    mut scratch: StoreScratch,
+) needs { std.sys.Fs } fails { GitError } {
+    let opts = std.compress.deflate.Options {
+        max_out: max_prefix,
+        size_hint: max_prefix,
+    }
+    let res: Result<(), GitError> = std.sync.Shared.with(store.packs, { packs =>
+        let pack = packs[pack_idx]
+        if data_off >= record_end || record_end > pack.pack_data_end {
+            return .Err(GitError { msg: "git pack offset out of bounds" })
+        }
+        let comp_len = record_end - data_off
+        if pack.in_memory is .Some(data) {
+            scratch.prefix_buf.clear()
+            let slice = data.view_of()
+            return match (try std.compress.deflate.inflate_zlib_prefix_with_scratch_into(
+                slice[data_off..record_end],
+                opts,
+                mut scratch.inflate_scratch,
+                mut scratch.prefix_buf,
+            )) {
+                .Ok(.Complete { .. }) | .Ok(.PrefixReached { .. }) => .Ok(()),
+                .Ok(.NeedInput { .. }) => .Err(GitError { msg: "truncated git packed zlib stream" }),
+                .Err(_) => .Err(GitError { msg: "corrupt git packed zlib stream" }),
+            }
+        }
+        let .Some(fidx) = pack.file_idx else {
+            return .Err(GitError { msg: "internal error: pack has neither memory nor file backing" })
+        }
+        let start_blk = data_off >> pack.block_shift
+        let end_blk = (record_end - 1u64) >> pack.block_shift
+        std.sync.Shared.with(store.pack_fds, { fds =>
+            let fd = fds[fidx]
+            if comp_len <= PACK_WINDOW_BYPASS_BYTES && start_blk == end_blk {
+                return std.sync.Shared.with(store.pack_windows, { all_wins =>
+                    let blk_res: Result<std.sync.Shared<Vec<u8>>, GitError> =
+                        try acquire_pack_window(
+                            fd,
+                            pack.pack_data_end,
+                            all_wins[fidx],
+                            pack.block_size,
+                            pack.block_shift,
+                            start_blk,
+                        )
+                    let blk = match move blk_res {
+                        .Ok(b) => move b,
+                        .Err(e) => return .Err(e),
+                    }
+                    let rel = data_off - (start_blk << pack.block_shift)
+                    scratch.prefix_buf.clear()
+                    let ir: Result<(), GitError> = std.sync.Shared.with(blk, { v =>
+                        let bv = v.view_of()
+                        if rel + comp_len > bv.len {
+                            .Err(GitError { msg: "truncated git pack window" })
+                        } else {
+                            match (try std.compress.deflate.inflate_zlib_prefix_with_scratch_into(
+                                bv[rel..rel + comp_len],
+                                opts,
+                                mut scratch.inflate_scratch,
+                                mut scratch.prefix_buf,
+                            )) {
+                                .Ok(.Complete { .. }) | .Ok(.PrefixReached { .. }) => .Ok(()),
+                                .Ok(.NeedInput { .. }) => .Err(GitError { msg: "truncated git packed zlib stream" }),
+                                .Err(_) => .Err(GitError { msg: "corrupt git packed zlib stream" }),
+                            }
+                        }
+                    })
+                    std.sync.Shared.release(move blk)
+                    ir
+                })
+            }
+
+            // Incrementally read compressed chunks via lock-free read_at until prefix is satisfied.
+            scratch.comp_buf.clear()
+            let chunk_cap: u64 = if comp_len < 16_384u64 { comp_len } else { 16_384u64 }
+            let have: u64 = 0u64
+            loop {
+                let target = if have + chunk_cap > comp_len { comp_len } else { have + chunk_cap }
+                if target > have {
+                    let rr: Result<(), GitError> =
+                        try read_exact_at_bytes(fd, data_off + have, target - have, mut scratch.comp_buf)
+                    if rr is .Err(e) {
+                        return .Err(e)
+                    }
+                    have = target
+                }
+                scratch.prefix_buf.clear()
+                match (try std.compress.deflate.inflate_zlib_prefix_with_scratch_into(
+                    scratch.comp_buf.view_of(),
+                    opts,
+                    mut scratch.inflate_scratch,
+                    mut scratch.prefix_buf,
+                )) {
+                    .Ok(.Complete { .. }) | .Ok(.PrefixReached { .. }) => return .Ok(()),
+                    .Ok(.NeedInput { .. }) => {
+                        if have >= comp_len {
+                            return .Err(GitError { msg: "truncated git packed zlib stream" })
+                        }
+                        chunk_cap = chunk_cap * 2u64
+                    },
+                    .Err(_) => return .Err(GitError { msg: "corrupt git packed zlib stream" }),
+                }
+            }
+        })
+    })
+    if res is .Err(err) {
+        fail err
+    }
+}
+
+priv fn locate_in_packs(store: ObjectStore, h: bl_git_core.Hash) -> Option<(u64, u64)> {
+    std.sync.Shared.with(store.packs, { packs =>
+        for i in 0u64..packs.len() {
+            if bl_git_core.PackIndex.find_offset(packs[i].index, h) is .Some(off) {
+                return .Some((i, off))
+            }
+        }
+        .None
+    })
+}
+
+priv fn pack_next_offset(store: ObjectStore, pack_idx: u64, record_offset: u64) -> u64 {
+    std.sync.Shared.with(store.packs, { packs =>
+        let p = packs[pack_idx]
+        bl_git_core.PackRevIndex.next_offset(p.rev, p.index, record_offset, p.pack_data_end)
+    })
+}
+
+priv fn pack_find_hash_at_offset(
+    store: ObjectStore,
+    pack_idx: u64,
+    offset: u64,
+) -> Option<bl_git_core.Hash> {
+    std.sync.Shared.with(store.packs, { packs =>
+        let p = packs[pack_idx]
+        match bl_git_core.PackRevIndex.find_pos_by_offset(p.rev, p.index, offset) {
+            .Some(pos) => .Some(bl_git_core.PackIndex.entry_hash(p.index, pos.to_u64())),
+            .None => .None,
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Loose Object Helpers
+// ---------------------------------------------------------------------------
+
+priv fn loose_object_path(obj_dir: str, hex: str) -> str {
+    let b: [u8] = hex
+    let fanout = std.text.from_utf8_lossy(b[0u64..2u64])
+    let rest = std.text.from_utf8_lossy(b[2u64..b.len])
+    std.path.join(std.path.join(obj_dir, fanout), rest)
+}
+
+priv fn open_loose_object_fd(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+) -> Option<(std.os.Fd, u64)> needs { std.sys.Fs } fails { GitError } {
+    let hex = bl_git_core.Hash.to_hex(h)
+    let res: Result<Option<(std.os.Fd, u64)>, GitError> = std.sync.Shared.with(store.meta, { m =>
+        for obj_dir in m.layout.object_dirs {
+            let p = loose_object_path(obj_dir, hex)
+            let open_res: Result<std.os.Fd, std.sys.IoError> =
+                try std.sys.Fs.open(p, std.sys.OpenHow.ReadNonBlock)
+            match move open_res {
+                .Ok(fd) => {
+                    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+                    match st_res {
+                        .Ok(st) => {
+                            if !(st.kind is std.sys.FileKind.File) {
+                                std.sys.Fs.close_quiet(move fd)
+                                return .Err(GitError { msg: "loose object $hex is not a regular file" })
+                            }
+                            return .Ok(.Some((move fd, st.len)))
+                        },
+                        .Err(err) => {
+                            std.sys.Fs.close_quiet(move fd)
+                            return .Err(io_err_msg("failed to stat loose object", err))
+                        },
+                    }
+                },
+                .Err(err) => {
+                    if err.kind is std.sys.IoKind.NotFound || err.kind is std.sys.IoKind.NotDir {
+                        continue
+                    }
+                    return .Err(io_err_msg("failed to open loose object", err))
+                },
+            }
+        }
+        .Ok(.None)
+    })
+    match move res {
+        .Ok(opt) => move opt,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn read_loose_header_from_fd(
+    fd: std.os.Fd,
+    file_len: u64,
+    mut scratch: StoreScratch,
+) -> (bl_git_core.ObjectType, u64) needs { std.sys.Fs } fails { GitError } {
+    scratch.comp_buf.clear()
+    let opts = std.compress.deflate.Options { max_out: 64u64, size_hint: 64u64 }
+    let have: u64 = 0u64
+    let step: u64 = 512u64
+    loop {
+        let want_end = if have + step > file_len { file_len } else { have + step }
+        if want_end > have {
+            read_exact_at_bytes(fd, have, want_end - have, mut scratch.comp_buf)?
+            have = want_end
+        }
+        scratch.prefix_buf.clear()
+        let res: Result<std.compress.deflate.InflatePrefix, std.compress.deflate.Error> =
+            try std.compress.deflate.inflate_zlib_prefix_with_scratch_into(
+                scratch.comp_buf.view_of(),
+                opts,
+                mut scratch.inflate_scratch,
+                mut scratch.prefix_buf,
+            )
+        match res {
+            .Ok(.Complete { .. }) | .Ok(.PrefixReached { .. }) => break,
+            .Ok(.NeedInput { .. }) => {
+                if have >= file_len {
+                    fail GitError { msg: "truncated loose Git object" }
+                }
+                step = step * 2u64
+            },
+            .Err(_) => fail GitError { msg: "corrupt loose Git object" },
+        }
+    }
+    let hdr_res: Result<(bl_git_core.ObjectType, u64, u64), bl_git_core.CoreError> =
+        try bl_git_core.parse_loose_header(scratch.prefix_buf.view_of())
+    let (obj_type, declared_size, _) = match hdr_res {
+        .Ok(v) => v,
+        .Err(e) => fail GitError { msg: e.msg },
+    }
+    (obj_type, declared_size)
+}
+
+// ---------------------------------------------------------------------------
+// Unified Object Reconstruction Engine
+// ---------------------------------------------------------------------------
+
+priv linear enum ReadOutcome {
+    Owned { obj_type: bl_git_core.ObjectType, data: Vec<u8> },
+    Shared { obj_type: bl_git_core.ObjectType, data: std.sync.Shared<Vec<u8>> },
+    SkippedBinary,
+    TooLarge { size: u64 },
+}
+
+priv fn store_object_limit(store: ObjectStore) -> u64 {
+    std.sync.Shared.with(store.meta, { m => m.object_limit })
+}
+
+priv fn store_max_blob_bytes(store: ObjectStore) -> u64 {
+    std.sync.Shared.with(store.meta, { m => m.max_blob_bytes })
+}
+
+priv fn store_missing_err(store: ObjectStore, h: bl_git_core.Hash) -> GitError {
+    std.sync.Shared.with(store.meta, { m => missing_object_error(m.layout, h) })
+}
+
+priv fn read_loose_object_outcome(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+    cache_leaf: bool,
+    is_delta_base: bool,
+    max_blob_override: u64,
+    skip_binary: bool,
+    want_blob_outcome: bool,
+    mut scratch: StoreScratch,
+) -> ReadOutcome needs { std.sys.Fs } fails { GitError } {
+    let .Some((fd, file_len)) = open_loose_object_fd(store, h)? else {
+        fail store_missing_err(store, h)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let object_limit = store_object_limit(store)
+    let need_sniff = skip_binary && want_blob_outcome
+    let sniff_first = file_len > LOOSE_SNIFF_THRESHOLD_BYTES || need_sniff || max_blob_override > 0u64
+    if sniff_first {
+        let max_prefix: u64 = if need_sniff {
+            64u64 + bl_git_core.BINARY_SNIFF_BYTES
+        } else {
+            64u64
+        }
+        let opts = std.compress.deflate.Options { max_out: max_prefix, size_hint: max_prefix }
+        scratch.comp_buf.clear()
+        let have: u64 = 0u64
+        let step: u64 = if file_len < 16_384u64 { file_len } else { 16_384u64 }
+        let completed = false
+        loop {
+            let want_end = if have + step > file_len { file_len } else { have + step }
+            if want_end > have {
+                read_exact_at_bytes(fd, have, want_end - have, mut scratch.comp_buf)?
+                have = want_end
+            }
+            scratch.prefix_buf.clear()
+            let res: Result<std.compress.deflate.InflatePrefix, std.compress.deflate.Error> =
+                try std.compress.deflate.inflate_zlib_prefix_with_scratch_into(
+                    scratch.comp_buf.view_of(),
+                    opts,
+                    mut scratch.inflate_scratch,
+                    mut scratch.prefix_buf,
+                )
+            match res {
+                .Ok(.Complete { .. }) => {
+                    completed = true
+                    break
+                },
+                .Ok(.PrefixReached { .. }) => break,
+                .Ok(.NeedInput { .. }) => {
+                    if have >= file_len {
+                        fail GitError { msg: "truncated loose Git object" }
+                    }
+                    step = step * 2u64
+                },
+                .Err(_) => fail GitError { msg: "corrupt loose Git object" },
+            }
+        }
+        let hdr_res: Result<(bl_git_core.ObjectType, u64, u64), bl_git_core.CoreError> =
+            try bl_git_core.parse_loose_header(scratch.prefix_buf.view_of())
+        let (obj_type, declared_size, body_off) = match hdr_res {
+            .Ok(v) => v,
+            .Err(e) => fail GitError { msg: e.msg },
+        }
+        if want_blob_outcome && obj_type == .Blob && max_blob_override > 0u64 && declared_size > max_blob_override {
+            return ReadOutcome.TooLarge { size: declared_size }
+        }
+        if declared_size > object_limit {
+            fail GitError { msg: "loose Git object size exceeds limit" }
+        }
+        if need_sniff && obj_type == .Blob && scratch.prefix_buf.len() > body_off {
+            let pbytes = scratch.prefix_buf.view_of()
+            let body_prefix = pbytes[body_off..pbytes.len]
+            if bl_git_core.is_binary(body_prefix) && !maybe_archive_magic(body_prefix) {
+                return ReadOutcome.SkippedBinary
+            }
+        }
+        if completed {
+            let pbytes = scratch.prefix_buf.view_of()
+            if pbytes.len - body_off != declared_size {
+                fail GitError { msg: "loose Git object size mismatch" }
+            }
+            let out: Vec<u8> = Vec.with_capacity_u8(declared_size)
+            out.push_bytes(pbytes[body_off..pbytes.len])
+            if is_delta_base || (cache_leaf && obj_type != .Commit) {
+                let shared = std.sync.Shared.new(move out)
+                let chance: u8 = if obj_type == .Tree { 3u8 } else if is_delta_base { 2u8 } else { 1u8 }
+                cache_put(store.cache_shards, h, obj_type, std.sync.Shared.share(shared), chance)
+                return ReadOutcome.Shared { obj_type: obj_type, data: move shared }
+            }
+            return ReadOutcome.Owned { obj_type: obj_type, data: move out }
+        }
+        if have < file_len {
+            read_exact_at_bytes(fd, have, file_len - have, mut scratch.comp_buf)?
+        }
+        let max_total = body_off + declared_size
+        scratch.inflate_buf.clear()
+        let full_opts = std.compress.deflate.Options { max_out: max_total, size_hint: max_total }
+        let inf_res: Result<u64, std.compress.deflate.Error> =
+            try std.compress.deflate.inflate_zlib_with_scratch_into(
+                scratch.comp_buf.view_of(),
+                full_opts,
+                mut scratch.inflate_scratch,
+                mut scratch.inflate_buf,
+            )
+        let written = match inf_res {
+            .Ok(w) => w,
+            .Err(_) => fail GitError { msg: "corrupt loose Git object" },
+        }
+        if written != max_total {
+            fail GitError { msg: "loose Git object size mismatch" }
+        }
+        let ib = scratch.inflate_buf.view_of()
+        let out: Vec<u8> = Vec.with_capacity_u8(declared_size)
+        out.push_bytes(ib[body_off..written])
+        trim_scratch_if_huge(mut scratch)
+        if is_delta_base || (cache_leaf && obj_type != .Commit) {
+            let shared = std.sync.Shared.new(move out)
+            let chance: u8 = if obj_type == .Tree { 3u8 } else if is_delta_base { 2u8 } else { 1u8 }
+            cache_put(store.cache_shards, h, obj_type, std.sync.Shared.share(shared), chance)
+            return ReadOutcome.Shared { obj_type: obj_type, data: move shared }
+        }
+        return ReadOutcome.Owned { obj_type: obj_type, data: move out }
+    }
+
+    // Small loose object direct path.
+    scratch.comp_buf.clear()
+    if file_len > 0u64 {
+        read_exact_at_bytes(fd, 0u64, file_len, mut scratch.comp_buf)?
+    }
+    scratch.inflate_buf.clear()
+    let opts = std.compress.deflate.Options { max_out: object_limit + 64u64 }
+    let inf_res: Result<u64, std.compress.deflate.Error> =
+        try std.compress.deflate.inflate_zlib_with_scratch_into(
+            scratch.comp_buf.view_of(),
+            opts,
+            mut scratch.inflate_scratch,
+            mut scratch.inflate_buf,
+        )
+    let written = match inf_res {
+        .Ok(w) => w,
+        .Err(_) => fail GitError { msg: "corrupt loose Git object" },
+    }
+    let ib = scratch.inflate_buf.view_of()
+    let hdr_res: Result<(bl_git_core.ObjectType, u64, u64), bl_git_core.CoreError> =
+        try bl_git_core.parse_loose_header(ib[0u64..written])
+    let (obj_type, declared_size, body_off) = match hdr_res {
+        .Ok(v) => v,
+        .Err(e) => fail GitError { msg: e.msg },
+    }
+    if written - body_off != declared_size {
+        fail GitError { msg: "loose Git object size mismatch" }
+    }
+    if declared_size > object_limit {
+        fail GitError { msg: "loose Git object size exceeds limit" }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(declared_size)
+    out.push_bytes(ib[body_off..written])
+    if is_delta_base || (cache_leaf && obj_type != .Commit) {
+        let shared = std.sync.Shared.new(move out)
+        let chance: u8 = if obj_type == .Tree { 3u8 } else if is_delta_base { 2u8 } else { 1u8 }
+        cache_put(store.cache_shards, h, obj_type, std.sync.Shared.share(shared), chance)
+        return ReadOutcome.Shared { obj_type: obj_type, data: move shared }
+    }
+    ReadOutcome.Owned { obj_type: obj_type, data: move out }
+}
+
+priv fn apply_delta_chain(
+    store: ObjectStore,
+    target_id: bl_git_core.Hash,
+    base_type: bl_git_core.ObjectType,
+    move base_shared: std.sync.Shared<Vec<u8>>,
+    cache_leaf: bool,
+    max_blob_override: u64,
+    skip_binary: bool,
+    want_blob_outcome: bool,
+    mut scratch: StoreScratch,
+) -> ReadOutcome needs { std.sys.Fs } fails { GitError } {
+    let object_limit = store_object_limit(store)
+    let cur_base = move base_shared
+    let cur_base_len = std.sync.Shared.with(cur_base, { v => v.len() })
+    bl_git_core.DeltaChain.reset(mut scratch.delta_chain, cur_base_len)
+
+    let rem = scratch.chain_buf.len()
+    while rem > 0u64 {
+        rem -= 1u64
+        let link = scratch.chain_buf[rem]
+        if rem > 0u64 && cur_base_len >= 65_536u64 {
+            if cache_get(store.cache_shards, link.id) is .Some((_, hit)) {
+                std.sync.Shared.release(move cur_base)
+                cur_base = move hit
+                cur_base_len = std.sync.Shared.with(cur_base, { v => v.len() })
+                bl_git_core.DeltaChain.reset(mut scratch.delta_chain, cur_base_len)
+                continue
+            }
+        }
+
+        let inf_res: Result<(), GitError> = try pack_inflate_record_into(
+            store,
+            link.pack_idx,
+            link.data_offset,
+            link.record_end,
+            link.size,
+            mut scratch.inflate_scratch,
+            mut scratch.comp_buf,
+            mut scratch.delta_buf,
+        )
+        if inf_res is .Err(err) {
+            std.sync.Shared.release(move cur_base)
+            fail err
+        }
+
+        let ts_res: Result<u64, bl_git_core.CoreError> = try bl_git_core.DeltaChain.target_size(
+            scratch.delta_chain,
+            scratch.delta_buf.view_of(),
+            object_limit,
+        )
+        let target_size = match ts_res {
+            .Ok(sz) => sz,
+            .Err(err) => {
+                std.sync.Shared.release(move cur_base)
+                fail GitError { msg: err.msg }
+            },
+        }
+
+        if rem == 0u64 && want_blob_outcome && base_type == .Blob {
+            if max_blob_override > 0u64 && target_size > max_blob_override {
+                std.sync.Shared.release(move cur_base)
+                return ReadOutcome.TooLarge { size: target_size }
+            }
+            if skip_binary && target_size >= DELTA_SNIFF_MIN_BYTES {
+                scratch.prefix_buf.clear()
+                let sniff_res: Result<u64, bl_git_core.CoreError> =
+                    std.sync.Shared.with(cur_base, { bv =>
+                        try bl_git_core.DeltaChain.sniff_next_prefix(
+                            scratch.delta_chain,
+                            bv.view_of(),
+                            scratch.delta_buf.view_of(),
+                            object_limit,
+                            bl_git_core.BINARY_SNIFF_BYTES,
+                            mut scratch.prefix_buf,
+                        )
+                    })
+                if sniff_res is .Err(err) {
+                    std.sync.Shared.release(move cur_base)
+                    fail GitError { msg: err.msg }
+                }
+                let pview = scratch.prefix_buf.view_of()
+                if bl_git_core.is_binary(pview) && !maybe_archive_magic(pview) {
+                    std.sync.Shared.release(move cur_base)
+                    return ReadOutcome.SkippedBinary
+                }
+            }
+        }
+
+        let apply_res: Result<(), bl_git_core.CoreError> =
+            std.sync.Shared.with(cur_base, { bv =>
+                try bl_git_core.DeltaChain.apply_delta(
+                    mut scratch.delta_chain,
+                    bv.view_of(),
+                    scratch.delta_buf.view_of(),
+                    object_limit,
+                )
+            })
+        if apply_res is .Err(err) {
+            std.sync.Shared.release(move cur_base)
+            fail GitError { msg: err.msg }
+        }
+
+        // Only cache an intermediate checkpoint when DeltaChain actually materialized
+        // (every 8 links or >2048 spans), moving the buffer out with zero extra copy.
+        if rem > 0u64 && target_size <= MAX_CACHED_OBJECT_BYTES {
+            if bl_git_core.DeltaChain.take_checkpoint_if_ready(mut scratch.delta_chain) is .Some(mid_vec) {
+                let mid_shared = std.sync.Shared.new(move mid_vec)
+                let chance: u8 = if base_type == .Tree { 3u8 } else { 2u8 }
+                cache_put(store.cache_shards, link.id, base_type, std.sync.Shared.share(mid_shared), chance)
+                std.sync.Shared.release(move cur_base)
+                cur_base = move mid_shared
+                cur_base_len = target_size
+                bl_git_core.DeltaChain.reset(mut scratch.delta_chain, cur_base_len)
+            }
+        }
+    }
+
+    if scratch.delta_chain.depth == 0u64 {
+        trim_scratch_if_huge(mut scratch)
+        return ReadOutcome.Shared { obj_type: base_type, data: move cur_base }
+    }
+
+    let out: Vec<u8> = match bl_git_core.DeltaChain.take_checkpoint_if_ready(mut scratch.delta_chain) {
+        .Some(ready) => move ready,
+        .None => {
+            let final_size = scratch.delta_chain.size
+            let buf: Vec<u8> = Vec.with_capacity_u8(final_size)
+            std.sync.Shared.with(cur_base, { bv =>
+                bl_git_core.DeltaChain.materialize_into(scratch.delta_chain, bv.view_of(), mut buf)
+            })
+            move buf
+        },
+    }
+    std.sync.Shared.release(move cur_base)
+    trim_scratch_if_huge(mut scratch)
+
+    if cache_leaf && base_type != .Commit {
+        let fin_shared = std.sync.Shared.new(move out)
+        let chance: u8 = if base_type == .Tree { 3u8 } else { 1u8 }
+        cache_put(store.cache_shards, target_id, base_type, std.sync.Shared.share(fin_shared), chance)
+        return ReadOutcome.Shared { obj_type: base_type, data: move fin_shared }
+    }
+    ReadOutcome.Owned { obj_type: base_type, data: move out }
+}
+
+priv fn read_packed_outcome(
+    store: ObjectStore,
+    start_pack_idx: u64,
+    start_offset: u64,
+    target_id: bl_git_core.Hash,
+    cache_leaf: bool,
+    max_blob_override: u64,
+    skip_binary: bool,
+    want_blob_outcome: bool,
+    mut scratch: StoreScratch,
+) -> ReadOutcome needs { std.sys.Fs } fails { GitError } {
+    let object_limit = store_object_limit(store)
+    scratch.chain_buf.clear()
+    let cur_pack_idx = start_pack_idx
+    let cur_offset = start_offset
+    let cur_id = target_id
+
+    loop {
+        if !scratch.chain_buf.is_empty() {
+            if cache_get(store.cache_shards, cur_id) is .Some((t, cached)) {
+                return apply_delta_chain(
+                    store,
+                    target_id,
+                    t,
+                    move cached,
+                    cache_leaf,
+                    max_blob_override,
+                    skip_binary,
+                    want_blob_outcome,
+                    mut scratch,
+                )?
+            }
+        }
+        let hdr = pack_read_record_header(store, cur_pack_idx, cur_offset)?
+        let data_off = cur_offset + hdr.header_len
+        let rec_end = pack_next_offset(store, cur_pack_idx, cur_offset)
+
+        if !bl_git_core.ObjectType.is_delta(hdr.obj_type) {
+            let is_delta_base = !scratch.chain_buf.is_empty()
+            if !is_delta_base {
+                if want_blob_outcome && hdr.obj_type == .Blob && max_blob_override > 0u64 && hdr.size > max_blob_override {
+                    return ReadOutcome.TooLarge { size: hdr.size }
+                }
+                if hdr.size > object_limit {
+                    fail GitError { msg: "git packed object size exceeds limit" }
+                }
+                if skip_binary && want_blob_outcome && hdr.obj_type == .Blob && hdr.size > BLOB_SNIFF_MIN_BYTES {
+                    pack_inflate_prefix_into(
+                        store,
+                        cur_pack_idx,
+                        data_off,
+                        rec_end,
+                        bl_git_core.BINARY_SNIFF_BYTES,
+                        mut scratch,
+                    )?
+                    let pview = scratch.prefix_buf.view_of()
+                    if bl_git_core.is_binary(pview) && !maybe_archive_magic(pview) {
+                        return ReadOutcome.SkippedBinary
+                    }
+                }
+            } else if hdr.size > object_limit {
+                fail GitError { msg: "git packed base object size exceeds limit" }
+            }
+
+            let raw: Vec<u8> = Vec.with_capacity_u8(hdr.size)
+            pack_inflate_record_into(
+                store,
+                cur_pack_idx,
+                data_off,
+                rec_end,
+                hdr.size,
+                mut scratch.inflate_scratch,
+                mut scratch.comp_buf,
+                mut raw,
+            )?
+            trim_scratch_if_huge(mut scratch)
+
+            if !is_delta_base && (!cache_leaf || hdr.obj_type == .Commit) {
+                return ReadOutcome.Owned { obj_type: hdr.obj_type, data: move raw }
+            }
+            let shared = std.sync.Shared.new(move raw)
+            if is_delta_base || (cache_leaf && hdr.obj_type != .Commit) {
+                let chance: u8 = if hdr.obj_type == .Tree { 3u8 } else if is_delta_base { 2u8 } else { 1u8 }
+                cache_put(store.cache_shards, cur_id, hdr.obj_type, std.sync.Shared.share(shared), chance)
+            }
+            if scratch.chain_buf.is_empty() {
+                return ReadOutcome.Shared { obj_type: hdr.obj_type, data: move shared }
+            }
+            return apply_delta_chain(
+                store,
+                target_id,
+                hdr.obj_type,
+                move shared,
+                cache_leaf,
+                max_blob_override,
+                skip_binary,
+                want_blob_outcome,
+                mut scratch,
+            )?
+        }
+
+        if hdr.size > object_limit {
+            fail GitError { msg: "git delta record size exceeds limit" }
+        }
+        if scratch.chain_buf.len() >= MAX_DELTA_CHAIN {
+            fail GitError { msg: "git delta chain exceeds $MAX_DELTA_CHAIN links" }
+        }
+        scratch.chain_buf.push(DeltaLink {
+            id: cur_id,
+            pack_idx: cur_pack_idx,
+            data_offset: data_off,
+            record_end: rec_end,
+            size: hdr.size,
+        })
+
+        if hdr.obj_type == .OfsDelta {
+            cur_offset = hdr.base_offset
+            let .Some(found_h) = pack_find_hash_at_offset(store, cur_pack_idx, cur_offset) else {
+                fail GitError { msg: "git OFS_DELTA base offset not found in pack index" }
+            }
+            cur_id = found_h
+        } else {
+            cur_id = hdr.base_hash
+            match locate_in_packs(store, cur_id) {
+                .Some((next_p, next_off)) => {
+                    cur_pack_idx = next_p
+                    cur_offset = next_off
+                },
+                .None => {
+                    let loose = read_loose_object_outcome(
+                        store,
+                        cur_id,
+                        true,
+                        true,
+                        0u64,
+                        false,
+                        false,
+                        mut scratch,
+                    )?
+                    match move loose {
+                        .Shared { obj_type, data } => {
+                            return apply_delta_chain(
+                                store,
+                                target_id,
+                                obj_type,
+                                move data,
+                                cache_leaf,
+                                max_blob_override,
+                                skip_binary,
+                                want_blob_outcome,
+                                mut scratch,
+                            )?
+                        },
+                        .Owned { obj_type, data } => {
+                            let shared = std.sync.Shared.new(move data)
+                            return apply_delta_chain(
+                                store,
+                                target_id,
+                                obj_type,
+                                move shared,
+                                cache_leaf,
+                                max_blob_override,
+                                skip_binary,
+                                want_blob_outcome,
+                                mut scratch,
+                            )?
+                        },
+                        .SkippedBinary | .TooLarge { .. } => {
+                            fail GitError { msg: "unexpected outcome reading delta base" }
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn read_object_outcome(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+    cache_leaf: bool,
+    max_blob_override: u64,
+    skip_binary: bool,
+    want_blob_outcome: bool,
+    mut scratch: StoreScratch,
+) -> ReadOutcome needs { std.sys.Fs } fails { GitError } {
+    if cache_get(store.cache_shards, h) is .Some((t, cached)) {
+        if want_blob_outcome && t == .Blob {
+            let sz = std.sync.Shared.with(cached, { v => v.len() })
+            if max_blob_override > 0u64 && sz > max_blob_override {
+                std.sync.Shared.release(move cached)
+                return ReadOutcome.TooLarge { size: sz }
+            }
+            if skip_binary {
+                let is_bin = std.sync.Shared.with(cached, { v =>
+                    let bv = v.view_of()
+                    bl_git_core.is_binary(bv) && !maybe_archive_magic(bv)
+                })
+                if is_bin {
+                    std.sync.Shared.release(move cached)
+                    return ReadOutcome.SkippedBinary
+                }
+            }
+        }
+        return ReadOutcome.Shared { obj_type: t, data: move cached }
+    }
+
+    match locate_in_packs(store, h) {
+        .Some((pack_idx, off)) => read_packed_outcome(
+            store,
+            pack_idx,
+            off,
+            h,
+            cache_leaf,
+            max_blob_override,
+            skip_binary,
+            want_blob_outcome,
+            mut scratch,
+        )?,
+        .None => read_loose_object_outcome(
+            store,
+            h,
+            cache_leaf,
+            false,
+            max_blob_override,
+            skip_binary,
+            want_blob_outcome,
+            mut scratch,
+        )?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public ObjectStore Read API
+// ---------------------------------------------------------------------------
+
+/// Reads and parses a Git commit object.
+pub fn ObjectStore.read_commit(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+    mut scratch: StoreScratch,
+) -> bl_git_core.Commit needs { std.sys.Fs } fails { GitError } {
+    let hash_len = ObjectStore.hash_len(store)
+    let outcome = read_object_outcome(store, h, false, 0u64, false, false, mut scratch)?
+    match move outcome {
+        .Owned { obj_type, data } => {
+            if obj_type != .Commit {
+                fail GitError { msg: "git object is not a commit" }
+            }
+            match (try bl_git_core.parse_commit(h, data.view_of(), hash_len)) {
+                .Ok(c) => move c,
+                .Err(e) => fail GitError { msg: e.msg },
+            }
+        },
+        .Shared { obj_type, data } => {
+            let parsed: Result<bl_git_core.Commit, GitError> = if obj_type != .Commit {
+                .Err(GitError { msg: "git object is not a commit" })
+            } else {
+                std.sync.Shared.with(data, { v =>
+                    match (try bl_git_core.parse_commit(h, v.view_of(), hash_len)) {
+                        .Ok(c) => .Ok(move c),
+                        .Err(e) => .Err(GitError { msg: e.msg }),
+                    }
+                })
+            }
+            std.sync.Shared.release(move data)
+            match move parsed {
+                .Ok(c) => move c,
+                .Err(e) => fail e,
+            }
+        },
+        .SkippedBinary | .TooLarge { .. } => fail GitError { msg: "unexpected outcome reading commit" },
+    }
+}
+
+/// Reads a Git tree object as a zero-copy `Shared<Vec<u8>>` (always caching trees <= 512 KiB).
+pub fn ObjectStore.read_tree(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+    mut scratch: StoreScratch,
+) -> std.sync.Shared<Vec<u8>> needs { std.sys.Fs } fails { GitError } {
+    let outcome = read_object_outcome(store, h, true, 0u64, false, false, mut scratch)?
+    match move outcome {
+        .Shared { obj_type, data } => {
+            if obj_type != .Tree {
+                std.sync.Shared.release(move data)
+                fail GitError { msg: "git object is not a tree" }
+            }
+            move data
+        },
+        .Owned { obj_type, data } => {
+            if obj_type != .Tree {
+                fail GitError { msg: "git object is not a tree" }
+            }
+            let shared = std.sync.Shared.new(move data)
+            let sz = std.sync.Shared.with(shared, { v => v.len() })
+            if sz <= MAX_CACHED_TREE_BYTES {
+                cache_put(store.cache_shards, h, .Tree, std.sync.Shared.share(shared), 3u8)
+            }
+            move shared
+        },
+        .SkippedBinary | .TooLarge { .. } => fail GitError { msg: "unexpected outcome reading tree" },
+    }
+}
+
+/// Reads and parses an annotated Git tag object.
+pub fn ObjectStore.read_tag(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+    mut scratch: StoreScratch,
+) -> bl_git_core.Tag needs { std.sys.Fs } fails { GitError } {
+    let hash_len = ObjectStore.hash_len(store)
+    let outcome = read_object_outcome(store, h, false, 0u64, false, false, mut scratch)?
+    match move outcome {
+        .Owned { obj_type, data } => {
+            if obj_type != .Tag {
+                fail GitError { msg: "git object is not a tag" }
+            }
+            match (try bl_git_core.parse_tag(h, data.view_of(), hash_len)) {
+                .Ok(t) => move t,
+                .Err(e) => fail GitError { msg: e.msg },
+            }
+        },
+        .Shared { obj_type, data } => {
+            let parsed: Result<bl_git_core.Tag, GitError> = if obj_type != .Tag {
+                .Err(GitError { msg: "git object is not a tag" })
+            } else {
+                std.sync.Shared.with(data, { v =>
+                    match (try bl_git_core.parse_tag(h, v.view_of(), hash_len)) {
+                        .Ok(t) => .Ok(move t),
+                        .Err(e) => .Err(GitError { msg: e.msg }),
+                    }
+                })
+            }
+            std.sync.Shared.release(move data)
+            match move parsed {
+                .Ok(t) => move t,
+                .Err(e) => fail e,
+            }
+        },
+        .SkippedBinary | .TooLarge { .. } => fail GitError { msg: "unexpected outcome reading tag" },
+    }
+}
+
+/// Returns `(ObjectType, uncompressed_size)` without inflating full blob bodies.
+pub fn ObjectStore.read_object_header(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+    mut scratch: StoreScratch,
+) -> (bl_git_core.ObjectType, u64) needs { std.sys.Fs } fails { GitError } {
+    if cache_peek_header(store.cache_shards, h) is .Some(pair) {
+        return pair
+    }
+    match locate_in_packs(store, h) {
+        .Some((start_pack, start_off)) => {
+            let cur_pack = start_pack
+            let cur_off = start_off
+            let first_hdr = pack_read_record_header(store, cur_pack, cur_off)?
+            if !bl_git_core.ObjectType.is_delta(first_hdr.obj_type) {
+                return (first_hdr.obj_type, first_hdr.size)
+            }
+            let data_off = cur_off + first_hdr.header_len
+            let rec_end = pack_next_offset(store, cur_pack, cur_off)
+            pack_inflate_prefix_into(store, cur_pack, data_off, rec_end, 20u64, mut scratch)?
+            let ds_res: Result<(u64, u64, u64), bl_git_core.CoreError> =
+                try bl_git_core.parse_delta_sizes(scratch.prefix_buf.view_of())
+            let (_, dst_size, _) = match ds_res {
+                .Ok(v) => v,
+                .Err(e) => fail GitError { msg: e.msg },
+            }
+
+            let hdr = first_hdr
+            for _ in 0u64..MAX_DELTA_CHAIN {
+                if hdr.obj_type == .OfsDelta {
+                    cur_off = hdr.base_offset
+                    hdr = pack_read_record_header(store, cur_pack, cur_off)?
+                    if !bl_git_core.ObjectType.is_delta(hdr.obj_type) {
+                        return (hdr.obj_type, dst_size)
+                    }
+                } else {
+                    let base_id = hdr.base_hash
+                    if cache_peek_header(store.cache_shards, base_id) is .Some((t, _)) {
+                        return (t, dst_size)
+                    }
+                    match locate_in_packs(store, base_id) {
+                        .Some((np, noff)) => {
+                            cur_pack = np
+                            cur_off = noff
+                            hdr = pack_read_record_header(store, cur_pack, cur_off)?
+                            if !bl_git_core.ObjectType.is_delta(hdr.obj_type) {
+                                return (hdr.obj_type, dst_size)
+                            }
+                        },
+                        .None => {
+                            let .Some((fd, flen)) = open_loose_object_fd(store, base_id)? else {
+                                fail store_missing_err(store, base_id)
+                            }
+                            defer std.sys.Fs.close_quiet(move fd)
+                            let (t, _) = read_loose_header_from_fd(fd, flen, mut scratch)?
+                            return (t, dst_size)
+                        },
+                    }
+                }
+            }
+            fail GitError { msg: "git object type delta chain exceeds $MAX_DELTA_CHAIN" }
+        },
+        .None => {
+            let .Some((fd, flen)) = open_loose_object_fd(store, h)? else {
+                fail store_missing_err(store, h)
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            read_loose_header_from_fd(fd, flen, mut scratch)?
+        },
+    }
+}
+
+/// Zero-copy blob reader for secret scanning with leaf caching, `max_blob_bytes` enforcement,
+/// and early binary skipping (non-delta pack blobs >64 KiB, loose blobs, final delta >=1 MiB).
+pub fn ObjectStore.read_blob_ref(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+    skip_binary_non_archive: bool,
+    path_maybe_archive: bool,
+    mut scratch: StoreScratch,
+) -> BlobRef needs { std.sys.Fs } fails { GitError } {
+    let do_skip_binary = skip_binary_non_archive && !path_maybe_archive
+    let max_blob = store_max_blob_bytes(store)
+    let outcome = read_object_outcome(
+        store,
+        h,
+        true,
+        max_blob,
+        do_skip_binary,
+        true,
+        mut scratch,
+    )?
+    match move outcome {
+        .SkippedBinary => BlobRef.SkippedBinary,
+        .TooLarge { size } => BlobRef.TooLarge { size: size },
+        .Owned { obj_type, data } => {
+            if obj_type != .Blob {
+                fail GitError { msg: "git object is not a blob" }
+            }
+            if do_skip_binary {
+                let dv = data.view_of()
+                if bl_git_core.is_binary(dv) && !maybe_archive_magic(dv) {
+                    return BlobRef.SkippedBinary
+                }
+            }
+            BlobRef.Owned { data: move data }
+        },
+        .Shared { obj_type, data } => {
+            if obj_type != .Blob {
+                std.sync.Shared.release(move data)
+                fail GitError { msg: "git object is not a blob" }
+            }
+            if do_skip_binary {
+                let is_bin = std.sync.Shared.with(data, { v =>
+                    let bv = v.view_of()
+                    bl_git_core.is_binary(bv) && !maybe_archive_magic(bv)
+                })
+                if is_bin {
+                    std.sync.Shared.release(move data)
+                    return BlobRef.SkippedBinary
+                }
+            }
+            BlobRef.Cached { data: move data }
+        },
+    }
+}
+
+/// Reads a blob for secret scanning with `max_blob_bytes` enforcement and early binary skipping
+/// (for non-delta pack blobs >64 KiB, loose blobs, and final delta links >=1 MiB).
+pub fn ObjectStore.read_blob_for_scan(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+    skip_binary_non_archive: bool,
+    path_maybe_archive: bool,
+    mut scratch: StoreScratch,
+) -> BlobReadResult needs { std.sys.Fs } fails { GitError } {
+    let b = ObjectStore.read_blob_ref(store, h, skip_binary_non_archive, path_maybe_archive, mut scratch)?
+    match move b {
+        .SkippedBinary => BlobReadResult.SkippedBinary,
+        .TooLarge { size } => BlobReadResult.TooLarge { size: size },
+        .Owned { data } => BlobReadResult.Bytes { data: move data },
+        .Cached { data } => {
+            let copied: Vec<u8> = std.sync.Shared.with(data, { v =>
+                let out: Vec<u8> = Vec.with_capacity_u8(v.len())
+                out.push_bytes(v.view_of())
+                move out
+            })
+            std.sync.Shared.release(move data)
+            BlobReadResult.Bytes { data: move copied }
+        },
+    }
+}
+
+/// Reads a raw blob up to `max_bytes` without caching the leaf blob (returns `.None` if oversize).
+pub fn ObjectStore.read_blob_raw(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+    max_bytes: u64,
+    mut scratch: StoreScratch,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { GitError } {
+    let outcome = read_object_outcome(store, h, false, max_bytes, false, true, mut scratch)?
+    match move outcome {
+        .TooLarge { .. } | .SkippedBinary => .None,
+        .Owned { obj_type, data } => {
+            if obj_type != .Blob {
+                fail GitError { msg: "git object is not a blob" }
+            }
+            .Some(move data)
+        },
+        .Shared { obj_type, data } => {
+            if obj_type != .Blob {
+                std.sync.Shared.release(move data)
+                fail GitError { msg: "git object is not a blob" }
+            }
+            let copied: Vec<u8> = std.sync.Shared.with(data, { v =>
+                let out: Vec<u8> = Vec.with_capacity_u8(v.len())
+                out.push_bytes(v.view_of())
+                move out
+            })
+            std.sync.Shared.release(move data)
+            .Some(move copied)
+        },
+    }
+}
+
+/// Returns a commit's parents, or an empty vector if `c.hash` is a shallow clone boundary.
+pub fn ObjectStore.commit_parents(store: ObjectStore, c: bl_git_core.Commit) -> Vec<bl_git_core.Hash> {
+    let is_shallow_boundary = std.sync.Shared.with(store.meta, { m =>
+        m.layout.shallow.contains(c.hash)
+    })
+    if is_shallow_boundary {
+        return Vec.new<bl_git_core.Hash>()
+    }
+    let out: Vec<bl_git_core.Hash> = Vec.with_capacity(c.parents.len())
+    for p in c.parents {
+        out.push(p)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Abbreviated Hash Prefix Resolution & Tag Peeling
+// ---------------------------------------------------------------------------
+
+priv fn hash_matches_hex_prefix(h: bl_git_core.Hash, lower_prefix: [u8]) -> bool {
+    let full_bytes = lower_prefix.len / 2u64
+    for i in 0u64..full_bytes {
+        let hi = std.enc.HEX_VALUES[lower_prefix[i * 2u64].to_u64()]
+        let lo = std.enc.HEX_VALUES[lower_prefix[i * 2u64 + 1u64].to_u64()]
+        if h.bytes[i] != ((hi << 4u8) | lo) {
+            return false
+        }
+    }
+    if (lower_prefix.len & 1u64) != 0u64 {
+        let hi = std.enc.HEX_VALUES[lower_prefix[full_bytes * 2u64].to_u64()]
+        if (h.bytes[full_bytes] >> 4u8) != hi {
+            return false
+        }
+    }
+    true
+}
+
+priv fn collect_pack_prefix_matches(
+    idx: bl_git_core.PackIndex,
+    lower_prefix: [u8],
+    mut seen: Set<bl_git_core.Hash>,
+    mut out: Vec<bl_git_core.Hash>,
+) {
+    if lower_prefix.len == 0u64 {
+        return
+    }
+    let first_lo: u64 = if lower_prefix.len == 1u64 {
+        let nib = std.enc.HEX_VALUES[lower_prefix[0].to_u64()].to_u64()
+        nib << 4u64
+    } else {
+        let hi = std.enc.HEX_VALUES[lower_prefix[0].to_u64()].to_u64()
+        let lo = std.enc.HEX_VALUES[lower_prefix[1].to_u64()].to_u64()
+        (hi << 4u64) | lo
+    }
+    let first_hi: u64 = if lower_prefix.len == 1u64 {
+        first_lo + 15u64
+    } else {
+        first_lo
+    }
+
+    let lo: u64 = if first_lo > 0u64 {
+        idx.fanout[first_lo - 1u64].to_u64()
+    } else {
+        0u64
+    }
+    let hi: u64 = idx.fanout[first_hi].to_u64()
+
+    if lower_prefix.len >= 4u64 {
+        let target: [u8; 32] = [0u8; 32]
+        let full_b = lower_prefix.len / 2u64
+        for i in 0u64..full_b {
+            let h1 = std.enc.HEX_VALUES[lower_prefix[i * 2u64].to_u64()]
+            let l1 = std.enc.HEX_VALUES[lower_prefix[i * 2u64 + 1u64].to_u64()]
+            target[i] = (h1 << 4u8) | l1
+        }
+        if (lower_prefix.len & 1u64) != 0u64 {
+            let h1 = std.enc.HEX_VALUES[lower_prefix[full_b * 2u64].to_u64()]
+            target[full_b] = h1 << 4u8
+        }
+        let target_h = bl_git_core.Hash { bytes: target, len: idx.hash_len }
+        let l = lo
+        let r = hi
+        while l < r {
+            let mid = l + (r - l) / 2u64
+            let mh = bl_git_core.PackIndex.entry_hash(idx, mid)
+            if bl_git_core.Hash.cmp(mh, target_h) is std.Ordering.Less {
+                l = mid + 1u64
+            } else {
+                r = mid
+            }
+        }
+        lo = l
+    }
+
+    let i = lo
+    while i < hi {
+        let h = bl_git_core.PackIndex.entry_hash(idx, i)
+        if hash_matches_hex_prefix(h, lower_prefix) {
+            if !seen.contains(h) {
+                seen.insert(h)
+                out.push(h)
+            }
+        } else if lower_prefix.len >= 4u64 {
+            break
+        }
+        i += 1u64
+    }
+}
+
+priv fn collect_hashes_with_prefix(
+    store: ObjectStore,
+    hex_prefix: str,
+) -> Vec<bl_git_core.Hash> needs { std.sys.Fs } fails { GitError } {
+    let hash_hex_len = ObjectStore.hash_len(store).to_u64() * 2u64
+    let lower = std.text.ascii_lower_str(hex_prefix)
+    let lb: [u8] = lower
+    if lb.len == 0u64 || lb.len > hash_hex_len {
+        return Vec.new<bl_git_core.Hash>()
+    }
+    for i in 0u64..lb.len {
+        if !std.text.is_ascii_hexdigit(lb[i]) {
+            return Vec.new<bl_git_core.Hash>()
+        }
+    }
+
+    let seen: Set<bl_git_core.Hash> = Set.new()
+    let out: Vec<bl_git_core.Hash> = Vec.new()
+
+    if lb.len == hash_hex_len {
+        let h_res: Result<bl_git_core.Hash, bl_git_core.CoreError> =
+            try bl_git_core.Hash.from_hex(lower)
+        let .Ok(h) = h_res else {
+            return out
+        }
+        if locate_in_packs(store, h) is .Some(_) {
+            out.push(h)
+            return out
+        }
+        if open_loose_object_fd(store, h)? is .Some((fd, _)) {
+            std.sys.Fs.close_quiet(move fd)
+            out.push(h)
+        }
+        return out
+    }
+
+    std.sync.Shared.with(store.packs, { packs =>
+        for p in packs {
+            collect_pack_prefix_matches(p.index, lb, mut seen, mut out)
+        }
+    })
+
+    let fanout_dirs: Vec<str> = Vec.new()
+    if lb.len == 1u64 {
+        let hex_chars: [u8; 16] = [
+            48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+            56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+        ]
+        for k in 0u64..16u64 {
+            let db = std.bytes.Bytes.with_capacity(2u64)
+            db.push_byte(lb[0])
+            db.push_byte(hex_chars[k])
+            fanout_dirs.push(db.into_str_lossy())
+        }
+    } else {
+        fanout_dirs.push(std.text.from_utf8_lossy(lb[0u64..2u64]))
+    }
+
+    let loose_res: Result<(), GitError> = std.sync.Shared.with(store.meta, { m =>
+        for obj_dir in m.layout.object_dirs {
+            for fdir in fanout_dirs {
+                let dir_path = std.path.join(obj_dir, fdir)
+                let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(dir_path)
+                match st_res {
+                    .Ok(st) => {
+                        if !(st.kind is std.sys.FileKind.Dir) {
+                            return .Err(GitError { msg: "loose object directory \"$fdir\" is not a directory" })
+                        }
+                    },
+                    .Err(err) => {
+                        if err.kind is std.sys.IoKind.NotFound || err.kind is std.sys.IoKind.NotDir {
+                            continue
+                        }
+                        return .Err(io_err_msg("failed to stat loose object directory", err))
+                    },
+                }
+                let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> =
+                    try std.sys.Fs.list(dir_path)
+                let entries = match move list_res {
+                    .Ok(es) => move es,
+                    .Err(err) => {
+                        if err.kind is std.sys.IoKind.NotFound || err.kind is std.sys.IoKind.NotDir {
+                            continue
+                        }
+                        return .Err(io_err_msg("failed to list loose object directory", err))
+                    },
+                }
+                for e in move entries {
+                    let full_hex = "$fdir${e.name}"
+                    if full_hex.len() == hash_hex_len
+                        && full_hex.starts_with(lower)
+                        && is_hex_str_len(full_hex, hash_hex_len)
+                    {
+                        if !(e.kind is std.sys.FileKind.File) {
+                            return .Err(GitError { msg: "loose object $full_hex is not a regular file" })
+                        }
+                        if (try bl_git_core.Hash.from_hex(full_hex)) is .Ok(h) {
+                            if !seen.contains(h) {
+                                seen.insert(h)
+                                out.push(h)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Ok(())
+    })
+    if loose_res is .Err(err) {
+        fail err
+    }
+
+    out
+}
+
+/// Resolves an abbreviated or full hex hash prefix across packs and loose objects.
+/// Fails if multiple distinct objects match the prefix.
+pub fn ObjectStore.resolve_hash_prefix(
+    store: ObjectStore,
+    hex_prefix: str,
+) -> Option<bl_git_core.Hash> needs { std.sys.Fs } fails { GitError } {
+    let matches = collect_hashes_with_prefix(store, hex_prefix)?
+    if matches.is_empty() {
+        .None
+    } else if matches.len() == 1u64 {
+        .Some(matches[0])
+    } else {
+        fail GitError { msg: "ambiguous object hash prefix: $hex_prefix" }
+    }
+}
+
+/// Peels up to 32 nested annotated tags to a commit hash; returns `.None` for blobs, trees, or absent objects.
+pub fn ObjectStore.peel_to_commit(
+    store: ObjectStore,
+    h: bl_git_core.Hash,
+    mut scratch: StoreScratch,
+) -> Option<bl_git_core.Hash> needs { std.sys.Fs } fails { GitError } {
+    let is_partial = std.sync.Shared.with(store.meta, { m => m.layout.partial_clone })
+    let cur = h
+    for _ in 0u64..MAX_TAG_NESTING {
+        let hdr_res: Result<(bl_git_core.ObjectType, u64), GitError> =
+            try ObjectStore.read_object_header(store, cur, mut scratch)
+        let (obj_type, _) = match hdr_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                if is_partial {
+                    fail err
+                }
+                if err.msg.starts_with("git object not found:") {
+                    return .None
+                }
+                fail err
+            },
+        }
+        if obj_type == .Commit {
+            return .Some(cur)
+        }
+        if obj_type != .Tag {
+            return .None
+        }
+        let tag = ObjectStore.read_tag(store, cur, mut scratch)?
+        cur = tag.target
+    }
+    fail GitError { msg: "annotated tag nesting exceeds $MAX_TAG_NESTING levels" }
+}
+
+// ---------------------------------------------------------------------------
+// Blob Enumeration Across All Packs & Loose Objects
+// ---------------------------------------------------------------------------
+
+priv fn obj_type_to_u8(t: bl_git_core.ObjectType) -> u8 {
+    match t {
+        .Commit => 1u8,
+        .Tree => 2u8,
+        .Blob => 3u8,
+        .Tag => 4u8,
+        _ => 0u8,
+    }
+}
+
+/// Enumerates all unique blob hashes across all packfiles and loose object directories
+/// without decompressing blob bodies (uses sequential pack-order header walks).
+pub fn ObjectStore.all_blob_hashes(
+    store: ObjectStore,
+    mut scratch: StoreScratch,
+) -> Vec<bl_git_core.Hash> needs { std.sys.Fs } fails { GitError } {
+    let seen: Set<bl_git_core.Hash> = Set.new()
+    let out: Vec<bl_git_core.Hash> = Vec.new()
+
+    // 1. Walk each pack in offset order via PackRevIndex so OFS_DELTA base types
+    // are already resolved in O(1) from earlier entries in the same pack.
+    let num_packs = ObjectStore.pack_count(store)
+    for pi in 0u64..num_packs {
+        let n = std.sync.Shared.with(store.packs, { packs => packs[pi].rev.positions.len() })
+        let types: Vec<u8> = Vec.with_capacity_u8(n)
+        for _ in 0u64..n {
+            types.push(0u8)
+        }
+        for order_i in 0u64..n {
+            let (idx_pos, off) = std.sync.Shared.with(store.packs, { packs =>
+                let p = packs[pi]
+                let pos = p.rev.positions[order_i].to_u64()
+                (pos, bl_git_core.PackIndex.entry_offset(p.index, pos))
+            })
+            let hdr = pack_read_record_header(store, pi, off)?
+            let resolved_code: u8 = if !bl_git_core.ObjectType.is_delta(hdr.obj_type) {
+                obj_type_to_u8(hdr.obj_type)
+            } else if hdr.obj_type == .OfsDelta {
+                let base_idx_opt: Option<u64> = std.sync.Shared.with(store.packs, { packs =>
+                    let p = packs[pi]
+                    let lo: u64 = 0u64
+                    let hi: u64 = order_i
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2u64
+                        let mpos = p.rev.positions[mid].to_u64()
+                        let moff = bl_git_core.PackIndex.entry_offset(p.index, mpos)
+                        if moff < hdr.base_offset {
+                            lo = mid + 1u64
+                        } else if moff > hdr.base_offset {
+                            hi = mid
+                        } else {
+                            return .Some(mid)
+                        }
+                    }
+                    .None
+                })
+                match base_idx_opt {
+                    .Some(mid) => types[mid],
+                    .None => 0u8,
+                }
+            } else {
+                let (bt, _) = ObjectStore.read_object_header(store, hdr.base_hash, mut scratch)?
+                obj_type_to_u8(bt)
+            }
+            types[order_i] = resolved_code
+            if resolved_code == 3u8 {
+                let h = std.sync.Shared.with(store.packs, { packs =>
+                    bl_git_core.PackIndex.entry_hash(packs[pi].index, idx_pos)
+                })
+                if !seen.contains(h) {
+                    seen.insert(h)
+                    out.push(h)
+                }
+            }
+        }
+    }
+
+    // 2. Walk loose object fanout directories (00..ff) across all object_dirs.
+    let hash_hex_len = ObjectStore.hash_len(store).to_u64() * 2u64
+    let loose_res: Result<(), GitError> = std.sync.Shared.with(store.meta, { m =>
+        for obj_dir in m.layout.object_dirs {
+            let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> =
+                try std.sys.Fs.list(obj_dir)
+            let top_entries = match move list_res {
+                .Ok(es) => move es,
+                .Err(err) => {
+                    if err.kind is std.sys.IoKind.NotFound || err.kind is std.sys.IoKind.NotDir {
+                        continue
+                    }
+                    return .Err(io_err_msg("failed to list objects directory", err))
+                },
+            }
+            for te in move top_entries {
+                let dname = te.name
+                if !is_hex_str_len(dname, 2u64) {
+                    continue
+                }
+                if !(te.kind is std.sys.FileKind.Dir) {
+                    return .Err(GitError { msg: "loose object directory \"$dname\" is not a directory" })
+                }
+                let fan_path = std.path.join(obj_dir, dname)
+                let sub_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> =
+                    try std.sys.Fs.list(fan_path)
+                let sub_entries = match move sub_res {
+                    .Ok(es) => move es,
+                    .Err(err) => {
+                        if err.kind is std.sys.IoKind.NotFound || err.kind is std.sys.IoKind.NotDir {
+                            continue
+                        }
+                        return .Err(io_err_msg("failed to list loose object fanout directory", err))
+                    },
+                }
+                for se in move sub_entries {
+                    let full_hex = "$dname${se.name}"
+                    if !is_hex_str_len(full_hex, hash_hex_len) {
+                        continue
+                    }
+                    if !(se.kind is std.sys.FileKind.File) {
+                        return .Err(GitError { msg: "loose object $full_hex is not a regular file" })
+                    }
+                    let .Ok(h) = (try bl_git_core.Hash.from_hex(full_hex)) else {
+                        continue
+                    }
+                    if seen.contains(h) {
+                        continue
+                    }
+                    let loose_path = std.path.join(fan_path, se.name)
+                    let fd_res: Result<std.os.Fd, std.sys.IoError> =
+                        try std.sys.Fs.open(loose_path, std.sys.OpenHow.ReadNonBlock)
+                    let fd = match move fd_res {
+                        .Ok(f) => f,
+                        .Err(err) => {
+                            if err.kind is std.sys.IoKind.NotFound {
+                                continue
+                            }
+                            return .Err(io_err_msg("failed to open loose object", err))
+                        },
+                    }
+                    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+                    let hdr_res: Result<(bl_git_core.ObjectType, u64), GitError> = match st_res {
+                        .Ok(st) => {
+                            if !(st.kind is std.sys.FileKind.File) {
+                                .Err(GitError { msg: "loose object $full_hex is not a regular file" })
+                            } else {
+                                try read_loose_header_from_fd(fd, st.len, mut scratch)
+                            }
+                        },
+                        .Err(err) => .Err(io_err_msg("failed to stat loose object", err)),
+                    }
+                    std.sys.Fs.close_quiet(move fd)
+                    match hdr_res {
+                        .Ok((obj_type, _)) => {
+                            if obj_type == .Blob {
+                                seen.insert(h)
+                                out.push(h)
+                            }
+                        },
+                        .Err(e) => return .Err(e),
+                    }
+                }
+            }
+        }
+        .Ok(())
+    })
+    if loose_res is .Err(err) {
+        fail err
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Git Revision Resolution (matches sources/gogit/revisions.go)
+// ---------------------------------------------------------------------------
+
+priv fn resolve_revision_base(
+    store: ObjectStore,
+    refs: RefStore,
+    base: str,
+    mut scratch: StoreScratch,
+) -> bl_git_core.Commit needs { std.sys.Fs } fails { GitError } {
+    let hash_hex_len = ObjectStore.hash_len(store).to_u64() * 2u64
+    let bb: [u8] = base
+
+    // 1. Authoritative full object ID (never falls back to same-named branch).
+    if bb.len == hash_hex_len && is_hex_str_len(base, hash_hex_len) {
+        let h_res: Result<bl_git_core.Hash, bl_git_core.CoreError> =
+            try bl_git_core.Hash.from_hex(base)
+        let h = match h_res {
+            .Ok(v) => v,
+            .Err(_) => fail GitError { msg: "invalid revision: $base" },
+        }
+        let .Some(commit_h) = ObjectStore.peel_to_commit(store, h, mut scratch)? else {
+            fail GitError { msg: "revision does not resolve to a commit: $base" }
+        }
+        return ObjectStore.read_commit(store, commit_h, mut scratch)?
+    }
+
+    // 2. Abbreviated hex prefix disambiguated among commits / tags peeling to commits.
+    if bb.len > 0u64 && bb.len < hash_hex_len && is_hex_str_len(base, bb.len) {
+        let cands = collect_hashes_with_prefix(store, base)?
+        let chosen: Option<bl_git_core.Hash> = .None
+        for cand_h in move cands {
+            if ObjectStore.peel_to_commit(store, cand_h, mut scratch)? is .Some(ch) {
+                match chosen {
+                    .None => {
+                        chosen = .Some(ch)
+                    },
+                    .Some(prev) => {
+                        if prev != ch {
+                            fail GitError { msg: "ambiguous revision \"$base\"" }
+                        }
+                    },
+                }
+            }
+        }
+        if chosen is .Some(commit_h) {
+            return ObjectStore.read_commit(store, commit_h, mut scratch)?
+        }
+    }
+
+    // 3. Ref search order matching gitrevisions(7) and sources/gogit/revisions.go.
+    let candidates: [str; 6] = [
+        base.clone(),
+        "refs/$base",
+        "refs/tags/$base",
+        "refs/heads/$base",
+        "refs/remotes/$base",
+        "refs/remotes/$base/HEAD",
+    ]
+    for i in 0u64..6u64 {
+        if RefStore.resolve_ref(refs, candidates[i]) is .Some(target_h) {
+            let .Some(commit_h) = ObjectStore.peel_to_commit(store, target_h, mut scratch)? else {
+                fail GitError { msg: "reference does not resolve to a commit: $base" }
+            }
+            return ObjectStore.read_commit(store, commit_h, mut scratch)?
+        }
+    }
+
+    fail GitError { msg: "revision not found: $base" }
+}
+
+priv fn parse_rev_uint(bytes: [u8]) -> u64 fails { GitError } {
+    let acc: u64 = 0u64
+    for i in 0u64..bytes.len {
+        let c = bytes[i]
+        if c < 48u8 || c > 57u8 {
+            fail GitError { msg: "invalid Git revision number" }
+        }
+        let d = (c - 48u8).to_u64()
+        if acc > (1_000_000_000u64 - d) / 10u64 {
+            fail GitError { msg: "Git revision depth overflow" }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+/// Resolves a Git revision expression (`HEAD`, `@`, full/short SHA, ref names, `^`, `^n`,
+/// `~`, `~n`, `^{}`, `^{commit}`, `^{/regex}`, peeling annotated tags) to a commit hash.
+pub fn ObjectStore.resolve_revision(
+    store: ObjectStore,
+    refs: RefStore,
+    rev: str,
+    mut scratch: StoreScratch,
+) -> bl_git_core.Hash needs { std.sys.Fs } fails { GitError } {
+    let rb: [u8] = rev
+    let cut = rb.len
+    for i in 0u64..rb.len {
+        if rb[i] == 94u8 || rb[i] == 126u8 { // '^' or '~'
+            cut = i
+            break
+        }
+    }
+    let raw_base = std.text.from_utf8_lossy(rb[0u64..cut])
+    let base = if raw_base == "@" { "HEAD" } else { raw_base }
+    if base.is_empty() {
+        fail GitError { msg: "empty Git revision" }
+    }
+
+    let cur = resolve_revision_base(store, refs, base, mut scratch)?
+    let pos = cut
+    while pos < rb.len {
+        let op = rb[pos]
+        pos += 1u64
+        if op != 94u8 && op != 126u8 {
+            fail GitError { msg: "unsupported Git revision suffix" }
+        }
+        if op == 94u8 && pos < rb.len && rb[pos] == 123u8 { // '{'
+            let close = std.bytes.find_byte(rb, pos + 1u64, rb.len, 125u8) // '}'
+            if close >= rb.len {
+                fail GitError { msg: "unterminated Git revision suffix" }
+            }
+            let selector = std.text.from_utf8_lossy(rb[pos + 1u64..close])
+            pos = close + 1u64
+            if selector.is_empty() || selector == "commit" {
+                continue
+            }
+            if !selector.starts_with("/") {
+                fail GitError { msg: "revision must resolve to a commit" }
+            }
+            let sb: [u8] = selector
+            let pat_start: u64 = 1u64
+            let negate = false
+            if sb.len >= 3u64 && sb[1] == 33u8 && sb[2] == 45u8 { // "!-"
+                negate = true
+                pat_start = 3u64
+            } else if sb.len >= 3u64 && sb[1] == 33u8 && sb[2] == 33u8 { // "!!"
+                pat_start = 2u64
+            } else if sb.len >= 2u64 && sb[1] == 33u8 { // "!"
+                fail GitError { msg: "unsupported Git message search modifier" }
+            }
+            let pattern = std.text.from_utf8_lossy(sb[pat_start..sb.len])
+            let m_res: Result<regex.Matcher, regex.Refused> =
+                try regex.Matcher.compile(pattern, regex.CompileOptions {})
+            let matcher = match move m_res {
+                .Ok(m) => move m,
+                .Err(_) => fail GitError { msg: "invalid revision search regex: $pattern" },
+            }
+            let pending: Vec<bl_git_core.Hash> = Vec.new()
+            pending.push(cur.hash)
+            let visited: Set<bl_git_core.Hash> = Set.new()
+            let found = false
+            while !pending.is_empty() {
+                let pop_res: Result<bl_git_core.Hash, std.NotFound> = try pending.pop()
+                let .Ok(cid) = pop_res else { break }
+                if visited.contains(cid) {
+                    continue
+                }
+                visited.insert(cid)
+                let cand = ObjectStore.read_commit(store, cid, mut scratch)?
+                let matched = matcher.is_match_bytes_at(cand.message, 0u64)
+                if matched != negate {
+                    cur = move cand
+                    found = true
+                    break
+                }
+                let parents = ObjectStore.commit_parents(store, cand)
+                let pi = parents.len()
+                while pi > 0u64 {
+                    pi -= 1u64
+                    pending.push(parents[pi])
+                }
+            }
+            if !found {
+                fail GitError { msg: "no commit message matches \"$pattern\"" }
+            }
+            continue
+        }
+
+        let num_start = pos
+        while pos < rb.len && rb[pos] >= 48u8 && rb[pos] <= 57u8 {
+            pos += 1u64
+        }
+        let depth: u64 = if pos > num_start {
+            parse_rev_uint(rb[num_start..pos])?
+        } else {
+            1u64
+        }
+
+        if op == 94u8 { // '^'
+            if depth == 0u64 {
+                continue
+            }
+            let parents = ObjectStore.commit_parents(store, cur)
+            if depth > parents.len() {
+                fail GitError { msg: "commit has fewer than $depth parents" }
+            }
+            cur = ObjectStore.read_commit(store, parents[depth - 1u64], mut scratch)?
+        } else { // '~'
+            for _ in 0u64..depth {
+                let parents = ObjectStore.commit_parents(store, cur)
+                if parents.is_empty() {
+                    fail GitError { msg: "commit has no parent for revision $rev" }
+                }
+                cur = ObjectStore.read_commit(store, parents[0], mut scratch)?
+            }
+        }
+    }
+
+    cur.hash
+}

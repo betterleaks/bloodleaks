@@ -1,0 +1,489 @@
+namespace bloodleaks
+
+priv const REDACT_READ_CHUNK_FILE: u64 = 262_144u64
+priv const REDACT_READ_CHUNK_STDIN: u64 = 8_192u64
+priv const REDACT_MAX_LINE_WAVE: u64 = 256u64
+priv const GO_BUFIO_DEFAULT_SIZE: u64 = 4_096u64
+
+/// Computes the next streaming chunk length matching Go `sources/internal/stream.Read`
+/// (including `bufio.NewReader`'s 4 KiB lookahead buffer state across chunks).
+pub fn next_redact_stream_chunk(data: [u8], eof: bool, mut bufio_rem: u64) -> u64 {
+    let n = data.len
+    if n == 0u64 {
+        return 0u64
+    }
+    let target_init: u64 = if bufio_rem > 0u64 {
+        let take = if bufio_rem < bl_types.CHUNK_BUFFER_SIZE { bufio_rem } else { bl_types.CHUNK_BUFFER_SIZE }
+        if take < n {
+            bufio_rem -= take
+            take
+        } else {
+            bufio_rem = 0u64
+            n
+        }
+    } else {
+        bl_types.CHUNK_BUFFER_SIZE
+    }
+    let init_end = if target_init < n { target_init } else { n }
+    let end = next_chunk_end(data, 0u64, target_init, bl_types.CHUNK_MAX_PEEK_SIZE)
+    let peek_consumed = if end > init_end { end - init_end } else { 0u64 }
+    if peek_consumed > 0u64 {
+        let mod_rem = peek_consumed % GO_BUFIO_DEFAULT_SIZE
+        let left_in_fill = if mod_rem == 0u64 { 0u64 } else { GO_BUFIO_DEFAULT_SIZE - mod_rem }
+        if eof {
+            let rem_after = n - end
+            bufio_rem = if left_in_fill < rem_after { left_in_fill } else { rem_after }
+        } else {
+            bufio_rem = left_in_fill
+        }
+    }
+    end
+}
+
+pub fn parse_set_attr_values(values: Vec<str>) -> Map<str, str> fails { CliParseError } {
+    let out: Map<str, str> = Map.new()
+    for val in values {
+        let b: [u8] = val
+        let eq = std.bytes.find_byte(b, 0u64, b.len, 61u8)
+        if eq >= b.len {
+            fail CliParseError { msg: "invalid --set-attr value \"$val\": expected key=value" }
+        }
+        let k: str = val[0u64..eq].trim().clone()
+        let v: str = val[(eq + 1u64)..b.len].clone()
+        if k.is_empty() {
+            fail CliParseError { msg: "invalid --set-attr value \"$val\": attribute name must not be empty" }
+        }
+        out.insert(k, v)
+    }
+    move out
+}
+
+priv fn default_redact_workers(jobs: u64) -> u64 needs { std.tasks.Tasks } {
+    let pool_width = std.tasks.Tasks.width()
+    let carrier_cap = std.tasks.Tasks.carrier_limit()
+    let def_w = if pool_width > 0u64 { pool_width } else { 1u64 }
+    let w = if jobs > 0u64 { jobs } else { def_w }
+    let max_w = if carrier_cap > 0u64 { carrier_cap } else { 1u64 }
+    let clamped = if w > max_w { max_w } else { w }
+    if clamped == 0u64 { 1u64 } else { clamped }
+}
+
+priv struct RedactWaveState {
+    items: Vec<Vec<u8>>,
+    spans: Vec<Option<Vec<bl_scan.SpanValue>>>,
+    error_msg: Option<str>,
+    next_idx: u64,
+}
+
+priv fn run_redact_wave_worker(
+    redactor: std.sync.Shared<bl_redact.Redactor>,
+    shared_cache: bl_scan.SharedCache,
+    attrs_sh: std.sync.Shared<Map<str, str>>,
+    wave: std.sync.Shared<std.sync.Mutex<RedactWaveState>>,
+) -> u64 {
+    let ws = std.sync.Shared.with<bl_redact.Redactor, bl_scan.WorkerScratch>(redactor, |r: bl_redact.Redactor| -> bl_scan.WorkerScratch {
+        r.new_worker_scratch(bl_scan.SharedCache.share(shared_cache))
+    })
+    defer bl_scan.WorkerScratch.release(move ws)
+
+    loop {
+        let job_opt: Option<(u64, Vec<u8>)> = std.sync.Shared.with_mutex<RedactWaveState, Option<(u64, Vec<u8>)>>(wave, |mut st: RedactWaveState| -> Option<(u64, Vec<u8>)> {
+            if st.error_msg is .Some {
+                return .None
+            }
+            if st.next_idx >= st.items.len() {
+                return .None
+            }
+            let idx = st.next_idx
+            st.next_idx += 1u64
+            .Some((idx, st.items[idx].clone()))
+        })
+        let (idx, chunk) = match move job_opt {
+            .Some(j) => move j,
+            .None => break,
+        }
+
+        let res: Result<Vec<bl_scan.SpanValue>, bl_redact.RedactError> = std.sync.Shared.with<bl_redact.Redactor, Result<Vec<bl_scan.SpanValue>, bl_redact.RedactError>>(redactor, |r: bl_redact.Redactor| -> Result<Vec<bl_scan.SpanValue>, bl_redact.RedactError> {
+            std.sync.Shared.with<Map<str, str>, Result<Vec<bl_scan.SpanValue>, bl_redact.RedactError>>(attrs_sh, |attrs: Map<str, str>| -> Result<Vec<bl_scan.SpanValue>, bl_redact.RedactError> {
+                try { r.detect_spans(chunk.view_of(), attrs, mut ws)? }
+            })
+        })
+
+        match move res {
+            .Ok(sp) => {
+                std.sync.Shared.with_mutex<RedactWaveState, ()>(wave, |mut st: RedactWaveState| {
+                    st.spans[idx] = .Some(move sp)
+                })
+            },
+            .Err(err) => {
+                std.sync.Shared.with_mutex<RedactWaveState, ()>(wave, |mut st: RedactWaveState| {
+                    if st.error_msg is .None {
+                        st.error_msg = .Some(err.msg)
+                    }
+                })
+                break
+            },
+        }
+    }
+    0u64
+}
+
+/// Detects spans across `items` in parallel (using `workers` tasks when `items.len() >= 2` and
+/// `workers >= 2`), then renders them in strict input order with shared `labels` into `out`.
+priv fn process_redact_wave(
+    redactor: std.sync.Shared<bl_redact.Redactor>,
+    shared_cache: bl_scan.SharedCache,
+    attrs_sh: std.sync.Shared<Map<str, str>>,
+    move items: Vec<Vec<u8>>,
+    workers: u64,
+    mut inline_ws: bl_scan.WorkerScratch,
+    mut labels: bl_redact.LabelTable,
+    mut out: std.bytes.Bytes,
+) needs { std.tasks.Tasks } fails { bl_redact.RedactError } {
+    let n = items.len()
+    if n == 0u64 {
+        return
+    }
+
+    if workers <= 1u64 || n == 1u64 {
+        for i in 0u64..n {
+            let chunk = items[i].view_of()
+            let spans = std.sync.Shared.with<bl_redact.Redactor, Result<Vec<bl_scan.SpanValue>, bl_redact.RedactError>>(redactor, |r: bl_redact.Redactor| -> Result<Vec<bl_scan.SpanValue>, bl_redact.RedactError> {
+                std.sync.Shared.with<Map<str, str>, Result<Vec<bl_scan.SpanValue>, bl_redact.RedactError>>(attrs_sh, |attrs: Map<str, str>| -> Result<Vec<bl_scan.SpanValue>, bl_redact.RedactError> {
+                    try { r.detect_spans(chunk, attrs, mut inline_ws)? }
+                })
+            })?
+            if spans.is_empty() {
+                out.push_bytes(chunk)
+            } else {
+                let rendered = std.sync.Shared.with<bl_redact.Redactor, Vec<u8>>(redactor, |r: bl_redact.Redactor| -> Vec<u8> {
+                    r.render_bytes(chunk, spans.view_of(), mut labels)
+                })
+                out.push_bytes(rendered.view_of())
+            }
+        }
+        return
+    }
+
+    let spans_init: Vec<Option<Vec<bl_scan.SpanValue>>> = Vec.with_capacity(n)
+    for _ in 0u64..n { spans_init.push(.None) }
+    let wave = std.sync.Shared.new_mutex<RedactWaveState>(RedactWaveState {
+        items: move items,
+        spans: move spans_init,
+        error_msg: .None,
+        next_idx: 0u64,
+    })
+    defer std.sync.Shared.release_mutex<RedactWaveState>(move wave)
+
+    let eff_workers = if workers > n { n } else { workers }
+    let _ = std.tasks.run_workers<u64>(eff_workers, |_wid: u64| -> u64 {
+        run_redact_wave_worker(redactor, shared_cache, attrs_sh, wave)
+    })
+
+    let err_opt: Option<str> = std.sync.Shared.with_mutex<RedactWaveState, Option<str>>(wave, |mut st: RedactWaveState| -> Option<str> {
+        match st.error_msg {
+            .Some(m) => .Some(m.clone()),
+            .None => .None,
+        }
+    })
+    if err_opt is .Some(msg) {
+        fail bl_redact.RedactError { msg }
+    }
+
+    // Sequentially render in strict input order so `{n}` numbers are deterministic!
+    std.sync.Shared.with_mutex<RedactWaveState, ()>(wave, |mut st: RedactWaveState| {
+        for i in 0u64..st.items.len() {
+            let chunk = st.items[i].view_of()
+            match st.spans[i] {
+                .Some(sp) if !sp.is_empty() => {
+                    let rendered = std.sync.Shared.with<bl_redact.Redactor, Vec<u8>>(redactor, |r: bl_redact.Redactor| -> Vec<u8> {
+                        r.render_bytes(chunk, sp.view_of(), mut labels)
+                    })
+                    out.push_bytes(rendered.view_of())
+                },
+                _ => {
+                    out.push_bytes(chunk)
+                },
+            }
+        }
+    })
+}
+
+priv fn read_more_redact_bytes(
+    from_file: bool,
+    fd_opt: Option<std.os.Fd>,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if from_file {
+        if fd_opt is .Some(fd) {
+            return std.sys.Fs.read_some_max(fd, mut buf, max_bytes)?
+        }
+        return 0u64
+    }
+    std.sys.Stdio.read_in_max(mut buf, max_bytes)?
+}
+
+priv fn drain_prefix_bytes(mut buf: std.bytes.Bytes, count: u64) {
+    let cur = buf.len()
+    if count >= cur {
+        buf.clear()
+        return
+    }
+    let rem = buf.view_of()[count..cur].to_vec()
+    buf.clear()
+    buf.push_bytes(rem.view_of())
+}
+
+/// Core redaction pipeline supporting `--whole`, `--line-buffered`, and default chunked streaming
+/// modes over either an input file or stdin, writing directly to stdout with strict input order.
+pub fn run_redact_command(args: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let loaded_cfg = match try { resolve_config(args.config_path, "")? } {
+        .Ok(r) => move r,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: unable to load config: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+    let cfg = match try { bl_config.select_rules(loaded_cfg.cfg, args.disable_rules, args.isolate_rules)? } {
+        .Ok(c) => move c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: unable to apply rule selection: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+    let attrs = match try { parse_set_attr_values(args.redact_set_attrs)? } {
+        .Ok(m) => move m,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+
+    let file_path = if args.positionals.is_empty() { "" } else { args.positionals[0].clone() }
+    let from_file = !file_path.is_empty() && file_path != "-"
+    if from_file {
+        if attrs.get_view(bl_types.ATTR_PATH) is .None {
+            attrs.insert(bl_types.ATTR_PATH.clone(), file_path.clone())
+        }
+    }
+
+    let opts = bl_redact.RedactOptions.default()
+    opts.replacement = args.redact_replacement.clone()
+    opts.max_decode_depth = args.max_decode_depth
+    opts.min_confidence = args.confidence.clone()
+    let redactor = match try { bl_redact.Redactor.new(cfg, opts)? } {
+        .Ok(r) => move r,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        },
+    }
+
+    let fd_opt: Option<std.os.Fd> = if from_file {
+        match try { std.sys.Fs.open(file_path, std.sys.OpenHow.Read)? } {
+            .Ok(fd) => .Some(move fd),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: open \"$file_path\": ${format_io_error(err)}")
+                return EXIT_ERROR
+            },
+        }
+    } else {
+        .None
+    }
+    defer {
+        match move fd_opt {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd),
+            .None => {},
+        }
+    }
+
+    let shared_cache = redactor.new_shared_cache()
+    defer bl_scan.SharedCache.release(move shared_cache)
+    let inline_ws = redactor.new_worker_scratch(bl_scan.SharedCache.share(shared_cache))
+    defer bl_scan.WorkerScratch.release(move inline_ws)
+    let redactor_sh = std.sync.Shared.new<bl_redact.Redactor>(move redactor)
+    defer std.sync.Shared.release<bl_redact.Redactor>(move redactor_sh)
+    let attrs_sh = std.sync.Shared.new<Map<str, str>>(move attrs)
+    defer std.sync.Shared.release<Map<str, str>>(move attrs_sh)
+
+    let labels = bl_redact.LabelTable.new()
+    let workers = default_redact_workers(args.jobs)
+
+    // Mode 1: --whole (buffer entire input and redact as one fragment)
+    if args.redact_whole {
+        let all = std.bytes.Bytes.with_capacity(65_536u64)
+        loop {
+            let got = match try { read_more_redact_bytes(from_file, fd_opt, mut all, REDACT_READ_CHUNK_FILE)? } {
+                .Ok(n) => n,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: read input: ${format_io_error(err)}")
+                    return EXIT_ERROR
+                },
+            }
+            if got == 0u64 { break }
+        }
+        let out_res: Result<(Vec<u8>, bool), bl_redact.RedactError> = std.sync.Shared.with<bl_redact.Redactor, Result<(Vec<u8>, bool), bl_redact.RedactError>>(redactor_sh, |r: bl_redact.Redactor| -> Result<(Vec<u8>, bool), bl_redact.RedactError> {
+            std.sync.Shared.with<Map<str, str>, Result<(Vec<u8>, bool), bl_redact.RedactError>>(attrs_sh, |at: Map<str, str>| -> Result<(Vec<u8>, bool), bl_redact.RedactError> {
+                try { r.redact_fragment(all.view_of(), at, mut inline_ws, mut labels)? }
+            })
+        })
+        let (rendered, _) = match move out_res {
+            .Ok(pair) => move pair,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${err.msg}")
+                return EXIT_ERROR
+            },
+        }
+        return write_stdout_checked(rendered.view_of())
+    }
+
+    // Mode 2: --line-buffered (redact each line independently and flush immediately in order)
+    if args.redact_line_buffered {
+        let read_sz = if from_file { REDACT_READ_CHUNK_FILE } else { REDACT_READ_CHUNK_STDIN }
+        let buf = std.bytes.Bytes.with_capacity(read_sz)
+        let out_buf = std.bytes.Bytes.with_capacity(read_sz)
+        let eof = false
+        loop {
+            if !eof {
+                let got = match try { read_more_redact_bytes(from_file, fd_opt, mut buf, read_sz)? } {
+                    .Ok(n) => n,
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("error: read input: ${format_io_error(err)}")
+                        return EXIT_ERROR
+                    },
+                }
+                if got == 0u64 {
+                    eof = true
+                }
+            }
+
+            // Extract all complete `\n`-terminated lines (capped per wave for bounded memory)
+            let wave_lines: Vec<Vec<u8>> = Vec.new()
+            let consumed: u64 = 0u64
+            let view = buf.view_of()
+            while wave_lines.len() < REDACT_MAX_LINE_WAVE && consumed < view.len {
+                let nl = std.bytes.find_byte(view, consumed, view.len, 10u8)
+                if nl < view.len {
+                    let end = nl + 1u64
+                    wave_lines.push(view[consumed..end].to_vec())
+                    consumed = end
+                } else {
+                    break
+                }
+            }
+            if consumed > 0u64 {
+                drain_prefix_bytes(mut buf, consumed)
+            } else if eof && buf.len() > 0u64 {
+                wave_lines.push(buf.view_of().to_vec())
+                buf.clear()
+            }
+
+            if !wave_lines.is_empty() {
+                out_buf.clear()
+                let pres = try {
+                    process_redact_wave(
+                        redactor_sh,
+                        shared_cache,
+                        attrs_sh,
+                        move wave_lines,
+                        workers,
+                        mut inline_ws,
+                        mut labels,
+                        mut out_buf,
+                    )?
+                }
+                if pres is .Err(err) {
+                    std.sys.Stdio.eprintln("error: ${err.msg}")
+                    return EXIT_ERROR
+                }
+                if write_stdout_checked(out_buf.view_of()) != EXIT_OK {
+                    return EXIT_ERROR
+                }
+            }
+
+            if eof && buf.len() == 0u64 {
+                break
+            }
+        }
+        return EXIT_OK
+    }
+
+    // Mode 3: Default chunked streaming (exact Go sources.Reader 100KB + 25KB + 4KB bufio boundaries)
+    let min_fill: u64 = bl_types.CHUNK_BUFFER_SIZE + bl_types.CHUNK_MAX_PEEK_SIZE
+    let max_wave_chunks: u64 = if workers <= 1u64 { 1u64 } else { workers * 2u64 }
+    let buf = std.bytes.Bytes.with_capacity(min_fill + REDACT_READ_CHUNK_FILE)
+    let out_buf = std.bytes.Bytes.with_capacity(min_fill * 2u64)
+    let read_off: u64 = 0u64
+    let bufio_rem: u64 = 0u64
+    let eof = false
+
+    loop {
+        let wave_chunks: Vec<Vec<u8>> = Vec.new()
+        while wave_chunks.len() < max_wave_chunks {
+            let avail = buf.len() - read_off
+            if !eof && avail < min_fill {
+                if read_off > 0u64 {
+                    drain_prefix_bytes(mut buf, read_off)
+                    read_off = 0u64
+                }
+                while !eof && buf.len() < min_fill {
+                    let got = match try { read_more_redact_bytes(from_file, fd_opt, mut buf, REDACT_READ_CHUNK_FILE)? } {
+                        .Ok(n) => n,
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("error: read input: ${format_io_error(err)}")
+                            return EXIT_ERROR
+                        },
+                    }
+                    if got == 0u64 {
+                        eof = true
+                        break
+                    }
+                }
+            }
+            if read_off >= buf.len() {
+                break
+            }
+            let slice = buf.view_of()[read_off..buf.len()]
+            let chunk_len = next_redact_stream_chunk(slice, eof, mut bufio_rem)
+            wave_chunks.push(slice[0u64..chunk_len].to_vec())
+            read_off += chunk_len
+            if read_off >= buf.len() {
+                buf.clear()
+                read_off = 0u64
+                if eof {
+                    break
+                }
+            }
+        }
+
+        if wave_chunks.is_empty() {
+            break
+        }
+        out_buf.clear()
+        let pres = try {
+            process_redact_wave(
+                redactor_sh,
+                shared_cache,
+                attrs_sh,
+                move wave_chunks,
+                workers,
+                mut inline_ws,
+                mut labels,
+                mut out_buf,
+            )?
+        }
+        if pres is .Err(err) {
+            std.sys.Stdio.eprintln("error: ${err.msg}")
+            return EXIT_ERROR
+        }
+        if write_stdout_checked(out_buf.view_of()) != EXIT_OK {
+            return EXIT_ERROR
+        }
+        if eof && buf.len() == 0u64 {
+            break
+        }
+    }
+
+    EXIT_OK
+}

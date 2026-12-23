@@ -1,0 +1,1330 @@
+namespace bl_git_diff
+
+/// Default Git similarity threshold (0..=100) for inexact rename detection.
+pub const DEFAULT_RENAME_SCORE: u64 = 50u64
+
+/// Default Git rename detection limit on candidate count / matrix size.
+pub const DEFAULT_RENAME_LIMIT: u64 = 1000u64
+
+/// Git regular file mode (`0o100644`).
+pub const MODE_REGULAR: u32 = 33188u32
+
+priv const BINARY_SNIFF_LEN: u64 = 8000u64
+priv const KEY_SHIFT: u64 = 32u64
+priv const MAX_COUNT_VALUE: u64 = 0xFFFFFFFFu64
+priv const MIN_HASH_BITS: u64 = 5u64
+priv const MAX_INIT_HASH_BITS: u64 = 14u64
+priv const MAX_HASH_BITS: u64 = 30u64
+priv const INV_INDEX_MIN_SRCS: u64 = 4u64
+priv const INV_INDEX_MIN_DSTS: u64 = 16u64
+priv const MAX_INV_POSTINGS: u64 = 250_000u64
+
+/// One side (from or to) of a raw tree change, independent of object-hash format (SHA-1 or SHA-256).
+@derive(std.Eq)
+pub struct RenameSide {
+    pub name: str,
+    pub mode: u32,
+    pub hash_bytes: [u8; 32],
+    pub hash_len: u8,
+}
+
+/// A raw tree diff entry before or after rename pairing.
+@derive(std.Eq)
+pub struct RawChange {
+    pub has_from: bool,
+    pub from: RenameSide,
+    pub has_to: bool,
+    pub to: RenameSide,
+}
+
+/// Chunk-hash fingerprint matching `internal/gitobj/rename.go` (go-git v5 SimilarityIndex).
+pub struct ContentHash {
+    pub hashed: u64,
+    pub entries: Vec<u64>,
+    pub overflowed: bool,
+}
+
+/// Request kind passed to the `detect_renames` blob callback so callers can answer size checks
+/// without inflating blobs that fail the size-ratio filter.
+@derive(Copy, std.Eq, std.Show)
+pub enum BlobRequest {
+    SizeOnly,
+    Content,
+}
+
+/// Response returned by the `detect_renames` blob callback.
+/// Callers may answer `BlobRequest.SizeOnly` with either `.Size(n)` (avoiding inflation) or
+/// `.Content(bytes)` (if the blob is already loaded); returning `.Unavailable` cleanly aborts
+/// content-similarity pairing while preserving exact renames and all unpaired changes.
+pub enum BlobResponse {
+    Size(u64),
+    Content(Vec<u8>),
+    Unavailable,
+}
+
+/// Creates an empty `RenameSide` placeholder.
+pub fn RenameSide.empty() -> RenameSide {
+    RenameSide {
+        name: "",
+        mode: 0u32,
+        hash_bytes: [0u8; 32],
+        hash_len: 0u8,
+    }
+}
+
+/// Compares two Git tree entry names using Git's exact tree sort order (`sources/gogit/tree.go`):
+/// identical basenames return `.Equal` (even across file-to-directory changes), empty names sort
+/// after non-empty entries (exhausted cursor sentinel), and directories sort as `name + "/"`.
+pub fn compare_tree_names(a_name: [u8], a_is_dir: bool, b_name: [u8], b_is_dir: bool) -> std.Ordering {
+    if std.slice.eq(a_name, b_name) {
+        return .Equal
+    }
+    if a_name.len == 0u64 {
+        return .Greater
+    }
+    if b_name.len == 0u64 {
+        return .Less
+    }
+    let common: u64 = std.bytes.common_prefix_len(a_name, b_name)
+    let a_vlen: u64 = a_name.len + if a_is_dir { 1u64 } else { 0u64 }
+    let b_vlen: u64 = b_name.len + if b_is_dir { 1u64 } else { 0u64 }
+    let i: u64 = common
+    while i < a_vlen && i < b_vlen {
+        let ca: u8 = if i < a_name.len { a_name[i] } else { 47u8 }
+        let cb: u8 = if i < b_name.len { b_name[i] } else { 47u8 }
+        if ca != cb {
+            return if ca < cb { .Less } else { .Greater }
+        }
+        i = i + 1u64
+    }
+    a_vlen.cmp(b_vlen)
+}
+
+/// Returns the path used to order `c` (`from.name` when `has_from`, else `to.name`).
+pub fn change_sort_name(c: RawChange) -> str {
+    if c.has_from { c.from.name.clone() } else { c.to.name.clone() }
+}
+
+/// Zero-clone comparison of two `RawChange` items by their sort name (`from.name` if present, else `to.name`).
+@inline
+pub fn compare_change_sort_name(a: RawChange, b: RawChange) -> std.Ordering {
+    if a.has_from {
+        if b.has_from {
+            std.text.cmp(a.from.name, b.from.name)
+        } else {
+            std.text.cmp(a.from.name, b.to.name)
+        }
+    } else {
+        if b.has_from {
+            std.text.cmp(a.to.name, b.from.name)
+        } else {
+            std.text.cmp(a.to.name, b.to.name)
+        }
+    }
+}
+
+/// Computes the 0..=100 path similarity score matching `internal/gitobj/rename.go`:
+/// 25% directory prefix + 25% directory suffix + 50% basename suffix.
+pub fn name_similarity_score(src: str, dst: str) -> u64 {
+    let ab: [u8] = src
+    let bb: [u8] = dst
+    let a_len: u64 = ab.len
+    let b_len: u64 = bb.len
+    let a_dir_len: u64 = dir_prefix_len(ab)
+    let b_dir_len: u64 = dir_prefix_len(bb)
+
+    let dir_min: u64 = if a_dir_len < b_dir_len { a_dir_len } else { b_dir_len }
+    let dir_max: u64 = if a_dir_len > b_dir_len { a_dir_len } else { b_dir_len }
+
+    let dir_score_ltr: u64 = 0u64
+    let dir_score_rtl: u64 = 0u64
+    if dir_max == 0u64 {
+        dir_score_ltr = 100u64
+        dir_score_rtl = 100u64
+    } else {
+        let dir_sim: u64 = 0u64
+        while dir_sim < dir_min && ab[dir_sim] == bb[dir_sim] {
+            dir_sim = dir_sim + 1u64
+        }
+        dir_score_ltr = (dir_sim * 100u64) / dir_max
+
+        if dir_score_ltr == 100u64 {
+            dir_score_rtl = 100u64
+        } else {
+            let rtl_sim: u64 = 0u64
+            while rtl_sim < dir_min && ab[a_dir_len - 1u64 - rtl_sim] == bb[b_dir_len - 1u64 - rtl_sim] {
+                rtl_sim = rtl_sim + 1u64
+            }
+            dir_score_rtl = (rtl_sim * 100u64) / dir_max
+        }
+    }
+
+    let a_file_len: u64 = a_len - a_dir_len
+    let b_file_len: u64 = b_len - b_dir_len
+    let file_min: u64 = if a_file_len < b_file_len { a_file_len } else { b_file_len }
+    let file_max: u64 = if a_file_len > b_file_len { a_file_len } else { b_file_len }
+    let file_score: u64 = 0u64
+    if file_max > 0u64 {
+        let file_sim: u64 = 0u64
+        while file_sim < file_min && ab[a_len - 1u64 - file_sim] == bb[b_len - 1u64 - file_sim] {
+            file_sim = file_sim + 1u64
+        }
+        file_score = (file_sim * 100u64) / file_max
+    }
+
+    (((dir_score_ltr + dir_score_rtl) * 25u64) + (file_score * 50u64)) / 100u64
+}
+
+@inline
+priv fn dir_prefix_len(path: [u8]) -> u64 {
+    let i: u64 = path.len
+    while i > 0u64 {
+        i = i - 1u64
+        if path[i] == 47u8 {
+            return i + 1u64
+        }
+    }
+    0u64
+}
+
+// ============================================================================
+// Content chunk hashing & similarity scoring (`internal/gitobj/rename.go`)
+// ============================================================================
+
+priv struct ChunkTable {
+    table: Vec<u64>,
+    hash_bits: u64,
+    grow_at: u64,
+    num_hashes: u64,
+}
+
+priv fn chunk_table_new() -> ChunkTable {
+    ChunkTable {
+        table: Vec.new(),
+        hash_bits: 0u64,
+        grow_at: 0u64,
+        num_hashes: 0u64,
+    }
+}
+
+@inline
+priv fn should_grow_at(hash_bits: u64) -> u64 {
+    ((1u64 << hash_bits) * (hash_bits - 3u64)) / hash_bits
+}
+
+@inline
+priv fn initial_hash_bits(raw_len: u64) -> u64 {
+    let est: u64 = raw_len / 32u64 + 1u64
+    let bits: u64 = MIN_HASH_BITS
+    while bits < MAX_INIT_HASH_BITS {
+        if should_grow_at(bits) >= est {
+            return bits
+        }
+        bits = bits + 1u64
+    }
+    MAX_INIT_HASH_BITS
+}
+
+priv fn chunk_table_init(mut ct: ChunkTable, bits: u64) {
+    let size: u64 = 1u64 << bits
+    if ct.table.len() < size {
+        ct.table = Vec.filled<u64>(size, 0u64)
+    }
+    ct.hash_bits = bits
+    ct.grow_at = should_grow_at(bits)
+    ct.num_hashes = 0u64
+}
+
+priv fn chunk_table_clear(mut ct: ChunkTable) {
+    let size: u64 = 1u64 << ct.hash_bits
+    let lim: u64 = if size < ct.table.len() { size } else { ct.table.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        ct.table[i] = 0u64
+        i = i + 1u64
+    }
+    ct.num_hashes = 0u64
+}
+
+priv fn chunk_table_grow(mut ct: ChunkTable) -> bool {
+    if ct.hash_bits == MAX_HASH_BITS {
+        return false
+    }
+    let old_size: u64 = 1u64 << ct.hash_bits
+    ct.hash_bits = ct.hash_bits + 1u64
+    ct.grow_at = should_grow_at(ct.hash_bits)
+    let new_size: u64 = 1u64 << ct.hash_bits
+    let next: Vec<u64> = Vec.filled<u64>(new_size, 0u64)
+    let shift: u64 = 31u64 - ct.hash_bits
+    let mask: u64 = new_size - 1u64
+    let i: u64 = 0u64
+    while i < old_size {
+        let v: u64 = ct.table[i]
+        if v != 0u64 {
+            let j: u64 = (v >> KEY_SHIFT) >> shift
+            while next[j] != 0u64 {
+                j = (j + 1u64) & mask
+            }
+            next[j] = v
+        }
+        i = i + 1u64
+    }
+    ct.table = move next
+    true
+}
+
+@overflow(wrap)
+priv fn chunk_table_add(mut ct: ChunkTable, hash: u32, cnt: u64) -> bool {
+    let key32: u32 = (hash * 0x9E370001u32) >> 1u32
+    let key: u64 = key32.to_u64()
+    let shift: u64 = 31u64 - ct.hash_bits
+    let mask: u64 = (1u64 << ct.hash_bits) - 1u64
+    let j: u64 = key >> shift
+    loop {
+        let v: u64 = ct.table[j]
+        if v == 0u64 {
+            if ct.num_hashes >= ct.grow_at {
+                if !chunk_table_grow(mut ct) {
+                    return false
+                }
+                shift = 31u64 - ct.hash_bits
+                mask = (1u64 << ct.hash_bits) - 1u64
+                j = key >> shift
+                continue
+            }
+            ct.table[j] = (key << KEY_SHIFT) | cnt
+            ct.num_hashes = ct.num_hashes + 1u64
+            return true
+        }
+        if (v >> KEY_SHIFT) == key {
+            let total: u64 = (v & MAX_COUNT_VALUE) + cnt
+            if total > MAX_COUNT_VALUE {
+                return false
+            }
+            ct.table[j] = (key << KEY_SHIFT) | total
+            return true
+        }
+        j = (j + 1u64) & mask
+    }
+}
+
+@overflow(wrap)
+priv fn hash_raw_into(mut ct: ChunkTable, data: [u8], mut out: Vec<u64>) -> (u64, bool) {
+    let n: u64 = data.len
+    if n == 0u64 {
+        return (0u64, true)
+    }
+
+    chunk_table_init(mut ct, initial_hash_bits(n))
+    let sniff_len: u64 = if n < BINARY_SNIFF_LEN { n } else { BINARY_SNIFF_LEN }
+    let is_bin: bool = std.bytes.find_byte(data, 0u64, sniff_len, 0u8) < sniff_len
+    let has_cr: bool = !is_bin && std.bytes.find_byte(data, 0u64, n, 13u8) < n
+
+    let hashed: u64 = 0u64
+    if !has_cr {
+        let pos: u64 = 0u64
+        while pos < n {
+            let chunk_end: u64 = if pos + 64u64 < n { pos + 64u64 } else { n }
+            let chunk_len: u64 = chunk_end - pos
+            let h: u32 = 5381u32
+            let k: u64 = chunk_len
+            let j: u64 = 0u64
+            while j < chunk_len {
+                let c: u8 = data[pos + j]
+                if c == 10u8 {
+                    k = j + 1u64
+                    break
+                }
+                h = (h << 5u32) + h + c.to_u32()
+                j = j + 1u64
+            }
+            pos = pos + k
+            hashed = hashed + k
+            if !chunk_table_add(mut ct, h, k) {
+                chunk_table_clear(mut ct)
+                return (0u64, false)
+            }
+        }
+    } else {
+        let pos: u64 = 0u64
+        while pos < n {
+            let h: u32 = 5381u32
+            let block_cnt: u64 = 0u64
+            let step: u64 = 0u64
+            while pos < n {
+                step = step + 1u64
+                let c: u8 = data[pos]
+                pos = pos + 1u64
+                // Match go-git/v5's 4096-byte buffered reader boundary check when ignoring CR in CRLF.
+                if c == 13u8 && pos < n && (pos & 4095u64) != 0u64 && data[pos] == 10u8 {
+                    continue
+                }
+                block_cnt = block_cnt + 1u64
+                if c == 10u8 {
+                    break
+                }
+                h = (h << 5u32) + h + c.to_u32()
+                if step >= 64u64 {
+                    break
+                }
+            }
+            hashed = hashed + block_cnt
+            if !chunk_table_add(mut ct, h, block_cnt) {
+                chunk_table_clear(mut ct)
+                return (0u64, false)
+            }
+        }
+    }
+
+    let start: u64 = out.len()
+    out.reserve(ct.num_hashes)
+    let ti: u64 = 0u64
+    let tlen: u64 = 1u64 << ct.hash_bits
+    while ti < tlen {
+        let v: u64 = ct.table[ti]
+        if v != 0u64 {
+            out.push(v)
+            ct.table[ti] = 0u64
+        }
+        ti = ti + 1u64
+    }
+    let out_len: u64 = out.len()
+    if out_len - start > 1u64 {
+        let seg: [u64] = out.slice_mut(start, out_len)
+        std.slice.sort_u64(mut seg)
+    }
+    (hashed, true)
+}
+
+/// Hashes `data` into sorted `(31-bit key << 32) | byte_weight` chunks matching go-git v5.
+pub fn hash_content_chunks(data: [u8]) -> ContentHash {
+    let ct: ChunkTable = chunk_table_new()
+    let entries: Vec<u64> = Vec.new()
+    let (hashed, ok) = hash_raw_into(mut ct, data, mut entries)
+    if !ok {
+        return ContentHash { hashed: 0u64, entries: Vec.new(), overflowed: true }
+    }
+    ContentHash { hashed: hashed, entries: move entries, overflowed: false }
+}
+
+@overflow(wrap)
+priv fn common_chunk_count(src: [u64], dst: [u64]) -> u64 {
+    if src.len == 0u64 || dst.len == 0u64 {
+        return 0u64
+    }
+    if (src[src.len - 1u64] >> KEY_SHIFT) < (dst[0u64] >> KEY_SHIFT)
+        || (dst[dst.len - 1u64] >> KEY_SHIFT) < (src[0u64] >> KEY_SHIFT)
+    {
+        return 0u64
+    }
+    let common: u64 = 0u64
+    let si: u64 = 0u64
+    let di: u64 = 0u64
+    while si < src.len && di < dst.len {
+        let sv: u64 = src[si]
+        let dv: u64 = dst[di]
+        let sk: i64 = (sv >> KEY_SHIFT).to_i64()
+        let dk: i64 = (dv >> KEY_SHIFT).to_i64()
+        if sk == dk {
+            let sc: u64 = sv & MAX_COUNT_VALUE
+            let dc: u64 = dv & MAX_COUNT_VALUE
+            common = common + if sc < dc { sc } else { dc }
+        }
+        si = si + ((sk - dk - 1i64).cast_unsigned() >> 63u64)
+        di = di + ((dk - sk - 1i64).cast_unsigned() >> 63u64)
+    }
+    common
+}
+
+/// Computes the 0..=10000 content similarity score between two `ContentHash` fingerprints.
+pub fn content_similarity_score(a: ContentHash, b: ContentHash) -> u64 {
+    if a.overflowed || b.overflowed {
+        return 0u64
+    }
+    let max_hashed: u64 = if a.hashed > b.hashed { a.hashed } else { b.hashed }
+    if max_hashed == 0u64 {
+        return 10000u64
+    }
+    let common: u64 = common_chunk_count(a.entries.view_of(), b.entries.view_of())
+    (common * 10000u64) / max_hashed
+}
+
+// ============================================================================
+// Exact & content-similarity rename detection (`internal/gitobj/rename.go`)
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct HashKey {
+    len: u8,
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+}
+
+@derive(Copy)
+priv struct SimPair {
+    added: u64,
+    deleted: u64,
+    score: u64,
+}
+
+@derive(Copy)
+priv struct DstState {
+    size: u64,
+    hashed: u64,
+    start: u64,
+    end: u64,
+    indexed: bool,
+    too_large: bool,
+}
+
+@derive(Copy)
+priv struct InvPosting {
+    next: u32,
+    dst_idx: u32,
+    count: u32,
+}
+
+priv struct IndexBucket {
+    first: u64,
+    rest: Vec<u64>,
+}
+
+priv struct RenameState {
+    added: Vec<Option<RawChange>>,
+    deleted: Vec<Option<RawChange>>,
+    renames: Vec<RawChange>,
+    rename_score: u64,
+    rename_limit: u64,
+}
+
+@inline
+@overflow(wrap)
+priv fn pack_word(bytes: [u8; 32], limit: u64, base: u64) -> u64 {
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let idx: u64 = base + i
+        if idx < limit {
+            w = w | (bytes[idx].to_u64() << (i * 8u64))
+        }
+        i = i + 1u64
+    }
+    w
+}
+
+@inline
+priv fn side_hash_key(side: RenameSide) -> HashKey {
+    let lim: u64 = side.hash_len.to_u64()
+    let capped: u64 = if lim > 32u64 { 32u64 } else { lim }
+    HashKey {
+        len: capped.to_u8(),
+        w0: pack_word(side.hash_bytes, capped, 0u64),
+        w1: pack_word(side.hash_bytes, capped, 8u64),
+        w2: pack_word(side.hash_bytes, capped, 16u64),
+        w3: pack_word(side.hash_bytes, capped, 24u64),
+    }
+}
+
+@inline
+priv fn compare_sim_pair(a: SimPair, b: SimPair) -> std.Ordering {
+    if a.score != b.score {
+        return a.score.cmp(b.score)
+    }
+    if a.added != b.added {
+        return a.added.cmp(b.added)
+    }
+    a.deleted.cmp(b.deleted)
+}
+
+priv fn bucket_to_indices(b: IndexBucket) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(1u64 + b.rest.len())
+    out.push(b.first)
+    let i: u64 = 0u64
+    while i < b.rest.len() {
+        out.push(b.rest[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn best_name_match_deleted(target_name: str, deleted: Vec<Option<RawChange>>, bucket: IndexBucket) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_score: u64 = 0u64
+    if deleted[bucket.first] is .Some(c) {
+        let score: u64 = name_similarity_score(target_name, c.from.name)
+        if score > best_score {
+            best_score = score
+            best_idx = .Some(bucket.first)
+        }
+    }
+    let i: u64 = 0u64
+    while i < bucket.rest.len() {
+        let idx: u64 = bucket.rest[i]
+        if deleted[idx] is .Some(c) {
+            let score: u64 = name_similarity_score(target_name, c.from.name)
+            if score > best_score {
+                best_score = score
+                best_idx = .Some(idx)
+            }
+        }
+        i = i + 1u64
+    }
+    best_idx
+}
+
+priv fn best_name_match_added(target_name: str, added: Vec<Option<RawChange>>, bucket: IndexBucket) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_score: u64 = 0u64
+    if added[bucket.first] is .Some(c) {
+        let score: u64 = name_similarity_score(target_name, c.to.name)
+        if score > best_score {
+            best_score = score
+            best_idx = .Some(bucket.first)
+        }
+    }
+    let i: u64 = 0u64
+    while i < bucket.rest.len() {
+        let idx: u64 = bucket.rest[i]
+        if added[idx] is .Some(c) {
+            let score: u64 = name_similarity_score(target_name, c.to.name)
+            if score > best_score {
+                best_score = score
+                best_idx = .Some(idx)
+            }
+        }
+        i = i + 1u64
+    }
+    best_idx
+}
+
+priv fn take_pair(mut st: RenameState, del_idx: u64, add_idx: u64) {
+    let del_opt: Option<RawChange> = try { st.deleted.replace(del_idx, .None)? } catch { std.NotFound => .None }
+    let add_opt: Option<RawChange> = try { st.added.replace(add_idx, .None)? } catch { std.NotFound => .None }
+    match (del_opt, add_opt) {
+        (.Some(dc), .Some(ac)) => {
+            st.renames.push(RawChange {
+                has_from: true,
+                from: dc.from,
+                has_to: true,
+                to: ac.to,
+            })
+        },
+        _ => {},
+    }
+}
+
+priv fn compact_options(mut v: Vec<Option<RawChange>>) {
+    let w: u64 = 0u64
+    let n: u64 = v.len()
+    let r: u64 = 0u64
+    while r < n {
+        if v[r].is_some() {
+            if w != r {
+                let item: Option<RawChange> = try { v.replace(r, .None)? } catch { std.NotFound => .None }
+                let _ = try { v.replace(w, move item)? } catch { std.NotFound => .None }
+            }
+            w = w + 1u64
+        }
+        r = r + 1u64
+    }
+    v.truncate(w)
+}
+
+priv fn match_exact_matrix(mut st: RenameState, add_idxs: Vec<u64>, del_idxs: Vec<u64>) -> bool {
+    let max_size: u64 = del_idxs.len() * add_idxs.len()
+    if st.rename_limit > 0u64 && st.rename_limit < max_size {
+        max_size = st.rename_limit
+    }
+    let matrix: Vec<SimPair> = Vec.with_capacity<SimPair>(max_size)
+    let di: u64 = 0u64
+    while di < del_idxs.len() && matrix.len() < max_size {
+        let del_pos: u64 = del_idxs[di]
+        let ai: u64 = 0u64
+        while ai < add_idxs.len() && matrix.len() < max_size {
+            let add_pos: u64 = add_idxs[ai]
+            let score: u64 = match (st.added[add_pos], st.deleted[del_pos]) {
+                (.Some(ac), .Some(dc)) => name_similarity_score(ac.to.name, dc.from.name),
+                _ => 0u64,
+            }
+            matrix.push(SimPair { added: ai, deleted: di, score: score })
+            ai = ai + 1u64
+        }
+        di = di + 1u64
+    }
+
+    matrix.sort_by { a, b => compare_sim_pair(a, b) }
+
+    let matched: bool = false
+    let i: u64 = matrix.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let pair: SimPair = matrix[i]
+        let add_pos: u64 = add_idxs[pair.added]
+        let del_pos: u64 = del_idxs[pair.deleted]
+        if st.added[add_pos].is_some() && st.deleted[del_pos].is_some() {
+            take_pair(mut st, del_pos, add_pos)
+            matched = true
+        }
+    }
+    matched
+}
+
+priv fn run_exact_renames(mut st: RenameState) {
+    if st.added.len() == 1u64 && st.deleted.len() == 1u64 {
+        let same: bool = match (st.added[0u64], st.deleted[0u64]) {
+            (.Some(ac), .Some(dc)) => {
+                side_hash_key(ac.to) == side_hash_key(dc.from) && ac.to.mode == dc.from.mode
+            },
+            _ => false,
+        }
+        if same {
+            take_pair(mut st, 0u64, 0u64)
+            st.added.clear()
+            st.deleted.clear()
+        }
+        return
+    }
+
+    let del_by_hash: Map<HashKey, u64> = Map.with_capacity<HashKey, u64>(st.deleted.len())
+    let del_buckets: Vec<IndexBucket> = Vec.new()
+    let di: u64 = 0u64
+    while di < st.deleted.len() {
+        if st.deleted[di] is .Some(dc) {
+            let h: HashKey = side_hash_key(dc.from)
+            match del_by_hash.lookup(h) {
+                .Some(bi) => del_buckets[bi].rest.push(di),
+                .None => {
+                    let bi: u64 = del_buckets.len()
+                    del_buckets.push(IndexBucket { first: di, rest: Vec.new() })
+                    del_by_hash.insert(h, bi)
+                },
+            }
+        }
+        di = di + 1u64
+    }
+
+    let add_by_hash: Map<HashKey, u64> = Map.new()
+    let add_buckets: Vec<IndexBucket> = Vec.new()
+    let shared_hashes: Vec<HashKey> = Vec.new()
+    let ai: u64 = 0u64
+    while ai < st.added.len() {
+        if st.added[ai] is .Some(ac) {
+            let h: HashKey = side_hash_key(ac.to)
+            if del_by_hash.contains(h) {
+                match add_by_hash.lookup(h) {
+                    .Some(bi) => add_buckets[bi].rest.push(ai),
+                    .None => {
+                        let bi: u64 = add_buckets.len()
+                        add_buckets.push(IndexBucket { first: ai, rest: Vec.new() })
+                        add_by_hash.insert(h, bi)
+                        shared_hashes.push(h)
+                    },
+                }
+            }
+        }
+        ai = ai + 1u64
+    }
+
+    if shared_hashes.len() == 0u64 {
+        return
+    }
+
+    let matched: bool = false
+    let si: u64 = 0u64
+    while si < shared_hashes.len() {
+        let h: HashKey = shared_hashes[si]
+        let .Some(abi) = add_by_hash.lookup(h) else {
+            si = si + 1u64
+            continue
+        }
+        let .Some(dbi) = del_by_hash.lookup(h) else {
+            si = si + 1u64
+            continue
+        }
+        let add_single: bool = add_buckets[abi].rest.len() == 0u64
+        let del_single: bool = del_buckets[dbi].rest.len() == 0u64
+
+        if !add_single && !del_single {
+            let add_idxs: Vec<u64> = bucket_to_indices(add_buckets[abi])
+            let del_idxs: Vec<u64> = bucket_to_indices(del_buckets[dbi])
+            if match_exact_matrix(mut st, add_idxs, del_idxs) {
+                matched = true
+            }
+            si = si + 1u64
+            continue
+        }
+
+        let add_opt: Option<u64> = .None
+        let del_opt: Option<u64> = .None
+        if add_single && del_single {
+            add_opt = .Some(add_buckets[abi].first)
+            del_opt = .Some(del_buckets[dbi].first)
+        } else if add_single {
+            let a_idx: u64 = add_buckets[abi].first
+            add_opt = .Some(a_idx)
+            if st.added[a_idx] is .Some(ac) {
+                del_opt = best_name_match_deleted(ac.to.name, st.deleted, del_buckets[dbi])
+            }
+        } else {
+            let d_idx: u64 = del_buckets[dbi].first
+            del_opt = .Some(d_idx)
+            if st.deleted[d_idx] is .Some(dc) {
+                add_opt = best_name_match_added(dc.from.name, st.added, add_buckets[abi])
+            }
+        }
+
+        match (add_opt, del_opt) {
+            (.Some(a_idx), .Some(d_idx)) => {
+                let modes_match: bool = match (st.added[a_idx], st.deleted[d_idx]) {
+                    (.Some(ac), .Some(dc)) => ac.to.mode == dc.from.mode,
+                    _ => false,
+                }
+                if modes_match {
+                    take_pair(mut st, d_idx, a_idx)
+                    matched = true
+                }
+            },
+            _ => {},
+        }
+        si = si + 1u64
+    }
+
+    if matched {
+        compact_options(mut st.added)
+        compact_options(mut st.deleted)
+    }
+}
+
+priv fn inv_add(
+    mut inv_head: Map<u32, u32>,
+    mut inv_postings: Vec<InvPosting>,
+    entries: [u64],
+    dst_idx: u32,
+) -> bool {
+    if entries.len == 0u64 {
+        return true
+    }
+    let cur_len: u64 = if inv_postings.len() > 1u64 { inv_postings.len() } else { 1u64 }
+    if cur_len + entries.len > MAX_INV_POSTINGS {
+        return false
+    }
+    if inv_postings.len() == 0u64 {
+        inv_postings.push(InvPosting { next: 0u32, dst_idx: 0u32, count: 0u32 })
+    }
+    inv_postings.reserve(entries.len)
+    let i: u64 = 0u64
+    while i < entries.len {
+        let v: u64 = entries[i]
+        let key: u32 = (v >> KEY_SHIFT).to_u32()
+        let prev_head: u32 = inv_head.lookup(key) ?? 0u32
+        let idx: u32 = inv_postings.len().to_u32()
+        inv_postings.push(InvPosting {
+            next: prev_head,
+            dst_idx: dst_idx,
+            count: (v & MAX_COUNT_VALUE).to_u32(),
+        })
+        inv_head.insert(key, idx)
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn inv_accumulate(
+    inv_head: Map<u32, u32>,
+    inv_postings: Vec<InvPosting>,
+    src: [u64],
+    mut common_buf: Vec<u64>,
+) {
+    let i: u64 = 0u64
+    while i < src.len {
+        let v: u64 = src[i]
+        let key: u32 = (v >> KEY_SHIFT).to_u32()
+        let p: u32 = inv_head.lookup(key) ?? 0u32
+        if p == 0u32 {
+            i = i + 1u64
+            continue
+        }
+        let src_cnt: u32 = (v & MAX_COUNT_VALUE).to_u32()
+        while p != 0u32 {
+            let post: InvPosting = inv_postings[p.to_u64()]
+            let m: u32 = if src_cnt < post.count { src_cnt } else { post.count }
+            let di: u64 = post.dst_idx.to_u64()
+            common_buf[di] = common_buf[di] + m.to_u64()
+            p = post.next
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn score_content_pair(
+    srcs: Vec<Option<RawChange>>,
+    dsts: Vec<Option<RawChange>>,
+    dst_states: Vec<DstState>,
+    src_idx: u64,
+    dst_idx: u64,
+    src_hashed: u64,
+    common: u64,
+    score_threshold: u64,
+    mut matrix: Vec<SimPair>,
+) {
+    let dst_hashed: u64 = dst_states[dst_idx].hashed
+    let max_hashed: u64 = if src_hashed > dst_hashed { src_hashed } else { dst_hashed }
+    if common == 0u64 && max_hashed != 0u64 && score_threshold > 1u64 {
+        return
+    }
+    let content_score: u64 = if max_hashed == 0u64 {
+        10000u64
+    } else {
+        (common * 10000u64) / max_hashed
+    }
+    let name_sim: u64 = match (srcs[src_idx], dsts[dst_idx]) {
+        (.Some(sc), .Some(dc)) => name_similarity_score(sc.from.name, dc.to.name),
+        _ => 0u64,
+    }
+    let score: u64 = (content_score * 99u64 + name_sim * 100u64) / 10000u64
+    if score < score_threshold {
+        return
+    }
+    matrix.push(SimPair { added: dst_idx, deleted: src_idx, score: score })
+}
+
+priv fn has_regular_src(srcs: Vec<Option<RawChange>>) -> bool {
+    let i: u64 = 0u64
+    while i < srcs.len() {
+        if srcs[i] is .Some(c) {
+            if c.from.mode == MODE_REGULAR {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn has_regular_dst(dsts: Vec<Option<RawChange>>) -> bool {
+    let i: u64 = 0u64
+    while i < dsts.len() {
+        if dsts[i] is .Some(c) {
+            if c.to.mode == MODE_REGULAR {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn run_content_renames(
+    mut st: RenameState,
+    fetch_blob: |RenameSide, BlobRequest| -> BlobResponse from { fetch_blob } fails E,
+) fails E {
+    let add_n: u64 = st.added.len()
+    let del_n: u64 = st.deleted.len()
+    let cnt: u64 = if add_n > del_n { add_n } else { del_n }
+    if st.rename_limit > 0u64 && cnt > st.rename_limit {
+        return
+    }
+    if !has_regular_src(st.deleted) || !has_regular_dst(st.added) {
+        return
+    }
+
+    let zero_ds: DstState = DstState {
+        size: 0u64,
+        hashed: 0u64,
+        start: 0u64,
+        end: 0u64,
+        indexed: false,
+        too_large: false,
+    }
+    let dst_states: Vec<DstState> = Vec.filled<DstState>(add_n, zero_ds)
+    let ct: ChunkTable = chunk_table_new()
+    let src_entries: Vec<u64> = Vec.new()
+    let dst_arena: Vec<u64> = Vec.new()
+    let matrix: Vec<SimPair> = Vec.new()
+
+    let use_inv: bool = del_n >= INV_INDEX_MIN_SRCS && add_n >= INV_INDEX_MIN_DSTS
+    let inv_head: Map<u32, u32> = Map.new()
+    let inv_postings: Vec<InvPosting> = Vec.new()
+    let matching_dsts: Vec<u64> = Vec.new()
+    let common_buf: Vec<u64> = Vec.new()
+
+    let aborted: bool = false
+    let src_idx: u64 = 0u64
+    while src_idx < del_n && !aborted {
+        let src_regular: bool = match st.deleted[src_idx] {
+            .Some(sc) => sc.from.mode == MODE_REGULAR,
+            .None => false,
+        }
+        if !src_regular {
+            src_idx = src_idx + 1u64
+            continue
+        }
+
+        let src_size: u64 = 0u64
+        let src_hashed: u64 = 0u64
+        let src_ready: bool = false
+        let src_skip: bool = false
+        let src_prefetched: Option<Vec<u8>> = .None
+        matching_dsts.clear()
+
+        let dst_idx: u64 = 0u64
+        while dst_idx < add_n && !aborted && !src_skip {
+            let dst_regular: bool = match st.added[dst_idx] {
+                .Some(dc) => dc.to.mode == MODE_REGULAR,
+                .None => false,
+            }
+            if !dst_regular || dst_states[dst_idx].too_large {
+                dst_idx = dst_idx + 1u64
+                continue
+            }
+
+            if src_size == 0u64 {
+                let resp: BlobResponse = match st.deleted[src_idx] {
+                    .Some(sc) => fetch_blob(sc.from, .SizeOnly)?,
+                    .None => .Unavailable,
+                }
+                match resp {
+                    .Size(sz) => {
+                        src_size = sz + 1u64
+                    },
+                    .Content(bytes) => {
+                        src_size = bytes.len() + 1u64
+                        src_prefetched = .Some(move bytes)
+                    },
+                    .Unavailable => {
+                        aborted = true
+                        continue
+                    },
+                }
+            }
+
+            if dst_states[dst_idx].size == 0u64 {
+                let resp: BlobResponse = match st.added[dst_idx] {
+                    .Some(dc) => fetch_blob(dc.to, .SizeOnly)?,
+                    .None => .Unavailable,
+                }
+                match resp {
+                    .Size(sz) => {
+                        dst_states[dst_idx].size = sz + 1u64
+                    },
+                    .Content(bytes) => {
+                        dst_states[dst_idx].size = bytes.len() + 1u64
+                        let arena_start: u64 = dst_arena.len()
+                        let (h_total, ok) = hash_raw_into(mut ct, bytes.view_of(), mut dst_arena)
+                        if !ok {
+                            dst_arena.truncate(arena_start)
+                            dst_states[dst_idx].too_large = true
+                            dst_idx = dst_idx + 1u64
+                            continue
+                        }
+                        let arena_end: u64 = dst_arena.len()
+                        dst_states[dst_idx].hashed = h_total
+                        dst_states[dst_idx].start = arena_start
+                        dst_states[dst_idx].end = arena_end
+                        dst_states[dst_idx].indexed = true
+                        if use_inv && !inv_add(mut inv_head, mut inv_postings, dst_arena.view_of()[arena_start..arena_end], dst_idx.to_u32()) {
+                            use_inv = false
+                        }
+                    },
+                    .Unavailable => {
+                        aborted = true
+                        continue
+                    },
+                }
+            }
+
+            let d_size: u64 = dst_states[dst_idx].size
+            let min_sz: u64 = if d_size < src_size { d_size } else { src_size }
+            let max_sz: u64 = if d_size > src_size { d_size } else { src_size }
+            if (min_sz * 100u64) / max_sz < st.rename_score {
+                dst_idx = dst_idx + 1u64
+                continue
+            }
+
+            if !src_ready {
+                let raw_opt: Option<Vec<u8>> = match std.mem.replace(mut src_prefetched, .None) {
+                    .Some(bytes) => .Some(move bytes),
+                    .None => {
+                        let resp: BlobResponse = match st.deleted[src_idx] {
+                            .Some(sc) => fetch_blob(sc.from, .Content)?,
+                            .None => .Unavailable,
+                        }
+                        match resp {
+                            .Content(bytes) => .Some(move bytes),
+                            .Size(_) => .None,
+                            .Unavailable => .None,
+                        }
+                    },
+                }
+                let .Some(raw) = raw_opt else {
+                    aborted = true
+                    continue
+                }
+                src_entries.clear()
+                let (h_total, ok) = hash_raw_into(mut ct, raw.view_of(), mut src_entries)
+                if !ok {
+                    src_skip = true
+                    continue
+                }
+                src_hashed = h_total
+                src_ready = true
+            }
+
+            if !dst_states[dst_idx].indexed {
+                let resp: BlobResponse = match st.added[dst_idx] {
+                    .Some(dc) => fetch_blob(dc.to, .Content)?,
+                    .None => .Unavailable,
+                }
+                let .Content(raw) = resp else {
+                    aborted = true
+                    continue
+                }
+                let arena_start: u64 = dst_arena.len()
+                let (h_total, ok) = hash_raw_into(mut ct, raw.view_of(), mut dst_arena)
+                if !ok {
+                    dst_arena.truncate(arena_start)
+                    dst_states[dst_idx].too_large = true
+                    dst_idx = dst_idx + 1u64
+                    continue
+                }
+                let arena_end: u64 = dst_arena.len()
+                dst_states[dst_idx].hashed = h_total
+                dst_states[dst_idx].start = arena_start
+                dst_states[dst_idx].end = arena_end
+                dst_states[dst_idx].indexed = true
+
+                if use_inv && !inv_add(mut inv_head, mut inv_postings, dst_arena.view_of()[arena_start..arena_end], dst_idx.to_u32()) {
+                    use_inv = false
+                }
+            }
+
+            if use_inv {
+                matching_dsts.push(dst_idx)
+                dst_idx = dst_idx + 1u64
+                continue
+            }
+
+            let ds: DstState = dst_states[dst_idx]
+            let c: u64 = common_chunk_count(src_entries.view_of(), dst_arena.view_of()[ds.start..ds.end])
+            score_content_pair(
+                st.deleted,
+                st.added,
+                dst_states,
+                src_idx,
+                dst_idx,
+                src_hashed,
+                c,
+                st.rename_score,
+                mut matrix,
+            )
+            dst_idx = dst_idx + 1u64
+        }
+
+        if aborted || src_skip || matching_dsts.len() == 0u64 {
+            src_idx = src_idx + 1u64
+            continue
+        }
+
+        if !use_inv || matching_dsts.len() <= 2u64 {
+            let mi: u64 = 0u64
+            while mi < matching_dsts.len() {
+                let di: u64 = matching_dsts[mi]
+                let ds: DstState = dst_states[di]
+                let c: u64 = common_chunk_count(src_entries.view_of(), dst_arena.view_of()[ds.start..ds.end])
+                score_content_pair(
+                    st.deleted,
+                    st.added,
+                    dst_states,
+                    src_idx,
+                    di,
+                    src_hashed,
+                    c,
+                    st.rename_score,
+                    mut matrix,
+                )
+                mi = mi + 1u64
+            }
+        } else {
+            if common_buf.len() < add_n {
+                common_buf = Vec.filled<u64>(add_n, 0u64)
+            }
+            inv_accumulate(inv_head, inv_postings, src_entries.view_of(), mut common_buf)
+            let mi: u64 = 0u64
+            while mi < matching_dsts.len() {
+                let di: u64 = matching_dsts[mi]
+                score_content_pair(
+                    st.deleted,
+                    st.added,
+                    dst_states,
+                    src_idx,
+                    di,
+                    src_hashed,
+                    common_buf[di],
+                    st.rename_score,
+                    mut matrix,
+                )
+                mi = mi + 1u64
+            }
+            let zi: u64 = 0u64
+            while zi < add_n {
+                common_buf[zi] = 0u64
+                zi = zi + 1u64
+            }
+        }
+
+        src_idx = src_idx + 1u64
+    }
+
+    if aborted || matrix.len() == 0u64 {
+        return
+    }
+
+    matrix.sort_by { a, b => compare_sim_pair(a, b) }
+
+    let i: u64 = matrix.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let pair: SimPair = matrix[i]
+        if st.deleted[pair.deleted].is_some() && st.added[pair.added].is_some() {
+            take_pair(mut st, pair.deleted, pair.added)
+        }
+    }
+
+    compact_options(mut st.added)
+    compact_options(mut st.deleted)
+}
+
+priv fn changes_sorted(changes: Vec<RawChange>) -> bool {
+    let i: u64 = 1u64
+    while i < changes.len() {
+        if compare_change_sort_name(changes[i - 1u64], changes[i]) is .Greater {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn finalize_changes(
+    move added: Vec<Option<RawChange>>,
+    move deleted: Vec<Option<RawChange>>,
+    move modified: Vec<RawChange>,
+    move renames: Vec<RawChange>,
+) -> Vec<RawChange> {
+    let cap: u64 = added.len() + deleted.len() + modified.len() + renames.len()
+    let result: Vec<RawChange> = Vec.with_capacity<RawChange>(cap)
+    for opt in move added {
+        if opt is .Some(c) {
+            result.push(move c)
+        }
+    }
+    for opt in move deleted {
+        if opt is .Some(c) {
+            result.push(move c)
+        }
+    }
+    for c in move modified {
+        result.push(move c)
+    }
+    for c in move renames {
+        result.push(move c)
+    }
+    if !changes_sorted(result) {
+        result.sort_by { a, b => compare_change_sort_name(a, b) }
+    }
+    result
+}
+
+/// Detects only exact hash+mode renames (no blob loading), preserving `internal/gitobj/rename.go` ordering.
+pub fn detect_exact_renames(move changes: Vec<RawChange>, limit: u64) -> Vec<RawChange> {
+    let added: Vec<Option<RawChange>> = Vec.new()
+    let deleted: Vec<Option<RawChange>> = Vec.new()
+    let modified: Vec<RawChange> = Vec.new()
+
+    for c in move changes {
+        if !c.has_from && !c.has_to {
+            continue
+        }
+        if !c.has_from {
+            added.push(.Some(move c))
+        } else if !c.has_to {
+            deleted.push(.Some(move c))
+        } else {
+            modified.push(move c)
+        }
+    }
+
+    let st: RenameState = RenameState {
+        added: move added,
+        deleted: move deleted,
+        renames: Vec.new(),
+        rename_score: DEFAULT_RENAME_SCORE,
+        rename_limit: limit,
+    }
+    if st.added.len() > 0u64 && st.deleted.len() > 0u64 {
+        run_exact_renames(mut st)
+    }
+    finalize_changes(move st.added, move st.deleted, move modified, move st.renames)
+}
+
+/// Detects exact and content-similarity renames using a single lazy `fetch_blob` callback.
+/// Answering `BlobRequest.SizeOnly` with `.Size(n)` allows the size-ratio filter to skip
+/// inflating mismatched blobs; answering with `.Content(bytes)` uses the bytes immediately.
+/// Returning `.Unavailable` aborts content-rename pairing cleanly while preserving exact renames
+/// and all unpaired changes.
+pub fn detect_renames(
+    move changes: Vec<RawChange>,
+    score_threshold: u64,
+    limit: u64,
+    fetch_blob: |RenameSide, BlobRequest| -> BlobResponse from { fetch_blob } fails E,
+) -> Vec<RawChange> fails E {
+    let added: Vec<Option<RawChange>> = Vec.new()
+    let deleted: Vec<Option<RawChange>> = Vec.new()
+    let modified: Vec<RawChange> = Vec.new()
+
+    for c in move changes {
+        if !c.has_from && !c.has_to {
+            continue
+        }
+        if !c.has_from {
+            added.push(.Some(move c))
+        } else if !c.has_to {
+            deleted.push(.Some(move c))
+        } else {
+            modified.push(move c)
+        }
+    }
+
+    let st: RenameState = RenameState {
+        added: move added,
+        deleted: move deleted,
+        renames: Vec.new(),
+        rename_score: score_threshold,
+        rename_limit: limit,
+    }
+    if st.added.len() > 0u64 && st.deleted.len() > 0u64 {
+        run_exact_renames(mut st)
+        if st.added.len() > 0u64 && st.deleted.len() > 0u64 {
+            run_content_renames(mut st, fetch_blob)?
+        }
+    }
+    finalize_changes(move st.added, move st.deleted, move modified, move st.renames)
+}
+
+/// Detects exact and content-similarity renames using a single `load_blob` callback.
+/// Each candidate blob is loaded at most once; returning `.None` aborts content-rename pairing cleanly.
+pub fn detect_renames_with_loader(
+    move changes: Vec<RawChange>,
+    score_threshold: u64,
+    limit: u64,
+    load_blob: |RenameSide| -> Option<Vec<u8>> from { load_blob } fails E,
+) -> Vec<RawChange> fails E {
+    detect_renames(move changes, score_threshold, limit, { side, _ =>
+        match load_blob(side)? {
+            .Some(bytes) => .Content(move bytes),
+            .None => .Unavailable,
+        }
+    })?
+}

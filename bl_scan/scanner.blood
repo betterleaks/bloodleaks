@@ -1,0 +1,4101 @@
+namespace bl_scan
+
+priv const FINDING_LINE_BLOCK_SIZE: u64 = 64u64
+priv const MAX_RETAINED_LINE_OFFSETS: u64 = 2048u64
+
+@derive(std.Eq, std.Show)
+pub struct ScanError {
+    pub msg: str,
+}
+
+@derive(Copy)
+priv struct CompiledComponent {
+    rule_index: u64,
+    window: bl_config.ContextWindow,
+    optional: bool,
+}
+
+priv struct CompiledRule {
+    id: str,
+    hash: str,
+    description: str,
+    regex_pat: str,
+    has_regex: bool,
+    path_matcher: Option<regex.Matcher>,
+    path_suffixes: Vec<str>,
+    value_group: u64,
+    keywords: Vec<str>,
+    tags: Vec<str>,
+    specificity: i64,
+    confidence: str,
+    filter: bl_expr.CompiledExpr,
+    has_filter: bool,
+    filter_needs_raw: bool,
+    skip_report: bool,
+    components: Vec<CompiledComponent>,
+    orig_idx: u64,
+    span_plan: Option<SpanPlan>,
+    has_search_anchors: bool,
+    search_anchors: Vec<str>,
+    requirements: RuleRequirements,
+    assignment_guard: Option<AssignmentGuard>,
+    context_guard: Option<ContextGuardSpec>,
+    anchor_guard: Option<ContextGuardSpec>,
+    literal_guard: Option<LiteralGuardSpec>,
+}
+
+priv struct CompiledRuleGuard {
+    context: Option<CompiledContextGuard>,
+    anchor: Option<CompiledContextGuard>,
+    literal: Option<CompiledLiteralGuard>,
+}
+
+pub struct Scanner {
+    priv cfg_hash: str,
+    priv ascii_tables: regex.Unicode,
+    priv rules: Vec<CompiledRule>,
+    priv rule_index_by_id: Map<str, u64>,
+    priv aho: bl_aho.Matcher,
+    priv keyword_rule_indexes: Vec<Vec<u64>>,
+    priv anchor_rule_indexes: Vec<Vec<u64>>,
+    priv no_keyword_rules: Vec<u64>,
+    priv global_filter: bl_expr.CompiledExpr,
+    priv has_global_filter: bool,
+    priv global_filter_needs_raw: bool,
+    priv max_decode_depth: u64,
+    priv redact_percent: u64,
+    priv min_confidence: str,
+    priv allow_signatures: Vec<str>,
+    priv match_context: bl_config.ContextWindow,
+    priv hmac_key: Option<Vec<u8>>,
+    priv ignored_fingerprints: Set<str>,
+}
+
+priv linear struct CacheInner {
+    matchers: Vec<Option<std.sync.Shared<Option<regex.Matcher>>>>,
+    guards: Vec<Option<std.sync.Shared<Option<CompiledRuleGuard>>>>,
+    tokenizer: Option<std.sync.Shared<Option<bl_expr.TokenCounter>>>,
+    words: Option<std.sync.Shared<Option<bl_expr.WordDict>>>,
+}
+
+pub linear struct SharedCache {
+    priv inner: std.sync.Shared<std.sync.Mutex<CacheInner>>,
+}
+
+pub linear struct WorkerScratch {
+    priv cache: SharedCache,
+    priv local_matchers: Vec<Option<std.sync.Shared<Option<regex.Matcher>>>>,
+    priv local_guards: Vec<Option<std.sync.Shared<Option<CompiledRuleGuard>>>>,
+    priv local_tok: Option<std.sync.Shared<Option<bl_expr.TokenCounter>>>,
+    priv local_words: Option<std.sync.Shared<Option<bl_expr.WordDict>>>,
+    priv regex_scratch: regex.Scratch,
+    priv span_buf: buf<regex.Span>,
+    priv marked_bits: Vec<u64>,
+    priv windows: Vec<RuleWindows>,
+    priv used_windows: Vec<u64>,
+    priv local_windows: RuleWindows,
+    priv line_offsets: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct MatchLoc {
+    start_line: u64,
+    end_line: u64,
+    start_column: u64,
+    end_column: u64,
+    start_line_index: u64,
+    end_line_index: u64,
+}
+
+priv struct RawHit {
+    full_lo: u64,
+    full_hi: u64,
+    val_lo: u64,
+    val_hi: u64,
+    has_val: bool,
+    captures: Map<str, str>,
+}
+
+pub const ERR_SPAN_MATCH_LIMIT: str = "span scan exceeds the regex match limit"
+
+/// A half-open byte range in the original fragment paired with its captured plaintext bytes.
+/// With decoding enabled, `start..end` covers the original encoded segment while `value` holds
+/// the decoded secret bytes.
+pub struct SpanValue {
+    pub start: u64,
+    pub end: u64,
+    pub value: Vec<u8>,
+}
+
+pub fn SpanValue.dup(sv: SpanValue) -> SpanValue {
+    SpanValue {
+        start: sv.start,
+        end: sv.end,
+        value: sv.value.clone(),
+    }
+}
+
+priv struct RuleMatch {
+    finding: bl_types.Finding,
+    orig_start: u64,
+    orig_end: u64,
+    decoded: bool,
+    val_lo: u64 = 0u64,
+    val_hi: u64 = 0u64,
+}
+
+priv struct FindingIndex {
+    by_line: Map<u64, Vec<u64>>,
+    by_block: Map<u64, Vec<u64>>,
+}
+
+// ---------------------------------------------------------------------------
+// RE2 regex compilation helpers
+// ---------------------------------------------------------------------------
+
+priv const RULE_REGEX_OPTS: regex.CompileOptions = regex.CompileOptions {
+    unicode: true,
+    budget: regex.BudgetMode.Runtime,
+}
+
+priv fn is_re2_quantifier_brace(d: [u8], pos: u64) -> bool {
+    let n: u64 = d.len
+    let i: u64 = pos + 1u64
+    let d1: u64 = 0u64
+    while i < n && d[i] >= 48u8 && d[i] <= 57u8 {
+        d1 = d1 + 1u64
+        i = i + 1u64
+    }
+    if d1 == 0u64 || i >= n { return false }
+    if d[i] == 125u8 { return true }
+    if d[i] != 44u8 { return false }
+    i = i + 1u64
+    while i < n && d[i] >= 48u8 && d[i] <= 57u8 {
+        i = i + 1u64
+    }
+    i < n && d[i] == 125u8
+}
+
+priv fn normalize_re2_braces(pattern: str) -> str {
+    let d: [u8] = pattern
+    let n: u64 = d.len
+    if std.bytes.find_byte(d, 0u64, n, 123u8) >= n {
+        return pattern.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    let in_class: bool = false
+    let class_start: u64 = 0u64
+    while i < n {
+        let b: u8 = d[i]
+        if b == 92u8 && i + 1u64 < n {
+            let next: u8 = d[i + 1u64]
+            if next == 81u8 {
+                out.push_byte(92u8)
+                out.push_byte(81u8)
+                i = i + 2u64
+                while i < n {
+                    if d[i] == 92u8 && i + 1u64 < n && d[i + 1u64] == 69u8 {
+                        out.push_byte(92u8)
+                        out.push_byte(69u8)
+                        i = i + 2u64
+                        break
+                    }
+                    out.push_byte(d[i])
+                    i = i + 1u64
+                }
+                continue
+            }
+            out.push_byte(92u8)
+            out.push_byte(next)
+            i = i + 2u64
+            if (next == 112u8 || next == 80u8 || next == 120u8) && i < n && d[i] == 123u8 {
+                while i < n {
+                    let cb: u8 = d[i]
+                    out.push_byte(cb)
+                    i = i + 1u64
+                    if cb == 125u8 { break }
+                }
+            }
+            continue
+        }
+        if in_class {
+            if b == 91u8 && i + 1u64 < n && d[i + 1u64] == 58u8 {
+                out.push_byte(91u8)
+                out.push_byte(58u8)
+                i = i + 2u64
+                while i < n {
+                    if d[i] == 58u8 && i + 1u64 < n && d[i + 1u64] == 93u8 {
+                        out.push_byte(58u8)
+                        out.push_byte(93u8)
+                        i = i + 2u64
+                        break
+                    }
+                    out.push_byte(d[i])
+                    i = i + 1u64
+                }
+                continue
+            }
+            out.push_byte(b)
+            let is_first: bool = i == class_start || (i == class_start + 1u64 && d[class_start] == 94u8)
+            if b == 93u8 && !is_first {
+                in_class = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 91u8 {
+            in_class = true
+            class_start = i + 1u64
+            out.push_byte(91u8)
+            i = i + 1u64
+            continue
+        }
+        if b == 123u8 && !is_re2_quantifier_brace(d, i) {
+            out.push_byte(92u8)
+            out.push_byte(123u8)
+            i = i + 1u64
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn compile_regex_checked(pat: str, ascii_tables: regex.Unicode) -> regex.Matcher fails { ScanError } {
+    let direct: Option<regex.Matcher> = try {
+        Option.Some(regex.Matcher.compile_with_unicode(pat, ascii_tables, RULE_REGEX_OPTS)?)
+    } catch {
+        regex.Refused { .. } => Option.None,
+    }
+    if direct is .Some(m) {
+        return m
+    }
+    let norm: str = normalize_re2_braces(pat)
+    let norm_ascii: Option<regex.Matcher> = if norm != pat {
+        try {
+            Option.Some(regex.Matcher.compile_with_unicode(norm, ascii_tables, RULE_REGEX_OPTS)?)
+        } catch {
+            regex.Refused { .. } => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    if norm_ascii is .Some(m) {
+        return m
+    }
+    // Fallback for patterns exceeding the 64-class custom-table mask (still UTF-8 mode).
+    let builtin_direct: Option<regex.Matcher> = try {
+        Option.Some(regex.Matcher.compile(pat, RULE_REGEX_OPTS)?)
+    } catch {
+        regex.Refused { .. } => Option.None,
+    }
+    if builtin_direct is .Some(m) {
+        return m
+    }
+    try {
+        regex.Matcher.compile(norm, RULE_REGEX_OPTS)?
+    } catch {
+        regex.Refused { why, .. } => fail ScanError { msg: "invalid regex \"$pat\": $why" },
+    }
+}
+
+priv fn compile_regex_lazy(pat: str, ascii_tables: regex.Unicode) -> Option<regex.Matcher> {
+    let direct: Option<regex.Matcher> = try {
+        Option.Some(regex.Matcher.compile_with_unicode(pat, ascii_tables, RULE_REGEX_OPTS)?)
+    } catch {
+        regex.Refused { .. } => Option.None,
+    }
+    if direct is .Some(m) {
+        return Option.Some(move m)
+    }
+    let norm: str = normalize_re2_braces(pat)
+    if norm != pat {
+        let norm_ascii: Option<regex.Matcher> = try {
+            Option.Some(regex.Matcher.compile_with_unicode(norm, ascii_tables, RULE_REGEX_OPTS)?)
+        } catch {
+            regex.Refused { .. } => Option.None,
+        }
+        if norm_ascii is .Some(m) {
+            return Option.Some(move m)
+        }
+    }
+    // Fallback for patterns exceeding the 64-class custom-table mask (still UTF-8 mode).
+    let builtin_direct: Option<regex.Matcher> = try {
+        Option.Some(regex.Matcher.compile(pat, RULE_REGEX_OPTS)?)
+    } catch {
+        regex.Refused { .. } => Option.None,
+    }
+    if builtin_direct is .Some(m) {
+        return Option.Some(move m)
+    }
+    try {
+        Option.Some(regex.Matcher.compile(norm, RULE_REGEX_OPTS)?)
+    } catch {
+        regex.Refused { .. } => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SharedCache & WorkerScratch lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn release_opt_shared_matcher(move x: Option<std.sync.Shared<Option<regex.Matcher>>>) {
+    match move x {
+        .Some(sh) => std.sync.Shared.release(move sh),
+        .None => (),
+    }
+}
+
+priv fn release_opt_shared_guard(move x: Option<std.sync.Shared<Option<CompiledRuleGuard>>>) {
+    match move x {
+        .Some(sh) => std.sync.Shared.release(move sh),
+        .None => (),
+    }
+}
+
+priv fn release_opt_shared_tok(move x: Option<std.sync.Shared<Option<bl_expr.TokenCounter>>>) {
+    match move x {
+        .Some(sh) => std.sync.Shared.release(move sh),
+        .None => (),
+    }
+}
+
+priv fn release_opt_shared_words(move x: Option<std.sync.Shared<Option<bl_expr.WordDict>>>) {
+    match move x {
+        .Some(sh) => std.sync.Shared.release(move sh),
+        .None => (),
+    }
+}
+
+priv fn release_cache_inner(move inner: CacheInner) {
+    let CacheInner { matchers, guards, tokenizer, words } = move inner
+    std.Vec.drain_with(move matchers) { move item =>
+        release_opt_shared_matcher(move item)
+    }
+    std.Vec.drain_with(move guards) { move item =>
+        release_opt_shared_guard(move item)
+    }
+    release_opt_shared_tok(move tokenizer)
+    release_opt_shared_words(move words)
+}
+
+priv fn set_linear_matcher_slot(
+    mut v: Vec<Option<std.sync.Shared<Option<regex.Matcher>>>>,
+    idx: u64,
+    move val: std.sync.Shared<Option<regex.Matcher>>,
+) {
+    let last: u64 = v.len_linear()
+    v.push_linear(Option.Some(move val))
+    v.swap(idx, last)
+    match v.try_pop() {
+        .Some(old_opt) => release_opt_shared_matcher(move old_opt),
+        .None => (),
+    }
+}
+
+priv fn set_linear_guard_slot(
+    mut v: Vec<Option<std.sync.Shared<Option<CompiledRuleGuard>>>>,
+    idx: u64,
+    move val: std.sync.Shared<Option<CompiledRuleGuard>>,
+) {
+    let last: u64 = v.len_linear()
+    v.push_linear(Option.Some(move val))
+    v.swap(idx, last)
+    match v.try_pop() {
+        .Some(old_opt) => release_opt_shared_guard(move old_opt),
+        .None => (),
+    }
+}
+
+priv fn make_empty_matcher_slots(n: u64) -> Vec<Option<std.sync.Shared<Option<regex.Matcher>>>> {
+    let out: Vec<Option<std.sync.Shared<Option<regex.Matcher>>>> = Vec.new_linear()
+    out.reserve(n)
+    for _i in 0u64..n {
+        out.push_linear(Option.None)
+    }
+    out
+}
+
+priv fn make_empty_guard_slots(n: u64) -> Vec<Option<std.sync.Shared<Option<CompiledRuleGuard>>>> {
+    let out: Vec<Option<std.sync.Shared<Option<CompiledRuleGuard>>>> = Vec.new_linear()
+    out.reserve(n)
+    for _i in 0u64..n {
+        out.push_linear(Option.None)
+    }
+    out
+}
+
+pub fn Scanner.new_shared_cache(s: Scanner) -> SharedCache {
+    let n: u64 = s.rules.len()
+    let inner: CacheInner = CacheInner {
+        matchers: make_empty_matcher_slots(n),
+        guards: make_empty_guard_slots(n),
+        tokenizer: Option.None,
+        words: Option.None,
+    }
+    SharedCache { inner: std.sync.Shared.new_mutex(move inner) }
+}
+
+pub fn SharedCache.share(c: SharedCache) -> SharedCache {
+    SharedCache { inner: c.inner.share() }
+}
+
+pub fn SharedCache.release(move c: SharedCache) {
+    let SharedCache { inner } = move c
+    std.sync.Shared.release_mutex_with(move inner) { move ci =>
+        release_cache_inner(move ci)
+    }
+}
+
+pub fn WorkerScratch.new(s: Scanner, move c: SharedCache) -> WorkerScratch {
+    let n: u64 = s.rules.len()
+    let words_len: u64 = (n + 63u64) / 64u64
+    let marked_bits: Vec<u64> = Vec.with_capacity(words_len)
+    for _w in 0u64..words_len {
+        marked_bits.push(0u64)
+    }
+    let windows: Vec<RuleWindows> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        windows.push(rule_windows_new())
+    }
+    WorkerScratch {
+        cache: move c,
+        local_matchers: make_empty_matcher_slots(n),
+        local_guards: make_empty_guard_slots(n),
+        local_tok: Option.None,
+        local_words: Option.None,
+        regex_scratch: regex.Scratch.new(),
+        span_buf: std.buf.new<regex.Span>(),
+        marked_bits: move marked_bits,
+        windows: move windows,
+        used_windows: Vec.new(),
+        local_windows: rule_windows_new(),
+        line_offsets: Vec.new(),
+    }
+}
+
+pub fn WorkerScratch.new_standalone(s: Scanner) -> WorkerScratch {
+    let cache: SharedCache = s.new_shared_cache()
+    WorkerScratch.new(s, move cache)
+}
+
+pub fn WorkerScratch.eval_prefilter(
+    mut ws: WorkerScratch,
+    pf: bl_expr.CompiledExpr,
+    path: str,
+    attrs: Map<str, str>,
+) -> bool {
+    pf.eval_prefilter(path, attrs, mut ws.regex_scratch)
+}
+
+pub fn WorkerScratch.release(move ws: WorkerScratch) {
+    let WorkerScratch {
+        cache,
+        local_matchers,
+        local_guards,
+        local_tok,
+        local_words,
+        ..
+    } = move ws
+    std.Vec.drain_with(move local_matchers) { move item =>
+        release_opt_shared_matcher(move item)
+    }
+    std.Vec.drain_with(move local_guards) { move item =>
+        release_opt_shared_guard(move item)
+    }
+    release_opt_shared_tok(move local_tok)
+    release_opt_shared_words(move local_words)
+    SharedCache.release(move cache)
+}
+
+/// Ensures `ws.local_guards[rule_idx]` is populated (zero locks on warm hit).
+priv fn ensure_rule_guard(s: Scanner, rule_idx: u64, mut ws: WorkerScratch) {
+    let is_missing: bool = {
+        let sl: [Option<std.sync.Shared<Option<CompiledRuleGuard>>>] = ws.local_guards.view_linear()
+        sl[rule_idx] is .None
+    }
+    if !is_missing {
+        return
+    }
+    let sh: std.sync.Shared<Option<CompiledRuleGuard>> = std.sync.Shared.with_mutex(ws.cache.inner) { mut ci =>
+        let existing: Option<std.sync.Shared<Option<CompiledRuleGuard>>> = {
+            let sl: [Option<std.sync.Shared<Option<CompiledRuleGuard>>>] = ci.guards.view_linear()
+            match sl[rule_idx] {
+                .Some(found) => Option.Some(found.share()),
+                .None => Option.None,
+            }
+        }
+        match move existing {
+            .Some(found) => found,
+            .None => {
+                let rule = s.rules[rule_idx]
+                let ctx_g: Option<CompiledContextGuard> = match rule.context_guard {
+                    .Some(spec) => .Some(compile_context_guard(spec)),
+                    .None => .None,
+                }
+                let anc_g: Option<CompiledContextGuard> = match rule.anchor_guard {
+                    .Some(spec) => .Some(compile_context_guard(spec)),
+                    .None => .None,
+                }
+                let lit_g: Option<CompiledLiteralGuard> = match rule.literal_guard {
+                    .Some(spec) => .Some(compile_literal_guard(spec)),
+                    .None => .None,
+                }
+                let compiled: Option<CompiledRuleGuard> = if ctx_g is .Some || anc_g is .Some || lit_g is .Some {
+                    .Some(CompiledRuleGuard {
+                        context: move ctx_g,
+                        anchor: move anc_g,
+                        literal: move lit_g,
+                    })
+                } else {
+                    .None
+                }
+                let created: std.sync.Shared<Option<CompiledRuleGuard>> = std.sync.Shared.new(move compiled)
+                let ret: std.sync.Shared<Option<CompiledRuleGuard>> = created.share()
+                set_linear_guard_slot(mut ci.guards, rule_idx, move created)
+                ret
+            },
+        }
+    }
+    set_linear_guard_slot(mut ws.local_guards, rule_idx, move sh)
+}
+
+@inline
+priv fn add_rule_window_fields(
+    mut windows: Vec<RuleWindows>,
+    mut used_windows: Vec<u64>,
+    rule_idx: u64,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    plan: SpanPlan,
+) {
+    if windows[rule_idx].spans.is_empty() {
+        used_windows.push(rule_idx)
+    }
+    rule_windows_add(mut windows[rule_idx], raw, start, end, plan)
+}
+
+priv fn reset_used_windows(mut ws: WorkerScratch) {
+    for idx in ws.used_windows {
+        rule_windows_reset(mut ws.windows[idx])
+    }
+    ws.used_windows.clear()
+}
+
+priv fn eval_compiled_context_guard_add_windows(
+    cg: CompiledContextGuard,
+    mut windows: Vec<RuleWindows>,
+    mut used_windows: Vec<u64>,
+    rule_idx: u64,
+    pat_id: u64,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    fallback_plan: Option<SpanPlan>,
+) -> bool {
+    let matched: bool = false
+    for b in cg.branches {
+        if cg.bound {
+            if !branch_accepts_pattern(b, pat_id) { continue }
+        } else if !branch_matches_word(b, raw, start, end) {
+            continue
+        }
+        if branch_checks_pass(b, raw, start, end) {
+            matched = true
+            if cg.has_plans {
+                if b.plan is .Some(bp) {
+                    add_rule_window_fields(mut windows, mut used_windows, rule_idx, raw, start, end, bp)
+                }
+            }
+        }
+    }
+    if !cg.has_plans {
+        if fallback_plan is .Some(fp) {
+            add_rule_window_fields(mut windows, mut used_windows, rule_idx, raw, start, end, fp)
+        }
+    }
+    matched
+}
+
+priv fn eval_context_guard_add_windows_fields(
+    local_guards: Vec<Option<std.sync.Shared<Option<CompiledRuleGuard>>>>,
+    mut windows: Vec<RuleWindows>,
+    mut used_windows: Vec<u64>,
+    rule_idx: u64,
+    use_anchor: bool,
+    pat_id: u64,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    fallback_plan: Option<SpanPlan>,
+) -> bool {
+    let sl: [Option<std.sync.Shared<Option<CompiledRuleGuard>>>] = local_guards.view_linear()
+    match sl[rule_idx] {
+        .Some(sh) => {
+            sh.with { rg_opt =>
+                match rg_opt {
+                    .Some(rg) => {
+                        if use_anchor {
+                            match rg.anchor {
+                                .Some(cg) => eval_compiled_context_guard_add_windows(
+                                    cg,
+                                    mut windows,
+                                    mut used_windows,
+                                    rule_idx,
+                                    pat_id,
+                                    raw,
+                                    start,
+                                    end,
+                                    fallback_plan,
+                                ),
+                                .None => {
+                                    if fallback_plan is .Some(fp) {
+                                        add_rule_window_fields(mut windows, mut used_windows, rule_idx, raw, start, end, fp)
+                                    }
+                                    true
+                                },
+                            }
+                        } else {
+                            match rg.context {
+                                .Some(cg) => eval_compiled_context_guard_add_windows(
+                                    cg,
+                                    mut windows,
+                                    mut used_windows,
+                                    rule_idx,
+                                    pat_id,
+                                    raw,
+                                    start,
+                                    end,
+                                    fallback_plan,
+                                ),
+                                .None => {
+                                    if fallback_plan is .Some(fp) {
+                                        add_rule_window_fields(mut windows, mut used_windows, rule_idx, raw, start, end, fp)
+                                    }
+                                    true
+                                },
+                            }
+                        }
+                    },
+                    .None => {
+                        if fallback_plan is .Some(fp) {
+                            add_rule_window_fields(mut windows, mut used_windows, rule_idx, raw, start, end, fp)
+                        }
+                        true
+                    },
+                }
+            }
+        },
+        .None => true,
+    }
+}
+
+priv fn eval_context_guard_add_windows(
+    s: Scanner,
+    rule_idx: u64,
+    use_anchor: bool,
+    pat_id: u64,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    mut ws: WorkerScratch,
+) -> bool {
+    ensure_rule_guard(s, rule_idx, mut ws)
+    let fallback_plan: Option<SpanPlan> = s.rules[rule_idx].span_plan
+    eval_context_guard_add_windows_fields(
+        ws.local_guards,
+        mut ws.windows,
+        mut ws.used_windows,
+        rule_idx,
+        use_anchor,
+        pat_id,
+        raw,
+        start,
+        end,
+        fallback_plan,
+    )
+}
+
+priv fn eval_context_guard_possible_fields(
+    local_guards: Vec<Option<std.sync.Shared<Option<CompiledRuleGuard>>>>,
+    rule_idx: u64,
+    pat_id: u64,
+    raw: [u8],
+    start: u64,
+    end: u64,
+) -> bool {
+    let sl: [Option<std.sync.Shared<Option<CompiledRuleGuard>>>] = local_guards.view_linear()
+    match sl[rule_idx] {
+        .Some(sh) => {
+            sh.with { rg_opt =>
+                match rg_opt {
+                    .Some(rg) => {
+                        match rg.context {
+                            .Some(cg) => context_guard_possible(cg, pat_id, raw, start, end),
+                            .None => true,
+                        }
+                    },
+                    .None => true,
+                }
+            }
+        },
+        .None => true,
+    }
+}
+
+priv fn eval_context_guard_possible(
+    s: Scanner,
+    rule_idx: u64,
+    pat_id: u64,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    mut ws: WorkerScratch,
+) -> bool {
+    ensure_rule_guard(s, rule_idx, mut ws)
+    eval_context_guard_possible_fields(ws.local_guards, rule_idx, pat_id, raw, start, end)
+}
+
+/// Evaluates `literal_guard` for a rule with no Aho windows.
+/// Returns `(has_windows, possible)`: if `has_windows` is true, `local_windows` is populated.
+priv fn eval_literal_guard_fields(
+    local_guards: Vec<Option<std.sync.Shared<Option<CompiledRuleGuard>>>>,
+    mut local_windows: RuleWindows,
+    rule_idx: u64,
+    raw: [u8],
+) -> (bool, bool) {
+    let sl: [Option<std.sync.Shared<Option<CompiledRuleGuard>>>] = local_guards.view_linear()
+    match sl[rule_idx] {
+        .Some(sh) => {
+            sh.with { rg_opt =>
+                match rg_opt {
+                    .Some(rg) => {
+                        match rg.literal {
+                            .Some(lg) => {
+                                if lg.plan is .Some {
+                                    rule_windows_reset(mut local_windows)
+                                    literal_guard_collect_windows(lg, raw, mut local_windows)
+                                    (true, !local_windows.spans.is_empty())
+                                } else {
+                                    (false, literal_guard_possible(lg, raw))
+                                }
+                            },
+                            .None => (false, true),
+                        }
+                    },
+                    .None => (false, true),
+                }
+            }
+        },
+        .None => (false, true),
+    }
+}
+
+/// Ensures `ws.local_matchers[rule_idx]` is populated (zero locks on warm hit).
+priv fn ensure_rule_matcher(s: Scanner, rule_idx: u64, mut ws: WorkerScratch) {
+    let is_missing: bool = {
+        let sl: [Option<std.sync.Shared<Option<regex.Matcher>>>] = ws.local_matchers.view_linear()
+        sl[rule_idx] is .None
+    }
+    if !is_missing {
+        return
+    }
+    let pat: str = s.rules[rule_idx].regex_pat.clone()
+    let sh: std.sync.Shared<Option<regex.Matcher>> = std.sync.Shared.with_mutex(ws.cache.inner) { mut ci =>
+        let existing: Option<std.sync.Shared<Option<regex.Matcher>>> = {
+            let sl: [Option<std.sync.Shared<Option<regex.Matcher>>>] = ci.matchers.view_linear()
+            match sl[rule_idx] {
+                .Some(found) => Option.Some(found.share()),
+                .None => Option.None,
+            }
+        }
+        match move existing {
+            .Some(found) => found,
+            .None => {
+                let compiled: Option<regex.Matcher> = compile_regex_lazy(pat, s.ascii_tables)
+                let created: std.sync.Shared<Option<regex.Matcher>> = std.sync.Shared.new(move compiled)
+                let ret: std.sync.Shared<Option<regex.Matcher>> = created.share()
+                set_linear_matcher_slot(mut ci.matchers, rule_idx, move created)
+                ret
+            },
+        }
+    }
+    set_linear_matcher_slot(mut ws.local_matchers, rule_idx, move sh)
+}
+
+/// Ensures `ws.local_tok` and `ws.local_words` are populated from `SharedCache` (zero locks on warm hit).
+priv fn ensure_tokenizer_and_words(mut ws: WorkerScratch) {
+    if ws.local_tok is .None {
+        let sh_tok: std.sync.Shared<Option<bl_expr.TokenCounter>> = std.sync.Shared.with_mutex(ws.cache.inner) { mut ci =>
+            let existing: Option<std.sync.Shared<Option<bl_expr.TokenCounter>>> = match ci.tokenizer {
+                .Some(found) => Option.Some(found.share()),
+                .None => Option.None,
+            }
+            match move existing {
+                .Some(found) => found,
+                .None => {
+                    let loaded: Option<bl_expr.TokenCounter> = try {
+                        Option.Some(bl_expr.TokenCounter.load_embedded()?)
+                    } catch {
+                        bl_expr.ExprError { .. } => Option.None,
+                    }
+                    let created: std.sync.Shared<Option<bl_expr.TokenCounter>> = std.sync.Shared.new(move loaded)
+                    let ret: std.sync.Shared<Option<bl_expr.TokenCounter>> = created.share()
+                    let old = std.mem.replace(mut ci.tokenizer, Option.Some(move created))
+                    release_opt_shared_tok(move old)
+                    ret
+                },
+            }
+        }
+        let old_local = std.mem.replace(mut ws.local_tok, Option.Some(move sh_tok))
+        release_opt_shared_tok(move old_local)
+    }
+
+    if ws.local_words is .None {
+        let sh_words: std.sync.Shared<Option<bl_expr.WordDict>> = std.sync.Shared.with_mutex(ws.cache.inner) { mut ci =>
+            let existing: Option<std.sync.Shared<Option<bl_expr.WordDict>>> = match ci.words {
+                .Some(found) => Option.Some(found.share()),
+                .None => Option.None,
+            }
+            match move existing {
+                .Some(found) => found,
+                .None => {
+                    let loaded: Option<bl_expr.WordDict> = try {
+                        Option.Some(bl_expr.WordDict.load_embedded()?)
+                    } catch {
+                        bl_expr.ExprError { .. } => Option.None,
+                    }
+                    let created: std.sync.Shared<Option<bl_expr.WordDict>> = std.sync.Shared.new(move loaded)
+                    let ret: std.sync.Shared<Option<bl_expr.WordDict>> = created.share()
+                    let old = std.mem.replace(mut ci.words, Option.Some(move created))
+                    release_opt_shared_words(move old)
+                    ret
+                },
+            }
+        }
+        let old_local = std.mem.replace(mut ws.local_words, Option.Some(move sh_words))
+        release_opt_shared_words(move old_local)
+    }
+}
+
+priv fn eval_expr_fields(
+    expr: bl_expr.CompiledExpr,
+    mut ctx: bl_expr.FilterContext,
+    local_tok: Option<std.sync.Shared<Option<bl_expr.TokenCounter>>>,
+    local_words: Option<std.sync.Shared<Option<bl_expr.WordDict>>>,
+    mut regex_scratch: regex.Scratch,
+) -> bool {
+    match local_tok {
+        .Some(sh_tok) => {
+            match local_words {
+                .Some(sh_words) => {
+                    sh_tok.with { tok_opt =>
+                        sh_words.with { words_opt =>
+                            expr.eval_filter_with_shared(mut ctx, tok_opt, words_opt, mut regex_scratch)
+                        }
+                    }
+                },
+                .None => {
+                    sh_tok.with { tok_opt =>
+                        expr.eval_filter_with_shared(mut ctx, tok_opt, Option.None, mut regex_scratch)
+                    }
+                },
+            }
+        },
+        .None => expr.eval_filter_with_shared(mut ctx, Option.None, Option.None, mut regex_scratch),
+    }
+}
+
+priv fn eval_expr_with_cache(
+    expr: bl_expr.CompiledExpr,
+    mut ctx: bl_expr.FilterContext,
+    mut ws: WorkerScratch,
+) -> bool {
+    if !expr.needs_tokenizer() {
+        return expr.eval_filter_with_shared(mut ctx, Option.None, Option.None, mut ws.regex_scratch)
+    }
+    ensure_tokenizer_and_words(mut ws)
+    eval_expr_fields(expr, mut ctx, ws.local_tok, ws.local_words, mut ws.regex_scratch)
+}
+
+// ---------------------------------------------------------------------------
+// Scanner construction
+// ---------------------------------------------------------------------------
+
+pub fn Scanner.new(cfg: bl_types.Config, opts: bl_types.ScanOptions) -> Scanner fails { ScanError } {
+    try {
+        bl_config.validate_config(cfg)?
+    } catch {
+        bl_config.ConfigError { msg } => fail ScanError { msg: "invalid config: $msg" },
+    }
+
+    if !opts.min_confidence.is_empty() && !bl_types.confidence_valid(opts.min_confidence) {
+        fail ScanError { msg: "invalid minimum confidence \"${opts.min_confidence}\"" }
+    }
+
+    let match_context: bl_config.ContextWindow = try {
+        bl_config.parse_window(opts.match_context)?
+    } catch {
+        bl_config.ConfigError { msg } => fail ScanError { msg: "invalid match context: $msg" },
+    }
+
+    let hmac_key: Option<Vec<u8>> = match opts.hmac_key {
+        .Some(k) => if k.is_empty() { Option.None } else { Option.Some(k.clone()) },
+        .None => Option.None,
+    }
+    let has_hmac: bool = hmac_key is .Some
+    for fp in opts.ignored_fingerprints.items_view() {
+        let is_hmac_fp: bool = fp.starts_with("hmac-sha256:")
+        if is_hmac_fp && !has_hmac {
+            fail ScanError { msg: "HMAC ignore fingerprints require a fingerprint key" }
+        }
+        if !is_hmac_fp && has_hmac {
+            fail ScanError { msg: "SHA-256 ignore fingerprints cannot be used with a fingerprint key" }
+        }
+    }
+
+    let cfg_hash: str = bl_config.config_hash(cfg)
+    let ascii_tables: regex.Unicode = regex.ascii()
+    let global_filter: bl_expr.CompiledExpr = try {
+        bl_expr.compile_filter(cfg.filter_expr)?
+    } catch {
+        bl_expr.ExprError { msg } => fail ScanError { msg: "compile global filter: $msg" },
+    }
+    let has_global_filter: bool = !global_filter.is_empty()
+    let global_filter_needs_raw: bool = cfg.filter_expr.contains("fragment_raw")
+
+    let n_rules: u64 = cfg.rules.len()
+    let compiled_rules: Vec<CompiledRule> = Vec.with_capacity(n_rules)
+    for i in 0u64..n_rules {
+        let r = cfg.rules[i]
+        let r_hash: str = bl_config.rule_hash(cfg, i)
+        let r_filter: bl_expr.CompiledExpr = try {
+            bl_expr.compile_filter(r.filter_expr)?
+        } catch {
+            bl_expr.ExprError { msg } => fail ScanError { msg: "compile filter for rule \"${r.id}\": $msg" },
+        }
+        let has_filter: bool = !r_filter.is_empty()
+        let filter_needs_raw: bool = r.filter_expr.contains("fragment_raw")
+        let path_matcher: Option<regex.Matcher> = if r.path.is_empty() {
+            Option.None
+        } else {
+            Option.Some(compile_regex_checked(r.path, ascii_tables)?)
+        }
+        let path_suffixes: Vec<str> = if r.path.is_empty() {
+            Vec.new()
+        } else {
+            compile_path_suffixes(r.path)
+        }
+
+        let span_plan: Option<SpanPlan> = .None
+        let search_anchors: Vec<str> = Vec.new()
+        let requirements: RuleRequirements = rule_requirements_empty()
+        let assignment_guard: Option<AssignmentGuard> = .None
+        let context_guard: Option<ContextGuardSpec> = .None
+        let anchor_guard: Option<ContextGuardSpec> = .None
+        let literal_guard: Option<LiteralGuardSpec> = .None
+
+        if !r.regex.is_empty() {
+            if parse_regex_ast(r.regex) is .Some(ast) {
+                assignment_guard = infer_assignment_guard(ast, r.keywords.view_of())
+                if assignment_guard is .None {
+                    context_guard = infer_context_guard(ast, r.keywords.view_of())
+                }
+                span_plan = compile_span_plan(ast, r.keywords.view_of())
+                if span_plan is .None {
+                    if compile_prefix_windows(ast, r.keywords.view_of()) is .Some(pw) {
+                        span_plan = .Some(pw.0)
+                        search_anchors = move pw.1
+                    }
+                }
+                if span_plan is .None {
+                    if compile_literal_windows(ast, r.keywords.view_of()) is .Some(lw) {
+                        span_plan = .Some(lw.0)
+                        search_anchors = move lw.1
+                    }
+                }
+                if !search_anchors.is_empty() {
+                    anchor_guard = infer_context_guard(ast, search_anchors.view_of())
+                }
+                if span_plan is .Some && !r.skip_report {
+                    requirements = populate_requirements(ast, r.keywords.view_of())
+                } else {
+                    requirements = populate_requirements(ast, [])
+                }
+                if span_plan is .None {
+                    literal_guard = infer_literal_guard(ast)
+                }
+            }
+        }
+        let has_search_anchors: bool = !search_anchors.is_empty()
+
+        compiled_rules.push(CompiledRule {
+            id: r.id.clone(),
+            hash: move r_hash,
+            description: r.description.clone(),
+            regex_pat: r.regex.clone(),
+            has_regex: !r.regex.is_empty(),
+            path_matcher: move path_matcher,
+            path_suffixes: move path_suffixes,
+            value_group: r.value_group,
+            keywords: r.keywords.clone(),
+            tags: r.tags.clone(),
+            specificity: r.specificity,
+            confidence: r.confidence.clone(),
+            filter: move r_filter,
+            has_filter,
+            filter_needs_raw,
+            skip_report: r.skip_report,
+            components: Vec.new(),
+            orig_idx: i,
+            span_plan,
+            has_search_anchors,
+            search_anchors: move search_anchors,
+            requirements: move requirements,
+            assignment_guard: move assignment_guard,
+            context_guard: move context_guard,
+            anchor_guard: move anchor_guard,
+            literal_guard: move literal_guard,
+        })
+    }
+
+    // Stably sort rules by descending specificity (tiebreak by original index).
+    compiled_rules.sort_by { a, b =>
+        if a.specificity > b.specificity {
+            std.Ordering.Less
+        } else if a.specificity < b.specificity {
+            std.Ordering.Greater
+        } else if a.orig_idx < b.orig_idx {
+            std.Ordering.Less
+        } else if a.orig_idx > b.orig_idx {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    }
+
+    let rule_index_by_id: Map<str, u64> = Map.new()
+    for i in 0u64..compiled_rules.len() {
+        rule_index_by_id.insert(compiled_rules[i].id.clone(), i)
+    }
+
+    // Resolve component rule references against the final specificity order.
+    for i in 0u64..compiled_rules.len() {
+        let orig_i: u64 = compiled_rules[i].orig_idx
+        let src_comps = cfg.rules[orig_i].components
+        if !src_comps.is_empty() {
+            let resolved: Vec<CompiledComponent> = Vec.with_capacity(src_comps.len())
+            for comp in src_comps {
+                let target_idx: u64 = match rule_index_by_id.lookup(comp.rule_id) {
+                    .Some(idx) => idx,
+                    .None => fail ScanError { msg: "component rule \"${comp.rule_id}\" not found" },
+                }
+                let win: bl_config.ContextWindow = try {
+                    bl_config.parse_window(comp.within)?
+                } catch {
+                    bl_config.ConfigError { msg } => fail ScanError { msg: "invalid component window: $msg" },
+                }
+                resolved.push(CompiledComponent {
+                    rule_index: target_idx,
+                    window: win,
+                    optional: comp.optional,
+                })
+            }
+            compiled_rules[i].components = move resolved
+        }
+    }
+
+    // Build Aho-Corasick dispatch tables over non-skipReport rules (keywords + search anchors).
+    let kw_to_rules: Map<str, Vec<u64>> = Map.new()
+    let anchor_to_rules: Map<str, Vec<u64>> = Map.new()
+    let no_keyword_rules: Vec<u64> = Vec.new()
+    for rule_idx in 0u64..compiled_rules.len() {
+        let r = compiled_rules[rule_idx]
+        if r.skip_report {
+            continue
+        }
+        if r.keywords.is_empty() {
+            no_keyword_rules.push(rule_idx)
+            continue
+        }
+        let has_empty_kw: bool = for kw in r.keywords {
+            if kw.is_empty() {
+                break true
+            }
+        } else { false }
+        if has_empty_kw {
+            no_keyword_rules.push(rule_idx)
+            continue
+        }
+        for anchor in r.search_anchors {
+            let lower_a: str = std.text.lower(anchor)
+            if anchor_to_rules.get_view(lower_a) is .Some(existing) {
+                if existing.is_empty() || existing[existing.len() - 1u64] != rule_idx {
+                    let updated: Vec<u64> = existing.to_owned()
+                    updated.push(rule_idx)
+                    anchor_to_rules.insert(lower_a.clone(), move updated)
+                }
+            } else {
+                let list: Vec<u64> = Vec.new()
+                list.push(rule_idx)
+                anchor_to_rules.insert(lower_a.clone(), move list)
+            }
+            if !kw_to_rules.contains(lower_a) {
+                kw_to_rules.insert(move lower_a, Vec.new())
+            }
+        }
+        for kw in r.keywords {
+            let lower_kw: str = std.text.lower(kw)
+            if kw_to_rules.get_view(lower_kw) is .Some(existing) {
+                if existing.is_empty() || existing[existing.len() - 1u64] != rule_idx {
+                    let updated: Vec<u64> = existing.to_owned()
+                    updated.push(rule_idx)
+                    kw_to_rules.insert(move lower_kw, move updated)
+                }
+            } else {
+                let list: Vec<u64> = Vec.new()
+                list.push(rule_idx)
+                kw_to_rules.insert(move lower_kw, move list)
+            }
+        }
+    }
+
+    let keywords: Vec<str> = Vec.with_capacity(kw_to_rules.len())
+    for k in kw_to_rules.keys_view() {
+        keywords.push(k.clone())
+    }
+    keywords.sort()
+
+    let keyword_rule_indexes: Vec<Vec<u64>> = Vec.with_capacity(keywords.len())
+    let anchor_rule_indexes: Vec<Vec<u64>> = Vec.with_capacity(keywords.len())
+    let pattern_id_for_word: Map<str, u64> = Map.new()
+    for pat_id in 0u64..keywords.len() {
+        let kw = keywords[pat_id]
+        pattern_id_for_word.insert(kw.clone(), pat_id)
+        match kw_to_rules.get_view(kw) {
+            .Some(list) => keyword_rule_indexes.push(list.to_owned()),
+            .None => keyword_rule_indexes.push(Vec.new()),
+        }
+        match anchor_to_rules.get_view(kw) {
+            .Some(list) => anchor_rule_indexes.push(list.to_owned()),
+            .None => anchor_rule_indexes.push(Vec.new()),
+        }
+    }
+
+    for i in 0u64..compiled_rules.len() {
+        if compiled_rules[i].context_guard is .Some {
+            let cg_opt: Option<ContextGuardSpec> = std.mem.replace(mut compiled_rules[i].context_guard, Option.None)
+            if move cg_opt is .Some(cg) {
+                bind_context_guard_patterns(mut cg, pattern_id_for_word)
+                compiled_rules[i].context_guard = Option.Some(move cg)
+            }
+        }
+        if compiled_rules[i].anchor_guard is .Some {
+            let ag_opt: Option<ContextGuardSpec> = std.mem.replace(mut compiled_rules[i].anchor_guard, Option.None)
+            if move ag_opt is .Some(ag) {
+                bind_context_guard_patterns(mut ag, pattern_id_for_word)
+                compiled_rules[i].anchor_guard = Option.Some(move ag)
+            }
+        }
+    }
+
+    let aho: bl_aho.Matcher = bl_aho.Matcher.compile(keywords, true)
+
+    let allow_sigs: Vec<str> = Vec.with_capacity(opts.allow_signatures.len())
+    for sig in opts.allow_signatures {
+        if !sig.is_empty() {
+            allow_sigs.push(sig.clone())
+        }
+    }
+
+    Scanner {
+        cfg_hash: move cfg_hash,
+        ascii_tables: move ascii_tables,
+        rules: move compiled_rules,
+        rule_index_by_id: move rule_index_by_id,
+        aho: move aho,
+        keyword_rule_indexes: move keyword_rule_indexes,
+        anchor_rule_indexes: move anchor_rule_indexes,
+        no_keyword_rules: move no_keyword_rules,
+        global_filter: move global_filter,
+        has_global_filter,
+        global_filter_needs_raw,
+        max_decode_depth: opts.max_decode_depth,
+        redact_percent: opts.redact_percent,
+        min_confidence: opts.min_confidence.clone(),
+        allow_signatures: move allow_sigs,
+        match_context,
+        hmac_key: move hmac_key,
+        ignored_fingerprints: opts.ignored_fingerprints.clone(),
+    }
+}
+
+pub fn Scanner.rule_count(s: Scanner) -> u64 { s.rules.len() }
+pub fn Scanner.config_hash(s: Scanner) -> str { s.cfg_hash.clone() }
+
+// ---------------------------------------------------------------------------
+// Location, line offsets, entropy, and allow signature helpers
+// ---------------------------------------------------------------------------
+
+priv fn build_line_offsets(raw: [u8], mut out: Vec<u64>) {
+    out.clear()
+    out.push(0u64)
+    let n: u64 = raw.len
+    let offset: u64 = 0u64
+    while offset < n {
+        let nl: u64 = std.bytes.find_byte(raw, offset, n, 10u8)
+        if nl >= n {
+            break
+        }
+        offset = nl + 1u64
+        if offset == n {
+            break
+        }
+        out.push(offset)
+    }
+}
+
+priv fn offset_to_line_number(line_offsets: [u64], offset: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = line_offsets.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if line_offsets[mid] < offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if (lo < line_offsets.len && line_offsets[lo] == offset) || lo == 0u64 {
+        lo + 1u64
+    } else {
+        lo
+    }
+}
+
+priv fn compute_match_location(line_offsets: [u64], raw_len: u64, start_idx: u64, end_idx: u64) -> MatchLoc {
+    let s_idx: u64 = if start_idx <= raw_len { start_idx } else { raw_len }
+    let e_idx: u64 = if end_idx <= raw_len { end_idx } else { raw_len }
+    let start_line: u64 = offset_to_line_number(line_offsets, s_idx)
+    let end_line: u64 = offset_to_line_number(line_offsets, e_idx)
+    let start_line_index: u64 = line_offsets[start_line - 1u64]
+    let end_line_start: u64 = line_offsets[end_line - 1u64]
+    let end_line_index: u64 = if end_line < line_offsets.len {
+        line_offsets[end_line]
+    } else {
+        raw_len
+    }
+    let start_column: u64 = s_idx - start_line_index + 1u64
+    let end_column: u64 = if e_idx >= end_line_start { e_idx - end_line_start } else { 0u64 }
+    MatchLoc {
+        start_line,
+        end_line,
+        start_column,
+        end_column,
+        start_line_index,
+        end_line_index,
+    }
+}
+
+/// Unicode-aware Shannon entropy matching Go `scan.shannonEntropy` (rune frequencies / byte length).
+priv fn shannon_entropy_unicode(data: str) -> f64 {
+    let d: [u8] = data
+    let n: u64 = d.len
+    if n == 0u64 {
+        return 0.0
+    }
+    let counts: [u64; 128] = [0u64; 128]
+    let seen: [u8; 128] = [0u8; 128]
+    let n_seen: u64 = 0u64
+    let non_ascii: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = d[i]
+        if b >= 128u8 {
+            non_ascii = true
+            break
+        }
+        let bu: u64 = b.to_u64()
+        if counts[bu] == 0u64 {
+            seen[n_seen] = b
+            n_seen = n_seen + 1u64
+        }
+        counts[bu] = counts[bu] + 1u64
+        i = i + 1u64
+    }
+    let inv_len: f64 = 1.0 / n.to_f64()
+    if !non_ascii {
+        let ent: f64 = 0.0
+        for k in 0u64..n_seen {
+            let freq: f64 = counts[seen[k].to_u64()].to_f64() * inv_len
+            ent = ent - freq * std.f64.log2(freq)
+        }
+        return if ent == -0.0 { 0.0 } else { ent }
+    }
+
+    let rune_counts: Map<u64, u64> = Map.new()
+    for ch in data.chars() {
+        let key: u64 = ch.to_u64()
+        let prev: u64 = rune_counts.lookup(key) ?? 0u64
+        rune_counts.insert(key, prev + 1u64)
+    }
+    let ent: f64 = 0.0
+    rune_counts.for_each { _ch, cnt =>
+        let freq: f64 = cnt.to_f64() * inv_len
+        ent = ent - freq * std.f64.log2(freq)
+    }
+    if ent == -0.0 { 0.0 } else { ent }
+}
+
+priv fn contains_allow_signature(sigs: Vec<str>, line: str) -> bool {
+    for sig in sigs {
+        if line.contains(sig) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn last_index_crlf(raw: [u8], end_excl: u64) -> Option<u64> {
+    let i: u64 = end_excl
+    while i > 0u64 {
+        i = i - 1u64
+        let b: u8 = raw[i]
+        if b == 10u8 || b == 13u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn index_crlf(raw: [u8], start_incl: u64) -> Option<u64> {
+    let n: u64 = raw.len
+    let nl: u64 = std.bytes.find_byte(raw, start_incl, n, 10u8)
+    let cr_limit: u64 = if nl < n { nl } else { n }
+    let cr: u64 = std.bytes.find_byte(raw, start_incl, cr_limit, 13u8)
+    if cr < cr_limit {
+        return .Some(cr)
+    }
+    if nl < n {
+        return .Some(nl)
+    }
+    .None
+}
+
+priv fn rfind_newline_plus1(raw: [u8], end_excl: u64) -> u64 {
+    let i: u64 = end_excl
+    while i > 0u64 {
+        i = i - 1u64
+        if raw[i] == 10u8 {
+            return i + 1u64
+        }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Codec earlier-segment helper (matches Go codec.EarlierSegments)
+// ---------------------------------------------------------------------------
+
+priv fn encoded_offset(segments: [bl_codec.EncodedSegment], offset: u64, round_up: bool) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = segments.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if segments[mid].decoded.start >= offset {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    if lo == 0u64 {
+        return offset
+    }
+    let prev: bl_codec.EncodedSegment = segments[lo - 1u64]
+    if offset >= prev.decoded.end {
+        return prev.encoded.end + (offset - prev.decoded.end)
+    }
+    if round_up {
+        return prev.encoded.end
+    }
+    prev.encoded.start
+}
+
+priv fn earlier_segments_decoding(
+    history: Vec<Vec<bl_codec.EncodedSegment>>,
+    pass_idx: u64,
+    start: u64,
+    end: u64,
+) -> (Vec<str>, u64) {
+    if history.is_empty() {
+        return (Vec.new(), 0u64)
+    }
+    let s: u64 = start
+    let e: u64 = end
+    let p: u64 = if pass_idx < history.len() { pass_idx } else { history.len() - 1u64 }
+    loop {
+        let segs: [bl_codec.EncodedSegment] = history[p].view_of()
+        if segs.len > 0u64 {
+            let ov: Vec<u64> = bl_codec.segments_with_decoded_overlap(segs, s, e)
+            if !ov.is_empty() {
+                let mask: u8 = bl_codec.combine_encodings(segs, ov.view_of())
+                let depth: u64 = segs[ov[0]].depth
+                return (bl_codec.decoding_names(mask), depth)
+            }
+            e = encoded_offset(segs, e, e > s)
+            s = encoded_offset(segs, s, false)
+        }
+        if p == 0u64 {
+            break
+        }
+        p = p - 1u64
+    }
+    (Vec.new(), 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// FindingIndex & specificity suppression (matches Go scan/utils.go + scanner.go)
+// ---------------------------------------------------------------------------
+
+priv fn FindingIndex.new() -> FindingIndex {
+    FindingIndex {
+        by_line: Map.new(),
+        by_block: Map.new(),
+    }
+}
+
+priv fn index_push_unique(mut m: Map<u64, Vec<u64>>, key: u64, idx: u64) {
+    if m.get_view(key) is .Some(existing) {
+        if existing.is_empty() || existing[existing.len() - 1u64] != idx {
+            let updated: Vec<u64> = existing.to_owned()
+            updated.push(idx)
+            m.insert(key, move updated)
+        }
+    } else {
+        let list: Vec<u64> = Vec.new()
+        list.push(idx)
+        m.insert(key, move list)
+    }
+}
+
+priv fn FindingIndex.add_loc(mut idx_map: FindingIndex, loc: bl_types.Location, finding_idx: u64) {
+    let end_line: u64 = if loc.end_line > loc.start_line { loc.end_line } else { loc.start_line }
+    if end_line - loc.start_line >= FINDING_LINE_BLOCK_SIZE {
+        let b_lo: u64 = loc.start_line / FINDING_LINE_BLOCK_SIZE
+        let b_hi: u64 = end_line / FINDING_LINE_BLOCK_SIZE
+        for b in b_lo..=b_hi {
+            index_push_unique(mut idx_map.by_block, b, finding_idx)
+        }
+        return
+    }
+    for line in loc.start_line..=end_line {
+        index_push_unique(mut idx_map.by_line, line, finding_idx)
+    }
+}
+
+priv fn FindingIndex.add(mut idx_map: FindingIndex, finding_idx: u64, f: bl_types.Finding) {
+    idx_map.add_loc(f.location, finding_idx)
+    for set in f.component_sets {
+        for comp in set.components {
+            idx_map.add_loc(comp.location, finding_idx)
+        }
+    }
+}
+
+priv fn FindingIndex.find_same_primary(
+    idx_map: FindingIndex,
+    findings: Vec<bl_types.Finding>,
+    f: bl_types.Finding,
+    limit: u64,
+) -> Option<u64> {
+    let end_line: u64 = if f.location.end_line > f.location.start_line {
+        f.location.end_line
+    } else {
+        f.location.start_line
+    }
+    if end_line - f.location.start_line >= FINDING_LINE_BLOCK_SIZE {
+        let b: u64 = f.location.start_line / FINDING_LINE_BLOCK_SIZE
+        if idx_map.by_block.get_view(b) is .Some(cands) {
+            for ci in cands.view_of() {
+                if ci >= limit { continue }
+                let existing = findings[ci]
+                if existing.rule_id == f.rule_id
+                    && existing.location == f.location
+                    && existing.match_info.value == f.match_info.value
+                {
+                    return .Some(ci)
+                }
+            }
+        }
+        return .None
+    }
+    if idx_map.by_line.get_view(f.location.start_line) is .Some(cands) {
+        for ci in cands.view_of() {
+            if ci >= limit { continue }
+            let existing = findings[ci]
+            if existing.rule_id == f.rule_id
+                && existing.location == f.location
+                && existing.match_info.value == f.match_info.value
+            {
+                return .Some(ci)
+            }
+        }
+    }
+    .None
+}
+
+priv fn locations_overlap(a: bl_types.Location, b: bl_types.Location) -> bool {
+    a.path == b.path
+        && a.start_line > 0u64
+        && b.start_line > 0u64
+        && (a.start_line < b.end_line || (a.start_line == b.end_line && a.start_column <= b.end_column))
+        && (b.start_line < a.end_line || (b.start_line == a.end_line && b.start_column <= a.end_column))
+}
+
+priv fn Scanner.rule_specificity(s: Scanner, id: str) -> i64 {
+    match s.rule_index_by_id.lookup(id) {
+        .Some(idx) => s.rules[idx].specificity,
+        .None => 0i64,
+    }
+}
+
+priv fn is_suppressed_by_owner(s: Scanner, f: bl_types.Finding, f_spec: i64, owner: bl_types.Finding) -> bool {
+    if f.rule_id == owner.rule_id {
+        return false
+    }
+    let f_sha: str = f.attributes.lookup(bl_types.ATTR_GIT_SHA) ?? ""
+    let o_sha: str = owner.attributes.lookup(bl_types.ATTR_GIT_SHA) ?? ""
+    if f_sha != o_sha {
+        return false
+    }
+    if locations_overlap(f.location, owner.location)
+        && owner.match_info.value.contains(f.match_info.value)
+        && s.rule_specificity(owner.rule_id) > f_spec
+    {
+        return true
+    }
+    for set in owner.component_sets {
+        for comp in set.components {
+            if f.rule_id != comp.rule_id
+                && locations_overlap(f.location, comp.location)
+                && comp.match_info.value.contains(f.match_info.value)
+                && s.rule_specificity(comp.rule_id) > f_spec
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_suppressed_by_higher_specificity(
+    s: Scanner,
+    f: bl_types.Finding,
+    findings: Vec<bl_types.Finding>,
+    index: FindingIndex,
+) -> bool {
+    if findings.is_empty() {
+        return false
+    }
+    let f_spec: i64 = s.rule_specificity(f.rule_id)
+    let end_line: u64 = if f.location.end_line > f.location.start_line {
+        f.location.end_line
+    } else {
+        f.location.start_line
+    }
+    if !index.by_line.is_empty() {
+        for line in f.location.start_line..=end_line {
+            if index.by_line.get_view(line) is .Some(cands) {
+                for idx in cands.view_of() {
+                    if is_suppressed_by_owner(s, f, f_spec, findings[idx]) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    if !index.by_block.is_empty() {
+        let b_lo: u64 = f.location.start_line / FINDING_LINE_BLOCK_SIZE
+        let b_hi: u64 = end_line / FINDING_LINE_BLOCK_SIZE
+        for b in b_lo..=b_hi {
+            if index.by_block.get_view(b) is .Some(cands) {
+                for idx in cands.view_of() {
+                    if is_suppressed_by_owner(s, f, f_spec, findings[idx]) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Component sets Cartesian product (matches Go scan/components.go)
+// ---------------------------------------------------------------------------
+
+priv fn clone_component_finding(c: bl_types.ComponentFinding) -> bl_types.ComponentFinding {
+    bl_types.ComponentFinding {
+        rule_id: c.rule_id.clone(),
+        rule_hash: c.rule_hash.clone(),
+        optional: c.optional,
+        match_info: bl_types.Match {
+            full: c.match_info.full.clone(),
+            value: c.match_info.value.clone(),
+            entropy_str: c.match_info.entropy_str.clone(),
+            fingerprint: c.match_info.fingerprint.clone(),
+            captures: c.match_info.captures.clone(),
+            context: c.match_info.context.clone(),
+            line: c.match_info.line.clone(),
+            line_column_offset: c.match_info.line_column_offset,
+            value_offset: c.match_info.value_offset,
+        },
+        location: bl_types.Location {
+            path: c.location.path.clone(),
+            start_line: c.location.start_line,
+            end_line: c.location.end_line,
+            start_column: c.location.start_column,
+            end_column: c.location.end_column,
+        },
+        encodings: c.encodings.clone(),
+        decode_depth: c.decode_depth,
+    }
+}
+
+priv fn build_component_sets(
+    component_findings: Vec<bl_types.ComponentFinding>,
+    max_sets_in: u64,
+) -> (Vec<bl_types.ComponentSet>, bool) {
+    let max_sets: u64 = if max_sets_in < bl_types.MAX_COMPONENT_SETS {
+        max_sets_in
+    } else {
+        bl_types.MAX_COMPONENT_SETS
+    }
+    if component_findings.is_empty() {
+        return (Vec.new(), false)
+    }
+
+    // Group by rule_id preserving first-occurrence order.
+    let group_idx_by_rule: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<bl_types.ComponentFinding>> = Vec.new()
+    for cf in component_findings {
+        match group_idx_by_rule.lookup(cf.rule_id) {
+            .Some(gi) => {
+                groups[gi].push(clone_component_finding(cf))
+            },
+            .None => {
+                let gi: u64 = groups.len()
+                group_idx_by_rule.insert(cf.rule_id.clone(), gi)
+                let g: Vec<bl_types.ComponentFinding> = Vec.new()
+                g.push(clone_component_finding(cf))
+                groups.push(move g)
+            },
+        }
+    }
+
+    let n_groups: u64 = groups.len()
+    let total: u64 = 1u64
+    let truncated: bool = for gi in 0u64..n_groups {
+        let glen: u64 = groups[gi].len()
+        if max_sets == 0u64 || glen == 0u64 || total > max_sets / glen {
+            break true
+        }
+        total = total * glen
+    } else { false }
+    if max_sets == 0u64 {
+        return (Vec.new(), true)
+    }
+
+    // Mixed-radix Cartesian product enumeration capped at `max_sets`.
+    let indexes: Vec<u64> = Vec.with_capacity(n_groups)
+    for _gi in 0u64..n_groups {
+        indexes.push(0u64)
+    }
+    let sets: Vec<bl_types.ComponentSet> = Vec.new()
+    while sets.len() < max_sets {
+        let row: Vec<bl_types.ComponentFinding> = Vec.with_capacity(n_groups)
+        for gi in 0u64..n_groups {
+            row.push(clone_component_finding(groups[gi][indexes[gi]]))
+        }
+        sets.push(bl_types.ComponentSet { components: move row })
+
+        let advanced: bool = false
+        let pos: u64 = n_groups
+        while pos > 0u64 {
+            pos = pos - 1u64
+            indexes[pos] = indexes[pos] + 1u64
+            if indexes[pos] < groups[pos].len() {
+                advanced = true
+                break
+            }
+            indexes[pos] = 0u64
+        }
+        if !advanced {
+            break
+        }
+    }
+    (move sets, truncated)
+}
+
+// ---------------------------------------------------------------------------
+// Two-stage regex matching & capture extraction
+// ---------------------------------------------------------------------------
+
+priv fn build_raw_hit_from_captures(
+    cap: regex.Captures,
+    cap_names: [str],
+    value_group: u64,
+    offset: u64,
+    current_raw: [u8],
+) -> Option<RawHit> {
+    let .Some(sp0) = cap.get(0u64) else { return Option.None }
+    let full_lo: u64 = sp0.lo + offset
+    let full_hi: u64 = sp0.hi + offset
+
+    let val_lo: u64 = 0u64
+    let val_hi: u64 = 0u64
+    let has_val: bool = false
+    if value_group > 0u64 {
+        // Explicit valueGroup: absent capture group means empty value (no fallback to full).
+        has_val = true
+        if cap.get(value_group) is .Some(vsp) {
+            val_lo = vsp.lo + offset
+            val_hi = vsp.hi + offset
+        }
+    } else {
+        let ng: u64 = cap.len()
+        for g in 1u64..ng {
+            if cap.get(g) is .Some(gsp) && gsp.hi > gsp.lo {
+                val_lo = gsp.lo + offset
+                val_hi = gsp.hi + offset
+                has_val = true
+                break
+            }
+        }
+    }
+
+    let captures: Map<str, str> = Map.new()
+    for gi in 0u64..cap_names.len {
+        let name = cap_names[gi]
+        if !name.is_empty() {
+            if cap.get(gi + 1u64) is .Some(gsp) && gsp.hi > gsp.lo {
+                let glo: u64 = gsp.lo + offset
+                let ghi: u64 = gsp.hi + offset
+                captures.insert(name.clone(), std.text.from_utf8_lossy(current_raw[glo..ghi]))
+            }
+        }
+    }
+
+    Option.Some(RawHit {
+        full_lo,
+        full_hi,
+        val_lo,
+        val_hi,
+        has_val,
+        captures: move captures,
+    })
+}
+
+priv fn collect_rule_hits_from_matcher(
+    m: regex.Matcher,
+    value_group: u64,
+    current_raw: [u8],
+    win_start: u64,
+    win_end: u64,
+    mut regex_scratch: regex.Scratch,
+    mut span_buf: buf<regex.Span>,
+) -> (Vec<RawHit>, bool) {
+    let seg: [u8] = current_raw[win_start..win_end]
+    span_buf.clear()
+    m.find_all_bytes_into_scratch(seg, mut regex_scratch, mut span_buf)
+    let n_spans: u64 = span_buf.len()
+    if n_spans == 0u64 {
+        return (Vec.new(), false)
+    }
+
+    let check_left: bool = win_start > 0u64
+    let check_right: bool = win_end < current_raw.len
+    if check_left || check_right {
+        for i in 0u64..n_spans {
+            let sp: regex.Span = span_buf.get(i)
+            if (check_left && sp.lo == 0u64) || (check_right && sp.hi == seg.len) {
+                return (Vec.new(), true)
+            }
+        }
+    }
+
+    let cap_names: [str] = m.capture_names()
+    if cap_names.len == 0u64 && value_group == 0u64 {
+        // No capture groups at all: build hits straight from DFA/Teddy spans!
+        let hits: Vec<RawHit> = Vec.with_capacity(n_spans)
+        for i in 0u64..n_spans {
+            let sp: regex.Span = span_buf.get(i)
+            hits.push(RawHit {
+                full_lo: sp.lo + win_start,
+                full_hi: sp.hi + win_start,
+                val_lo: 0u64,
+                val_hi: 0u64,
+                has_val: false,
+                captures: Map.new(),
+            })
+        }
+        return (move hits, false)
+    }
+
+    // For large haystacks with sparse matches, extract captures on tight padded windows around
+    // each span and verify exact full-span agreement, falling back to full-seg PikeVM if needed.
+    let seg_len: u64 = seg.len
+    if seg_len > 2048u64 && n_spans * 64u64 < seg_len {
+        let hits: Vec<RawHit> = Vec.with_capacity(n_spans)
+        let all_exact: bool = for i in 0u64..n_spans {
+            let sp: regex.Span = span_buf.get(i)
+            let sub_lo: u64 = if sp.lo >= 4u64 { sp.lo - 4u64 } else { 0u64 }
+            let steps: u64 = 0u64
+            while sub_lo > 0u64 && steps < 3u64 && (seg[sub_lo] & 0xC0u8) == 0x80u8 {
+                sub_lo = sub_lo - 1u64
+                steps = steps + 1u64
+            }
+            let sub_hi: u64 = if sp.hi + 4u64 <= seg_len { sp.hi + 4u64 } else { seg_len }
+            steps = 0u64
+            while sub_hi < seg_len && steps < 3u64 && (seg[sub_hi] & 0xC0u8) == 0x80u8 {
+                sub_hi = sub_hi + 1u64
+                steps = steps + 1u64
+            }
+            let win_caps: buf<regex.Captures> = regex.pike_captures_all_bytes(m, seg[sub_lo..sub_hi])
+            let matched_one: bool = for ci in 0u64..win_caps.len() {
+                let cap = win_caps.get(ci)
+                if cap.get(0u64) is .Some(c0) && c0.lo + sub_lo == sp.lo && c0.hi + sub_lo == sp.hi {
+                    if build_raw_hit_from_captures(cap, cap_names, value_group, win_start + sub_lo, current_raw) is .Some(hit) {
+                        hits.push(move hit)
+                        break true
+                    }
+                }
+            } else { false }
+            if !matched_one {
+                break false
+            }
+        } else { true }
+        if all_exact {
+            return (move hits, false)
+        }
+    }
+
+    // Full-segment PikeVM capture extraction (exact UTF-8 stepping).
+    let caps_buf: buf<regex.Captures> = regex.pike_captures_all_bytes(m, seg)
+    let hits: Vec<RawHit> = Vec.with_capacity(caps_buf.len())
+    for ci in 0u64..caps_buf.len() {
+        let cap = caps_buf.get(ci)
+        if build_raw_hit_from_captures(cap, cap_names, value_group, win_start, current_raw) is .Some(hit) {
+            hits.push(move hit)
+        }
+    }
+    (move hits, false)
+}
+
+priv fn run_rule_regex_fields(
+    local_matchers: Vec<Option<std.sync.Shared<Option<regex.Matcher>>>>,
+    rule_idx: u64,
+    value_group: u64,
+    current_raw: [u8],
+    win_start: u64,
+    win_end: u64,
+    mut regex_scratch: regex.Scratch,
+    mut span_buf: buf<regex.Span>,
+) -> (Vec<RawHit>, bool) {
+    let sl: [Option<std.sync.Shared<Option<regex.Matcher>>>] = local_matchers.view_linear()
+    match sl[rule_idx] {
+        .Some(sh) => {
+            sh.with { m_opt =>
+                match m_opt {
+                    .Some(m) => collect_rule_hits_from_matcher(
+                        m,
+                        value_group,
+                        current_raw,
+                        win_start,
+                        win_end,
+                        mut regex_scratch,
+                        mut span_buf,
+                    ),
+                    .None => (Vec.new(), false),
+                }
+            }
+        },
+        .None => (Vec.new(), false),
+    }
+}
+
+priv fn run_rule_regex_window(
+    s: Scanner,
+    rule_idx: u64,
+    current_raw: [u8],
+    win_start: u64,
+    win_end: u64,
+    mut ws: WorkerScratch,
+) -> (Vec<RawHit>, bool) {
+    ensure_rule_matcher(s, rule_idx, mut ws)
+    let value_group: u64 = s.rules[rule_idx].value_group
+    run_rule_regex_fields(
+        ws.local_matchers,
+        rule_idx,
+        value_group,
+        current_raw,
+        win_start,
+        win_end,
+        mut ws.regex_scratch,
+        mut ws.span_buf,
+    )
+}
+
+priv fn find_rule_hits_in_spans(
+    s: Scanner,
+    rule_idx: u64,
+    current_raw: [u8],
+    decode_depth: u64,
+    decode_history: Vec<Vec<bl_codec.EncodedSegment>>,
+    in_component: bool,
+    use_local_windows: bool,
+    mut ws: WorkerScratch,
+) -> Vec<RawHit> {
+    let rule = s.rules[rule_idx]
+    let skip_unchanged: bool = decode_depth > 0u64 && rule.components.is_empty() && !in_component
+    let n_spans: u64 = if use_local_windows {
+        ws.local_windows.spans.len()
+    } else {
+        ws.windows[rule_idx].spans.len()
+    }
+    let hits: Vec<RawHit> = Vec.new()
+    for si in 0u64..n_spans {
+        let sp: ByteSpan = if use_local_windows {
+            ws.local_windows.spans[si]
+        } else {
+            ws.windows[rule_idx].spans[si]
+        }
+        if skip_unchanged {
+            let cur_segs: [bl_codec.EncodedSegment] = decode_history[decode_depth - 1u64].view_of()
+            if !bl_codec.has_decoded_overlap(cur_segs, sp.start, sp.end) {
+                continue
+            }
+        }
+        let seg: [u8] = current_raw[sp.start..sp.end]
+        if !has_requirements(rule.requirements, seg) {
+            continue
+        }
+        let res = run_rule_regex_window(s, rule_idx, current_raw, sp.start, sp.end, mut ws)
+        if res.1 {
+            // Match touched synthetic window boundary: fall back to full chunk for 100% soundness.
+            return run_rule_regex_window(s, rule_idx, current_raw, 0u64, current_raw.len, mut ws).0
+        }
+        for h in move res.0 {
+            hits.push(move h)
+        }
+    }
+    hits
+}
+
+priv fn find_rule_hits(
+    s: Scanner,
+    rule_idx: u64,
+    current_raw: [u8],
+    decode_depth: u64,
+    decode_history: Vec<Vec<bl_codec.EncodedSegment>>,
+    in_component: bool,
+    mut ws: WorkerScratch,
+) -> Vec<RawHit> {
+    let rule = s.rules[rule_idx]
+    let use_rule_windows: bool = !in_component && !ws.windows[rule_idx].spans.is_empty()
+    if use_rule_windows {
+        return find_rule_hits_in_spans(s, rule_idx, current_raw, decode_depth, decode_history, in_component, false, mut ws)
+    }
+    if !has_requirements(rule.requirements, current_raw) {
+        return Vec.new()
+    }
+    if rule.literal_guard is .Some {
+        ensure_rule_guard(s, rule_idx, mut ws)
+        let lg_res = eval_literal_guard_fields(ws.local_guards, mut ws.local_windows, rule_idx, current_raw)
+        if !lg_res.1 {
+            if lg_res.0 {
+                rule_windows_reset(mut ws.local_windows)
+            }
+            return Vec.new()
+        }
+        if lg_res.0 {
+            let out: Vec<RawHit> = find_rule_hits_in_spans(
+                s,
+                rule_idx,
+                current_raw,
+                decode_depth,
+                decode_history,
+                in_component,
+                true,
+                mut ws,
+            )
+            rule_windows_reset(mut ws.local_windows)
+            return out
+        }
+    }
+    run_rule_regex_window(s, rule_idx, current_raw, 0u64, current_raw.len, mut ws).0
+}
+
+priv fn rule_path_matches(rule: CompiledRule, path: str, mut regex_scratch: regex.Scratch) -> bool {
+    if path.is_empty() || !path_suffix_possible(path, rule.path_suffixes.view_of()) {
+        return false
+    }
+    match rule.path_matcher {
+        .Some(pm) => pm.is_match_bytes_at_scratch(path, 0u64, mut regex_scratch),
+        .None => false,
+    }
+}
+
+priv fn component_overlaps_decoded(
+    local_matchers: Vec<Option<std.sync.Shared<Option<regex.Matcher>>>>,
+    comp_idx: u64,
+    current_raw: [u8],
+    cur_segs: [bl_codec.EncodedSegment],
+    mut regex_scratch: regex.Scratch,
+    mut span_buf: buf<regex.Span>,
+) -> bool {
+    let sl: [Option<std.sync.Shared<Option<regex.Matcher>>>] = local_matchers.view_linear()
+    match sl[comp_idx] {
+        .Some(sh) => {
+            sh.with { m_opt =>
+                match m_opt {
+                    .Some(m) => {
+                        span_buf.clear()
+                        m.find_all_bytes_into_scratch(current_raw, mut regex_scratch, mut span_buf)
+                        for si in 0u64..span_buf.len() {
+                            let sp: regex.Span = span_buf.get(si)
+                            if bl_codec.has_decoded_overlap(cur_segs, sp.lo, sp.hi) {
+                                break true
+                            }
+                        } else { false }
+                    },
+                    .None => false,
+                }
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn has_decoded_component(
+    s: Scanner,
+    rule_idx: u64,
+    path: str,
+    current_raw: [u8],
+    cur_segs: [bl_codec.EncodedSegment],
+    mut ws: WorkerScratch,
+) -> bool {
+    for comp in s.rules[rule_idx].components {
+        let comp_idx: u64 = comp.rule_index
+        let comp_rule = s.rules[comp_idx]
+        if !comp_rule.has_regex {
+            continue
+        }
+        if comp_rule.path_matcher is .Some && !rule_path_matches(comp_rule, path, mut ws.regex_scratch) {
+            continue
+        }
+        ensure_rule_matcher(s, comp_idx, mut ws)
+        if component_overlaps_decoded(
+            ws.local_matchers,
+            comp_idx,
+            current_raw,
+            cur_segs,
+            mut ws.regex_scratch,
+            mut ws.span_buf,
+        ) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Core rule detection & component assembly
+// ---------------------------------------------------------------------------
+
+priv fn is_url_path_unreserved(b: u8) -> bool {
+    // Matches Go url.PathEscape (shouldEscape with encodePathSegment):
+    // alphanum or - _ . ~ ! $ & ' ( ) * + , ; = : @
+    if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+        return true
+    }
+    b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        || b == 33u8 || b == 36u8 || b == 38u8 || b == 39u8
+        || b == 40u8 || b == 41u8 || b == 42u8 || b == 43u8
+        || b == 44u8 || b == 59u8 || b == 61u8 || b == 58u8 || b == 64u8
+}
+
+priv fn upper_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn url_path_escape(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len + 8u64)
+    for i in 0u64..raw.len {
+        let b = raw[i]
+        if is_url_path_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(upper_hex_nibble((b >> 4u8) & 15u8))
+            out.push_byte(upper_hex_nibble(b & 15u8))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn clean_scm_link_path(s: str) -> str {
+    let raw: [u8] = s
+    let needs = false
+    for i in 0u64..raw.len {
+        if raw[i] == 32u8 || raw[i] == 37u8 {
+            needs = true
+            break
+        }
+    }
+    if !needs {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len + 8u64)
+    for i in 0u64..raw.len {
+        let b = raw[i]
+        if b == 32u8 {
+            out.push_str("%20")
+        } else if b == 37u8 {
+            out.push_str("%25")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn path_ext_lower(path: str) -> str {
+    let raw: [u8] = path
+    let i: u64 = raw.len
+    while i > 0u64 {
+        i = i - 1u64
+        let b = raw[i]
+        if b == 47u8 || b == 92u8 {
+            return ""
+        }
+        if b == 46u8 {
+            let ext: view str = path[i..raw.len]
+            return std.text.lower(ext)
+        }
+    }
+    ""
+}
+
+/// Computes the SCM deep-link URL matching Go `scan/utils.go:createScmLink`.
+pub fn create_scm_link(
+    platform: str,
+    remote_url: str,
+    resource: str,
+    commit_sha: str,
+    tag_ref: str,
+    loc: bl_types.Location,
+) -> str {
+    let p = std.text.lower(platform.trim())
+    if p != "github" && p != "gitlab" && p != "azuredevops" && p != "gitea" && p != "bitbucket" {
+        return ""
+    }
+    if resource == bl_types.RESOURCE_GIT_TAG_MESSAGE {
+        if !tag_ref.starts_with("refs/tags/") {
+            return ""
+        }
+        let tag_view: view str = tag_ref[10u64..tag_ref.len()]
+        if tag_view.is_empty() {
+            return ""
+        }
+        let esc = url_path_escape(tag_view.to_owned())
+        if p == "github" || p == "gitea" {
+            return "${remote_url}/releases/tag/${esc}"
+        }
+        if p == "gitlab" {
+            return "${remote_url}/-/tags/${esc}"
+        }
+        return ""
+    }
+    if commit_sha.is_empty() {
+        return ""
+    }
+    if resource == bl_types.RESOURCE_GIT_COMMIT_MESSAGE {
+        if p == "github" || p == "azuredevops" || p == "gitea" {
+            return "${remote_url}/commit/${commit_sha}"
+        }
+        if p == "gitlab" {
+            return "${remote_url}/-/commit/${commit_sha}"
+        }
+        if p == "bitbucket" {
+            return "${remote_url}/commits/${commit_sha}"
+        }
+        return ""
+    }
+    if loc.path.is_empty() {
+        return ""
+    }
+
+    let raw_path: [u8] = loc.path
+    let bang = std.bytes.find_byte(raw_path, 0u64, raw_path.len, 33u8)
+    let has_inner = bang < raw_path.len
+    let outer_path: str = if has_inner {
+        let v: view str = loc.path[0u64..bang]
+        v.to_owned()
+    } else {
+        loc.path.clone()
+    }
+    let clean_path = clean_scm_link_path(outer_path)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(remote_url.len() + commit_sha.len() + clean_path.len() + 64u64)
+
+    if p == "github" {
+        out.push_str(remote_url)
+        out.push_str("/blob/")
+        out.push_str(commit_sha)
+        out.push_byte(47u8)
+        out.push_str(clean_path)
+        if !has_inner {
+            let ext = path_ext_lower(clean_path)
+            if ext == ".ipynb" || ext == ".md" {
+                out.push_str("?plain=1")
+            }
+            if loc.start_line != 0u64 {
+                out.push_str("#L")
+                out.push_u64(loc.start_line)
+            }
+            if loc.end_line != loc.start_line {
+                out.push_str("-L")
+                out.push_u64(loc.end_line)
+            }
+        }
+    } else if p == "gitlab" {
+        out.push_str(remote_url)
+        out.push_str("/blob/")
+        out.push_str(commit_sha)
+        out.push_byte(47u8)
+        out.push_str(clean_path)
+        if !has_inner {
+            if loc.start_line != 0u64 {
+                out.push_str("#L")
+                out.push_u64(loc.start_line)
+            }
+            if loc.end_line != loc.start_line {
+                out.push_byte(45u8)
+                out.push_u64(loc.end_line)
+            }
+        }
+    } else if p == "azuredevops" {
+        out.push_str(remote_url)
+        out.push_str("/commit/")
+        out.push_str(commit_sha)
+        out.push_str("?path=/")
+        out.push_str(clean_path)
+        if !has_inner {
+            if loc.start_line != 0u64 {
+                out.push_str("&line=")
+                out.push_u64(loc.start_line)
+            }
+            if loc.end_line != loc.start_line {
+                out.push_str("&lineEnd=")
+                out.push_u64(loc.end_line)
+            }
+            out.push_str("&lineStartColumn=1&lineEndColumn=10000000&type=2&lineStyle=plain&_a=files")
+        }
+    } else if p == "gitea" {
+        out.push_str(remote_url)
+        out.push_str("/src/commit/")
+        out.push_str(commit_sha)
+        out.push_byte(47u8)
+        out.push_str(clean_path)
+        if !has_inner {
+            let ext = path_ext_lower(clean_path)
+            if ext == ".ipynb" || ext == ".md" {
+                out.push_str("?display=source")
+            }
+            if loc.start_line != 0u64 {
+                out.push_str("#L")
+                out.push_u64(loc.start_line)
+            }
+            if loc.end_line != loc.start_line {
+                out.push_str("-L")
+                out.push_u64(loc.end_line)
+            }
+        }
+    } else if p == "bitbucket" {
+        out.push_str(remote_url)
+        out.push_str("/src/")
+        out.push_str(commit_sha)
+        out.push_byte(47u8)
+        out.push_str(clean_path)
+        if !has_inner {
+            if loc.start_line != 0u64 {
+                out.push_str("#lines-")
+                out.push_u64(loc.start_line)
+            }
+            if loc.end_line != loc.start_line {
+                out.push_byte(58u8)
+                out.push_u64(loc.end_line)
+            }
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv fn build_finding_attributes(resource: str, symlink: str, extra_attrs: Map<str, str>) -> Map<str, str> {
+    let attrs: Map<str, str> = Map.new()
+    if !extra_attrs.is_empty() {
+        extra_attrs.for_each { k, v =>
+            if k != bl_types.ATTR_PATH {
+                attrs.insert(k.clone(), v.clone())
+            }
+        }
+    }
+    if !resource.is_empty() {
+        attrs.insert(bl_types.ATTR_RESOURCE.clone(), resource.clone())
+    }
+    if !symlink.is_empty() {
+        attrs.insert(bl_types.ATTR_FS_SYMLINK.clone(), symlink.clone())
+    }
+    attrs
+}
+
+priv fn build_filter_attributes(finding: bl_types.Finding) -> Map<str, str> {
+    let attrs: Map<str, str> = finding.attributes.clone()
+    let _ = attrs.remove(bl_types.ATTR_PATH)
+    if !finding.location.path.is_empty() {
+        attrs.insert(bl_types.ATTR_PATH.clone(), finding.location.path.clone())
+    }
+    attrs
+}
+
+priv fn filter_path_finding(
+    s: Scanner,
+    rule_idx: u64,
+    mut finding: bl_types.Finding,
+    mut ws: WorkerScratch,
+) -> bool {
+    let rule = s.rules[rule_idx]
+    if !s.has_global_filter && !rule.has_filter {
+        return false
+    }
+    let ctx: bl_expr.FilterContext = bl_expr.FilterContext {
+        secret: "",
+        match_full: finding.match_info.full.clone(),
+        line: "",
+        rule_id: finding.rule_id.clone(),
+        description: finding.description.clone(),
+        confidence: finding.confidence.clone(),
+        context: "",
+        captures: Map.new(),
+        entropy_str: "0",
+        fragment_raw: "",
+        match_start_idx: 0u64,
+        match_end_idx: 0u64,
+        match_line_start_idx: 0u64,
+        match_line_end_idx: 0u64,
+        path: finding.location.path.clone(),
+        attributes: build_filter_attributes(finding),
+    }
+    if s.has_global_filter {
+        let skip: bool = eval_expr_with_cache(s.global_filter, mut ctx, mut ws)
+        if ctx.confidence != finding.confidence {
+            finding.confidence = ctx.confidence.clone()
+        }
+        if skip {
+            return true
+        }
+    }
+    if rule.has_filter {
+        let skip: bool = eval_expr_with_cache(rule.filter, mut ctx, mut ws)
+        if ctx.confidence != finding.confidence {
+            finding.confidence = ctx.confidence.clone()
+        }
+        if skip {
+            return true
+        }
+    }
+    false
+}
+
+priv fn detect_with_rule(
+    s: Scanner,
+    rule_idx: u64,
+    orig_raw: [u8],
+    current_raw: [u8],
+    path: str,
+    frag_start_line: u64,
+    start_column_offset: u64,
+    first_fragment: bool,
+    symlink: str,
+    resource: str,
+    extra_attrs: Map<str, str>,
+    decode_depth: u64,
+    decode_history: Vec<Vec<bl_codec.EncodedSegment>>,
+    in_component: bool,
+    prior_findings_vec: Vec<bl_types.Finding>,
+    prior_index: FindingIndex,
+    mut has_line_offsets: bool,
+    mut current_raw_str_cache: Option<str>,
+    mut suppressed_secrets: Vec<str>,
+    mut ws: WorkerScratch,
+) -> Vec<RuleMatch> {
+    let rule = s.rules[rule_idx]
+    if rule.skip_report && !in_component {
+        return Vec.new()
+    }
+
+    // Path-only rule (no content regex).
+    if !rule.has_regex {
+        if decode_depth > 0u64 || !first_fragment || in_component {
+            return Vec.new()
+        }
+        if !rule_path_matches(rule, path, mut ws.regex_scratch) {
+            return Vec.new()
+        }
+        let full_msg: str = "file detected: $path"
+        let finding: bl_types.Finding = bl_types.Finding {
+            rule_id: rule.id.clone(),
+            rule_hash: rule.hash.clone(),
+            description: rule.description.clone(),
+            confidence: rule.confidence.clone(),
+            encodings: Vec.new(),
+            decode_depth: 0u64,
+            match_info: bl_types.Match {
+                full: move full_msg,
+                ..bl_types.Match.empty(),
+            },
+            attributes: build_finding_attributes(resource, symlink, extra_attrs),
+            location: bl_types.Location {
+                path: path.clone(),
+                start_line: 0u64,
+                end_line: 0u64,
+                start_column: 0u64,
+                end_column: 0u64,
+            },
+            component_sets: Vec.new(),
+            component_sets_truncated: false,
+            tags: rule.tags.clone(),
+        }
+        if filter_path_finding(s, rule_idx, mut finding, mut ws) {
+            return Vec.new()
+        }
+        let out: Vec<RuleMatch> = Vec.new()
+        out.push(RuleMatch { finding: move finding, orig_start: 0u64, orig_end: 0u64, decoded: false })
+        return out
+    }
+
+    // Combined path + content regex rule: verify path before running content regex.
+    if rule.path_matcher is .Some && !rule_path_matches(rule, path, mut ws.regex_scratch) {
+        return Vec.new()
+    }
+
+    if current_raw.len == 0u64 {
+        return Vec.new()
+    }
+
+    let hits: Vec<RawHit> = find_rule_hits(s, rule_idx, current_raw, decode_depth, decode_history, in_component, mut ws)
+    if hits.is_empty() {
+        return Vec.new()
+    }
+
+    let matches: Vec<RuleMatch> = Vec.new()
+    let keep_unchanged: bool = in_component
+    let unchanged_checked: bool = false
+    let prev_fragment_end_line: u64 = frag_start_line - 1u64
+    let needs_filter: bool = s.has_global_filter || rule.has_filter
+    let needs_raw_str: bool = s.global_filter_needs_raw || rule.filter_needs_raw
+
+    for hit in move hits {
+        let m_start: u64 = hit.full_lo
+        let m_end: u64 = hit.full_hi
+
+        // Trim leading and trailing '\n' from full match, matching Go scanner.go:1264-1269.
+        let lead_pos: u64 = m_start
+        while lead_pos < m_end && current_raw[lead_pos] == 10u8 {
+            lead_pos = lead_pos + 1u64
+        }
+        let trail_end: u64 = m_end
+        while trail_end > lead_pos && current_raw[trail_end - 1u64] == 10u8 {
+            trail_end = trail_end - 1u64
+        }
+        let secret_len: u64 = trail_end - lead_pos
+        let full_str: str = std.text.from_utf8_lossy(current_raw[lead_pos..trail_end])
+
+        let val_lo: u64 = if hit.has_val { hit.val_lo } else { lead_pos }
+        let val_hi: u64 = if hit.has_val { hit.val_hi } else { trail_end }
+        let val_str: str = if val_hi > val_lo {
+            std.text.from_utf8_lossy(current_raw[val_lo..val_hi])
+        } else {
+            ""
+        }
+
+        // Decode overlap check & coordinate remapping back to original bytes.
+        let orig_start: u64 = m_start
+        let orig_end: u64 = m_end
+        let encodings: Vec<str> = Vec.new()
+        let f_decode_depth: u64 = 0u64
+        let current_line: str = ""
+        let decoded: bool = false
+
+        if decode_depth > 0u64 {
+            let pass_idx: u64 = decode_depth - 1u64
+            let cur_segs: [bl_codec.EncodedSegment] = decode_history[pass_idx].view_of()
+            let overlap: Vec<u64> = bl_codec.segments_with_decoded_overlap(cur_segs, m_start, m_end)
+            if overlap.is_empty() {
+                if !keep_unchanged && !rule.components.is_empty() && !unchanged_checked {
+                    unchanged_checked = true
+                    keep_unchanged = has_decoded_component(s, rule_idx, path, current_raw, cur_segs, mut ws)
+                }
+                if !keep_unchanged {
+                    continue
+                }
+                // Unchanged on this pass: trim trailing newline & check earlier decode passes.
+                let eff_end: u64 = m_start + secret_len
+                let earlier = earlier_segments_decoding(decode_history, pass_idx, m_start, eff_end)
+                if !earlier.0.is_empty() {
+                    encodings = move earlier.0
+                    f_decode_depth = earlier.1
+                    let ls: u64 = rfind_newline_plus1(current_raw, m_start)
+                    let le: u64 = std.bytes.find_byte(current_raw, eff_end, current_raw.len, 10u8)
+                    if ls <= le {
+                        current_line = std.text.from_utf8_lossy(current_raw[ls..le])
+                    }
+                }
+                let rng: bl_codec.Range = bl_codec.original_range(decode_history, pass_idx, m_start, eff_end)
+                orig_start = rng.start
+                orig_end = rng.end
+            } else {
+                decoded = true
+                let rng: bl_codec.Range = bl_codec.original_range(decode_history, pass_idx, m_start, m_end)
+                orig_start = rng.start
+                orig_end = rng.end
+                let mask: u8 = bl_codec.combine_encodings(cur_segs, overlap.view_of())
+                encodings = bl_codec.decoding_names(mask)
+                f_decode_depth = cur_segs[overlap[0]].depth
+                current_line = bl_codec.current_line(cur_segs, overlap.view_of(), current_raw)
+            }
+        } else {
+            // Fixes gitleaks#1352: trimmed trailing '\n' must not advance end_line.
+            orig_end = m_start + secret_len
+        }
+
+        if !has_line_offsets {
+            build_line_offsets(orig_raw, mut ws.line_offsets)
+            has_line_offsets = true
+        }
+
+        let loc: MatchLoc = compute_match_location(ws.line_offsets.view_of(), orig_raw.len, orig_start, orig_end)
+        let start_col: u64 = if loc.start_line == 1u64 {
+            loc.start_column + start_column_offset
+        } else {
+            loc.start_column
+        }
+        let end_col: u64 = if loc.end_line == 1u64 {
+            loc.end_column + start_column_offset
+        } else {
+            loc.end_column
+        }
+
+        let line_str: str = std.text.from_utf8_lossy(orig_raw[loc.start_line_index..loc.end_line_index])
+
+        // Allow signature check runs against the original source line BEFORE Expr filters.
+        if !s.allow_signatures.is_empty() && contains_allow_signature(s.allow_signatures, line_str) {
+            continue
+        }
+
+        let line_col_offset: u64 = if loc.start_line == 1u64 { start_column_offset } else { 0u64 }
+        let value_offset: u64 = if s.redact_percent > 0u64
+            && decode_depth == 0u64
+            && val_hi > val_lo
+            && val_lo >= loc.start_line_index
+            && val_hi <= loc.end_line_index
+        {
+            val_lo - loc.start_line_index + 1u64
+        } else {
+            0u64
+        }
+
+        let finding: bl_types.Finding = bl_types.Finding {
+            rule_id: rule.id.clone(),
+            rule_hash: rule.hash.clone(),
+            description: rule.description.clone(),
+            confidence: rule.confidence.clone(),
+            encodings: move encodings,
+            decode_depth: f_decode_depth,
+            match_info: bl_types.Match {
+                full: move full_str,
+                value: move val_str,
+                entropy_str: "",
+                fingerprint: "",
+                captures: move hit.captures,
+                context: "",
+                line: move line_str,
+                line_column_offset: line_col_offset,
+                value_offset,
+            },
+            attributes: build_finding_attributes(resource, symlink, extra_attrs),
+            location: bl_types.Location {
+                path: path.clone(),
+                start_line: prev_fragment_end_line + loc.start_line,
+                end_line: prev_fragment_end_line + loc.end_line,
+                start_column: start_col,
+                end_column: end_col,
+            },
+            component_sets: Vec.new(),
+            component_sets_truncated: false,
+            tags: rule.tags.clone(),
+        }
+
+        if !extra_attrs.is_empty() {
+            let platform: str = finding.attributes.lookup(bl_types.ATTR_GIT_PLATFORM) ?? ""
+            let remote_url: str = finding.attributes.lookup(bl_types.ATTR_GIT_REMOTE_URL) ?? ""
+            if !platform.is_empty() && !remote_url.is_empty() {
+                let res_attr: str = finding.attributes.lookup(bl_types.ATTR_RESOURCE) ?? ""
+                let sha_attr: str = finding.attributes.lookup(bl_types.ATTR_GIT_SHA) ?? ""
+                let tag_ref: str = finding.attributes.lookup(bl_types.ATTR_GIT_TAG_REF) ?? ""
+                let link: str = create_scm_link(platform, remote_url, res_attr, sha_attr, tag_ref, finding.location)
+                if !link.is_empty() {
+                    finding.attributes.insert(bl_types.ATTR_URL.clone(), move link)
+                }
+            }
+        }
+
+        if !in_component && is_suppressed_by_higher_specificity(s, finding, prior_findings_vec, prior_index) {
+            continue
+        }
+
+        if s.match_context.mode != bl_config.WindowMode.None {
+            finding.match_info.context = bl_config.extract_match_context(
+                s.match_context,
+                orig_raw,
+                ws.line_offsets.view_of(),
+                orig_start,
+                orig_end,
+                loc.start_line,
+                loc.end_line,
+                start_col,
+                end_col,
+            )
+        }
+
+        if needs_filter {
+            let expr_line: str = if !current_line.is_empty() {
+                current_line.clone()
+            } else {
+                finding.match_info.line.clone()
+            }
+            let line_start_idx: u64 = match last_index_crlf(current_raw, m_start) {
+                .Some(nl) => nl + 1u64,
+                .None => 0u64,
+            }
+            let line_end_idx: u64 = match index_crlf(current_raw, m_end) {
+                .Some(nl) => nl,
+                .None => current_raw.len,
+            }
+            let frag_raw_str: str = if needs_raw_str {
+                let taken: Option<str> = move current_raw_str_cache
+                current_raw_str_cache = Option.None
+                match move taken {
+                    .Some(cached) => move cached,
+                    .None => std.text.from_utf8_lossy(current_raw),
+                }
+            } else {
+                ""
+            }
+            let ctx: bl_expr.FilterContext = bl_expr.FilterContext {
+                secret: finding.match_info.value.clone(),
+                match_full: finding.match_info.full.clone(),
+                line: move expr_line,
+                rule_id: finding.rule_id.clone(),
+                description: finding.description.clone(),
+                confidence: finding.confidence.clone(),
+                context: finding.match_info.context.clone(),
+                captures: finding.match_info.captures.clone(),
+                entropy_str: std.text.show(shannon_entropy_unicode(finding.match_info.value)),
+                fragment_raw: move frag_raw_str,
+                match_start_idx: m_start,
+                match_end_idx: m_end,
+                match_line_start_idx: line_start_idx,
+                match_line_end_idx: line_end_idx,
+                path: path.clone(),
+                attributes: build_filter_attributes(finding),
+            }
+
+            let filtered_out: bool = false
+            if s.has_global_filter {
+                let skip: bool = eval_expr_with_cache(s.global_filter, mut ctx, mut ws)
+                if ctx.confidence != finding.confidence {
+                    finding.confidence = ctx.confidence.clone()
+                }
+                if skip {
+                    filtered_out = true
+                }
+            }
+            if !filtered_out && rule.has_filter {
+                let skip: bool = eval_expr_with_cache(rule.filter, mut ctx, mut ws)
+                if ctx.confidence != finding.confidence {
+                    finding.confidence = ctx.confidence.clone()
+                }
+                if skip {
+                    filtered_out = true
+                }
+            }
+            if needs_raw_str {
+                current_raw_str_cache = Option.Some(move ctx.fragment_raw)
+            }
+            if filtered_out {
+                continue
+            }
+        }
+
+        if !finding.match_info.value.is_empty() {
+            finding.match_info.entropy_str =
+                bl_types.format_entropy_3g(bl_types.shannon_entropy_bytes(finding.match_info.value))
+        }
+
+        matches.push(RuleMatch { finding: move finding, orig_start, orig_end, decoded, val_lo, val_hi })
+    }
+
+    if in_component || rule.components.is_empty() || matches.is_empty() {
+        return matches
+    }
+
+    process_components(
+        s,
+        rule_idx,
+        orig_raw,
+        current_raw,
+        path,
+        frag_start_line,
+        start_column_offset,
+        first_fragment,
+        symlink,
+        resource,
+        extra_attrs,
+        decode_depth,
+        decode_history,
+        move matches,
+        mut has_line_offsets,
+        mut current_raw_str_cache,
+        mut suppressed_secrets,
+        mut ws,
+    )
+}
+
+priv fn process_components(
+    s: Scanner,
+    rule_idx: u64,
+    orig_raw: [u8],
+    current_raw: [u8],
+    path: str,
+    frag_start_line: u64,
+    start_column_offset: u64,
+    first_fragment: bool,
+    symlink: str,
+    resource: str,
+    extra_attrs: Map<str, str>,
+    decode_depth: u64,
+    decode_history: Vec<Vec<bl_codec.EncodedSegment>>,
+    move primary_matches: Vec<RuleMatch>,
+    mut has_line_offsets: bool,
+    mut current_raw_str_cache: Option<str>,
+    mut suppressed_secrets: Vec<str>,
+    mut ws: WorkerScratch,
+) -> Vec<RuleMatch> {
+    let rule = s.rules[rule_idx]
+    let n_comps: u64 = rule.components.len()
+    let empty_vec: Vec<bl_types.Finding> = Vec.new()
+    let empty_idx: FindingIndex = FindingIndex.new()
+
+    let all_comp_matches: Vec<Vec<RuleMatch>> = Vec.with_capacity(n_comps)
+    for ci in 0u64..n_comps {
+        let comp_rule_idx: u64 = rule.components[ci].rule_index
+        let found: Vec<RuleMatch> = detect_with_rule(
+            s,
+            comp_rule_idx,
+            orig_raw,
+            current_raw,
+            path,
+            frag_start_line,
+            start_column_offset,
+            first_fragment,
+            symlink,
+            resource,
+            extra_attrs,
+            decode_depth,
+            decode_history,
+            true,
+            empty_vec,
+            empty_idx,
+            mut has_line_offsets,
+            mut current_raw_str_cache,
+            mut suppressed_secrets,
+            mut ws,
+        )
+        all_comp_matches.push(move found)
+    }
+
+    let final_matches: Vec<RuleMatch> = Vec.new()
+    for pm in move primary_matches {
+        let comp_findings: Vec<bl_types.ComponentFinding> = Vec.new()
+        let has_new: bool = decode_depth == 0u64 || pm.decoded
+        let missing_required: bool = false
+        let ignored_required: bool = false
+
+        for ci in 0u64..n_comps {
+            let comp = rule.components[ci]
+            let before: u64 = comp_findings.len()
+            let ignored_match: bool = false
+            for cm in all_comp_matches[ci] {
+                if bl_config.within_proximity(
+                    comp.window,
+                    orig_raw.len,
+                    pm.orig_start,
+                    pm.orig_end,
+                    pm.finding.location.start_line,
+                    pm.finding.location.end_line,
+                    pm.finding.location.start_column,
+                    pm.finding.location.end_column,
+                    cm.orig_start,
+                    cm.finding.location.start_line,
+                    cm.finding.location.start_column,
+                ) {
+                    let fp: str = bl_types.fingerprint_value(cm.finding.match_info.value, s.hmac_key)
+                    if !fp.is_empty() && s.ignored_fingerprints.contains(fp) {
+                        ignored_match = true
+                        if s.redact_percent > 0u64 {
+                            let vals = collect_credential_values(cm.finding)
+                            for v in move vals {
+                                suppressed_secrets.push(move v)
+                            }
+                        }
+                        continue
+                    }
+                    if cm.decoded {
+                        has_new = true
+                    }
+                    let m_copy: bl_types.Match = bl_types.Match {
+                        full: cm.finding.match_info.full.clone(),
+                        value: cm.finding.match_info.value.clone(),
+                        entropy_str: cm.finding.match_info.entropy_str.clone(),
+                        fingerprint: if cm.finding.match_info.value.is_empty() { "" } else { move fp },
+                        captures: cm.finding.match_info.captures.clone(),
+                        context: cm.finding.match_info.context.clone(),
+                        line: cm.finding.match_info.line.clone(),
+                        line_column_offset: cm.finding.match_info.line_column_offset,
+                        value_offset: cm.finding.match_info.value_offset,
+                    }
+                    comp_findings.push(bl_types.ComponentFinding {
+                        rule_id: cm.finding.rule_id.clone(),
+                        rule_hash: cm.finding.rule_hash.clone(),
+                        optional: comp.optional,
+                        match_info: move m_copy,
+                        location: bl_types.Location {
+                            path: cm.finding.location.path.clone(),
+                            start_line: cm.finding.location.start_line,
+                            end_line: cm.finding.location.end_line,
+                            start_column: cm.finding.location.start_column,
+                            end_column: cm.finding.location.end_column,
+                        },
+                        encodings: cm.finding.encodings.clone(),
+                        decode_depth: cm.finding.decode_depth,
+                    })
+                }
+            }
+
+            if !comp.optional && comp_findings.len() == before {
+                if ignored_match {
+                    ignored_required = true
+                } else {
+                    missing_required = true
+                    break
+                }
+                if s.redact_percent == 0u64 {
+                    break
+                }
+            }
+        }
+
+        if missing_required || ignored_required {
+            if s.redact_percent > 0u64 && ignored_required && !missing_required {
+                let pvals = collect_credential_values(pm.finding)
+                for v in move pvals {
+                    suppressed_secrets.push(move v)
+                }
+                for cf in comp_findings {
+                    if !cf.match_info.value.is_empty() {
+                        suppressed_secrets.push(cf.match_info.value.clone())
+                    }
+                    cf.match_info.captures.for_each { _k, v =>
+                        if !v.is_empty() {
+                            suppressed_secrets.push(v.clone())
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if !has_new {
+            continue
+        }
+
+        let built = build_component_sets(comp_findings, bl_types.MAX_COMPONENT_SETS)
+        pm.finding.component_sets = move built.0
+        pm.finding.component_sets_truncated = built.1
+        final_matches.push(move pm)
+    }
+
+    final_matches
+}
+
+// ---------------------------------------------------------------------------
+// Single decode pass driver & post-fragment filtering
+// ---------------------------------------------------------------------------
+
+priv fn scan_pass(
+    s: Scanner,
+    orig_raw: [u8],
+    current_raw: [u8],
+    path: str,
+    frag_start_line: u64,
+    start_column_offset: u64,
+    first_fragment: bool,
+    symlink: str,
+    resource: str,
+    extra_attrs: Map<str, str>,
+    decode_depth: u64,
+    decode_history: Vec<Vec<bl_codec.EncodedSegment>>,
+    mut findings: Vec<bl_types.Finding>,
+    mut prior_index: FindingIndex,
+    mut suppressed_secrets: Vec<str>,
+    mut has_line_offsets: bool,
+    mut ws: WorkerScratch,
+) {
+    let any_marked: bool = false
+    if current_raw.len > 0u64 {
+        s.aho.visit(current_raw) { pat_id, start, end =>
+            for rule_idx in s.keyword_rule_indexes[pat_id] {
+                let rule = s.rules[rule_idx]
+                if !rule.has_search_anchors {
+                    if rule.context_guard is .Some {
+                        if eval_context_guard_add_windows(s, rule_idx, false, pat_id, current_raw, start, end, mut ws) {
+                            let w_idx: u64 = rule_idx >> 6u64
+                            let bit: u64 = 1u64 << (rule_idx & 63u64)
+                            if (ws.marked_bits[w_idx] & bit) == 0u64 {
+                                ws.marked_bits[w_idx] = ws.marked_bits[w_idx] | bit
+                                any_marked = true
+                            }
+                        }
+                        continue
+                    }
+                    if rule.assignment_guard is .Some(ag) {
+                        if assignment_guard_possible(ag, current_raw, end) {
+                            let w_idx: u64 = rule_idx >> 6u64
+                            let bit: u64 = 1u64 << (rule_idx & 63u64)
+                            if (ws.marked_bits[w_idx] & bit) == 0u64 {
+                                ws.marked_bits[w_idx] = ws.marked_bits[w_idx] | bit
+                                any_marked = true
+                            }
+                            if rule.span_plan is .Some(plan) {
+                                add_rule_window_fields(mut ws.windows, mut ws.used_windows, rule_idx, current_raw, start, end, plan)
+                            }
+                        }
+                        continue
+                    }
+                    let w_idx: u64 = rule_idx >> 6u64
+                    let bit: u64 = 1u64 << (rule_idx & 63u64)
+                    if (ws.marked_bits[w_idx] & bit) == 0u64 {
+                        ws.marked_bits[w_idx] = ws.marked_bits[w_idx] | bit
+                        any_marked = true
+                    }
+                    if rule.span_plan is .Some(plan) {
+                        add_rule_window_fields(mut ws.windows, mut ws.used_windows, rule_idx, current_raw, start, end, plan)
+                    }
+                } else {
+                    let ok: bool = if rule.assignment_guard is .Some(ag) {
+                        assignment_guard_possible(ag, current_raw, end)
+                    } else if rule.context_guard is .Some {
+                        eval_context_guard_possible(s, rule_idx, pat_id, current_raw, start, end, mut ws)
+                    } else {
+                        true
+                    }
+                    if ok {
+                        let w_idx: u64 = rule_idx >> 6u64
+                        let bit: u64 = 1u64 << (rule_idx & 63u64)
+                        if (ws.marked_bits[w_idx] & bit) == 0u64 {
+                            ws.marked_bits[w_idx] = ws.marked_bits[w_idx] | bit
+                            any_marked = true
+                        }
+                    }
+                }
+            }
+            for rule_idx in s.anchor_rule_indexes[pat_id] {
+                let rule = s.rules[rule_idx]
+                if rule.anchor_guard is .Some {
+                    let _ = eval_context_guard_add_windows(s, rule_idx, true, pat_id, current_raw, start, end, mut ws)
+                } else if rule.span_plan is .Some(plan) {
+                    add_rule_window_fields(mut ws.windows, mut ws.used_windows, rule_idx, current_raw, start, end, plan)
+                }
+            }
+            true
+        }
+    }
+
+    for rule_idx in s.no_keyword_rules {
+        let r = s.rules[rule_idx]
+        if !r.has_regex {
+            if decode_depth > 0u64 || !first_fragment || !rule_path_matches(r, path, mut ws.regex_scratch) {
+                continue
+            }
+        }
+        let w_idx: u64 = rule_idx >> 6u64
+        let bit: u64 = 1u64 << (rule_idx & 63u64)
+        ws.marked_bits[w_idx] = ws.marked_bits[w_idx] | bit
+        any_marked = true
+    }
+
+    if !any_marked {
+        reset_used_windows(mut ws)
+        return
+    }
+
+    let pass_findings_start: u64 = findings.len()
+    let current_raw_str_cache: Option<str> = Option.None
+    let n_words: u64 = ws.marked_bits.len()
+    for w_idx in 0u64..n_words {
+        let w: u64 = ws.marked_bits[w_idx]
+        if w == 0u64 {
+            continue
+        }
+        ws.marked_bits[w_idx] = 0u64
+        let base: u64 = w_idx << 6u64
+        while w != 0u64 {
+            let tz: u64 = std.u64.trailing_zeros(w)
+            w = w & (w - 1u64)
+            let rule_idx: u64 = base + tz
+            let rule = s.rules[rule_idx]
+            if !rule.has_regex && (decode_depth > 0u64 || !first_fragment) {
+                continue
+            }
+            if rule.has_search_anchors && ws.windows[rule_idx].spans.is_empty() {
+                continue
+            }
+
+            let rule_matches: Vec<RuleMatch> = detect_with_rule(
+                s,
+                rule_idx,
+                orig_raw,
+                current_raw,
+                path,
+                frag_start_line,
+                start_column_offset,
+                first_fragment,
+                symlink,
+                resource,
+                extra_attrs,
+                decode_depth,
+                decode_history,
+                false,
+                findings,
+                prior_index,
+                mut has_line_offsets,
+                mut current_raw_str_cache,
+                mut suppressed_secrets,
+                mut ws,
+            )
+
+            for rm in move rule_matches {
+                let f: bl_types.Finding = move rm.finding
+                if !bl_types.confidence_meets(f.confidence, s.min_confidence) {
+                    if s.redact_percent > 0u64 {
+                        let vals = collect_credential_values(f)
+                        for v in move vals {
+                            suppressed_secrets.push(move v)
+                        }
+                    }
+                    continue
+                }
+                let fp: str = bl_types.fingerprint_value(f.match_info.value, s.hmac_key)
+                if !fp.is_empty() && s.ignored_fingerprints.contains(fp) {
+                    if s.redact_percent > 0u64 {
+                        let vals = collect_credential_values(f)
+                        for v in move vals {
+                            suppressed_secrets.push(move v)
+                        }
+                    }
+                    continue
+                }
+                if !f.match_info.value.is_empty() {
+                    f.match_info.fingerprint = move fp
+                }
+                if decode_depth > 0u64 && !rule.components.is_empty() {
+                    if prior_index.find_same_primary(findings, f, pass_findings_start) is .Some(idx) {
+                        findings[idx].component_sets = move f.component_sets
+                        findings[idx].component_sets_truncated = f.component_sets_truncated
+                        prior_index.add(idx, findings[idx])
+                        continue
+                    }
+                }
+                let new_idx: u64 = findings.len()
+                findings.push(move f)
+                prior_index.add(new_idx, findings[new_idx])
+            }
+        }
+    }
+    reset_used_windows(mut ws)
+}
+
+priv fn finding_component_key(
+    rule_id: str,
+    loc: bl_types.Location,
+    val: str,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rule_id.len() + val.len() + 32u64)
+    b.push_str(rule_id)
+    b.push_byte(58u8)
+    b.push_u64(loc.start_line)
+    b.push_byte(58u8)
+    b.push_u64(loc.start_column)
+    b.push_byte(58u8)
+    b.push_u64(loc.end_line)
+    b.push_byte(58u8)
+    b.push_u64(loc.end_column)
+    b.push_byte(58u8)
+    b.push_str(val)
+    try { b.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()) }
+}
+
+priv fn filter_indexed(
+    s: Scanner,
+    move findings: Vec<bl_types.Finding>,
+    index: FindingIndex,
+) -> Vec<bl_types.Finding> {
+    let component_keys: Set<str> = Set.new()
+    for f in findings {
+        for set in f.component_sets {
+            for comp in set.components {
+                component_keys.insert(finding_component_key(comp.rule_id, comp.location, comp.match_info.value))
+            }
+        }
+    }
+
+    let keep_flags: Vec<bool> = Vec.with_capacity(findings.len())
+    for f in findings {
+        let key: str = finding_component_key(f.rule_id, f.location, f.match_info.value)
+        if component_keys.contains(key) {
+            keep_flags.push(false)
+        } else if is_suppressed_by_higher_specificity(s, f, findings, index) {
+            keep_flags.push(false)
+        } else {
+            keep_flags.push(true)
+        }
+    }
+
+    let ret: Vec<bl_types.Finding> = Vec.with_capacity(findings.len())
+    let idx: u64 = 0u64
+    for f in move findings {
+        if keep_flags[idx] {
+            ret.push(move f)
+        }
+        idx = idx + 1u64
+    }
+    ret
+}
+
+// ---------------------------------------------------------------------------
+// Public scan entrypoints
+// ---------------------------------------------------------------------------
+
+priv fn scan_bytes_inner(
+    s: Scanner,
+    raw: [u8],
+    path: str,
+    start_line: u64,
+    start_column_offset: u64,
+    first_fragment: bool,
+    symlink: str,
+    resource: str,
+    extra_attrs: Map<str, str>,
+    mut ws: WorkerScratch,
+) -> Vec<bl_types.Finding> {
+    if raw.len == 0u64 && path.is_empty() {
+        return Vec.new()
+    }
+    let frag_start_line: u64 = if start_line == 0u64 { 1u64 } else { start_line }
+    let findings: Vec<bl_types.Finding> = Vec.new()
+    let prior_index: FindingIndex = FindingIndex.new()
+    let suppressed_secrets: Vec<str> = Vec.new()
+    let decode_history: Vec<Vec<bl_codec.EncodedSegment>> = Vec.new()
+    let has_line_offsets: bool = false
+
+    // Pass 0: raw fragment bytes (zero copy).
+    scan_pass(
+        s,
+        raw,
+        raw,
+        path,
+        frag_start_line,
+        start_column_offset,
+        first_fragment,
+        symlink,
+        resource,
+        extra_attrs,
+        0u64,
+        decode_history,
+        mut findings,
+        mut prior_index,
+        mut suppressed_secrets,
+        mut has_line_offsets,
+        mut ws,
+    )
+
+    // Recursive decoding passes 1..=max_decode_depth.
+    if s.max_decode_depth > 0u64 && raw.len > 0u64 {
+        let cur_buf: Vec<u8> = Vec.new()
+        let empty_segs: Vec<bl_codec.EncodedSegment> = Vec.new()
+        for depth in 1u64..=s.max_decode_depth {
+            let decoded_pair = if depth == 1u64 {
+                bl_codec.decode_pass_if_any(raw, empty_segs.view_of(), 1u64)
+            } else {
+                bl_codec.decode_pass_if_any(cur_buf.view_of(), decode_history[depth - 2u64].view_of(), depth)
+            }
+            if decoded_pair.1.is_empty() {
+                break
+            }
+            cur_buf = move decoded_pair.0
+            decode_history.push(move decoded_pair.1)
+            scan_pass(
+                s,
+                raw,
+                cur_buf.view_of(),
+                path,
+                frag_start_line,
+                start_column_offset,
+                first_fragment,
+                symlink,
+                resource,
+                extra_attrs,
+                depth,
+                decode_history,
+                mut findings,
+                mut prior_index,
+                mut suppressed_secrets,
+                mut has_line_offsets,
+                mut ws,
+            )
+        }
+    }
+
+    if ws.line_offsets.cap() > MAX_RETAINED_LINE_OFFSETS {
+        ws.line_offsets = Vec.new()
+    } else if has_line_offsets {
+        ws.line_offsets.clear()
+    }
+
+    if findings.is_empty() {
+        return findings
+    }
+
+    let filtered: Vec<bl_types.Finding> = filter_indexed(s, move findings, prior_index)
+    if s.redact_percent > 0u64 {
+        redact_source_text(mut filtered, s.redact_percent, suppressed_secrets)
+    }
+    filtered
+}
+
+pub fn Scanner.scan_bytes(
+    s: Scanner,
+    raw: [u8],
+    path: str,
+    start_line: u64,
+    start_column_offset: u64,
+    first_fragment: bool,
+    symlink: str,
+    resource: str,
+    mut ws: WorkerScratch,
+) -> Vec<bl_types.Finding> {
+    let empty_attrs: Map<str, str> = Map.new()
+    scan_bytes_inner(
+        s,
+        raw,
+        path,
+        start_line,
+        start_column_offset,
+        first_fragment,
+        symlink,
+        resource,
+        empty_attrs,
+        mut ws,
+    )
+}
+
+pub fn Scanner.scan_bytes_with_attrs(
+    s: Scanner,
+    raw: [u8],
+    path: str,
+    start_line: u64,
+    start_column_offset: u64,
+    first_fragment: bool,
+    extra_attrs: Map<str, str>,
+    mut ws: WorkerScratch,
+) -> Vec<bl_types.Finding> {
+    let resource: str = extra_attrs.lookup(bl_types.ATTR_RESOURCE) ?? ""
+    let symlink: str = extra_attrs.lookup(bl_types.ATTR_FS_SYMLINK) ?? ""
+    scan_bytes_inner(
+        s,
+        raw,
+        path,
+        start_line,
+        start_column_offset,
+        first_fragment,
+        symlink,
+        resource,
+        extra_attrs,
+        mut ws,
+    )
+}
+
+pub fn Scanner.scan_fragment(s: Scanner, frag: bl_types.Fragment, mut ws: WorkerScratch) -> Vec<bl_types.Finding> {
+    s.scan_bytes(
+        frag.raw,
+        frag.path,
+        frag.start_line,
+        frag.start_column_offset,
+        frag.first_fragment,
+        frag.symlink,
+        frag.resource,
+        mut ws,
+    )
+}
+
+pub fn Scanner.scan_string(s: Scanner, text: str, path: str, mut ws: WorkerScratch) -> Vec<bl_types.Finding> {
+    s.scan_bytes(text, path, 1u64, 0u64, true, "", bl_types.RESOURCE_FS_CONTENT, mut ws)
+}
+
+// ---------------------------------------------------------------------------
+// Span-Value Detection Engine (matches Go scan/spans.go for bl_redact)
+// ---------------------------------------------------------------------------
+
+priv fn merge_byte_spans_into(mut dst: Vec<ByteSpan>, src: [ByteSpan]) {
+    for i in 0u64..src.len {
+        dst.push(src[i])
+    }
+    let n = dst.len()
+    if n <= 1u64 {
+        return
+    }
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let cur = dst[i]
+            let j = i
+            while j >= gap && dst[j - gap].start > cur.start {
+                dst[j] = dst[j - gap]
+                j -= gap
+            }
+            dst[j] = cur
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+    let write_i: u64 = 0u64
+    for read_i in 1u64..n {
+        let s = dst[read_i]
+        if s.start <= dst[write_i].end {
+            if s.end > dst[write_i].end {
+                dst[write_i].end = s.end
+            }
+        } else {
+            write_i += 1u64
+            dst[write_i] = s
+        }
+    }
+    let keep = write_i + 1u64
+    while dst.len() > keep {
+        let _ = dst.pop() ?? ByteSpan { start: 0u64, end: 0u64 }
+    }
+}
+
+priv fn byte_span_covered(spans: [ByteSpan], lo: u64, hi: u64) -> bool {
+    if spans.len == 0u64 || lo >= hi {
+        return false
+    }
+    let l: u64 = 0u64
+    let r: u64 = spans.len
+    while l < r {
+        let mid = l + (r - l) / 2u64
+        if spans[mid].start > lo {
+            r = mid
+        } else {
+            l = mid + 1u64
+        }
+    }
+    if l == 0u64 {
+        return false
+    }
+    hi <= spans[l - 1u64].end
+}
+
+priv fn bytes_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn detect_rule_matches_for_spans(
+    s: Scanner,
+    rule_idx: u64,
+    orig_raw: [u8],
+    current_raw: [u8],
+    path: str,
+    extra_attrs: Map<str, str>,
+    decode_depth: u64,
+    decode_history: Vec<Vec<bl_codec.EncodedSegment>>,
+    in_component: bool,
+    higher_spans: [ByteSpan],
+    mut has_line_offsets: bool,
+    mut current_raw_str_cache: Option<str>,
+    budget_bounded: bool,
+    mut budget_remaining: u64,
+    mut ws: WorkerScratch,
+) -> Vec<RuleMatch> fails { ScanError } {
+    let rule = s.rules[rule_idx]
+    if !rule.has_regex {
+        return Vec.new()
+    }
+    if !in_component && rule.skip_report {
+        return Vec.new()
+    }
+    if rule.path_matcher is .Some && !rule_path_matches(rule, path, mut ws.regex_scratch) {
+        return Vec.new()
+    }
+    if current_raw.len == 0u64 {
+        return Vec.new()
+    }
+
+    let hits: Vec<RawHit> = find_rule_hits(s, rule_idx, current_raw, decode_depth, decode_history, in_component, mut ws)
+    if budget_bounded {
+        if hits.len() > budget_remaining {
+            fail ScanError { msg: ERR_SPAN_MATCH_LIMIT }
+        }
+        budget_remaining = budget_remaining - hits.len()
+    }
+    if hits.is_empty() {
+        return Vec.new()
+    }
+
+    let matches: Vec<RuleMatch> = Vec.new()
+    let keep_unchanged: bool = in_component
+    let unchanged_checked: bool = false
+    let needs_filter: bool = s.has_global_filter || rule.has_filter
+    let needs_raw_str: bool = s.global_filter_needs_raw || rule.filter_needs_raw
+    let resource: str = extra_attrs.lookup(bl_types.ATTR_RESOURCE) ?? ""
+    let symlink: str = extra_attrs.lookup(bl_types.ATTR_FS_SYMLINK) ?? ""
+
+    for hit in move hits {
+        let m_start: u64 = hit.full_lo
+        let m_end: u64 = hit.full_hi
+
+        let lead_pos: u64 = m_start
+        while lead_pos < m_end && current_raw[lead_pos] == 10u8 {
+            lead_pos = lead_pos + 1u64
+        }
+        let trail_end: u64 = m_end
+        while trail_end > lead_pos && current_raw[trail_end - 1u64] == 10u8 {
+            trail_end = trail_end - 1u64
+        }
+        let secret_len: u64 = trail_end - lead_pos
+        let full_str: str = std.text.from_utf8_lossy(current_raw[lead_pos..trail_end])
+
+        let val_lo: u64 = if hit.has_val { hit.val_lo } else { lead_pos }
+        let val_hi: u64 = if hit.has_val { hit.val_hi } else { trail_end }
+        if !in_component && val_hi <= val_lo && rule.components.is_empty() {
+            continue
+        }
+        if !in_component && val_hi > val_lo && byte_span_covered(higher_spans, val_lo, val_hi) {
+            continue
+        }
+        let val_str: str = if val_hi > val_lo {
+            std.text.from_utf8_lossy(current_raw[val_lo..val_hi])
+        } else {
+            ""
+        }
+
+        let orig_start: u64 = m_start
+        let orig_end: u64 = m_end
+        let encodings: Vec<str> = Vec.new()
+        let f_decode_depth: u64 = 0u64
+        let current_line: str = ""
+        let decoded: bool = false
+
+        if decode_depth > 0u64 {
+            let pass_idx: u64 = decode_depth - 1u64
+            let cur_segs: [bl_codec.EncodedSegment] = decode_history[pass_idx].view_of()
+            let overlap: Vec<u64> = bl_codec.segments_with_decoded_overlap(cur_segs, m_start, m_end)
+            if overlap.is_empty() {
+                if !keep_unchanged && !rule.components.is_empty() && !unchanged_checked {
+                    unchanged_checked = true
+                    keep_unchanged = has_decoded_component(s, rule_idx, path, current_raw, cur_segs, mut ws)
+                }
+                if !keep_unchanged {
+                    continue
+                }
+                let eff_end: u64 = m_start + secret_len
+                let earlier = earlier_segments_decoding(decode_history, pass_idx, m_start, eff_end)
+                if !earlier.0.is_empty() {
+                    encodings = move earlier.0
+                    f_decode_depth = earlier.1
+                    let ls: u64 = rfind_newline_plus1(current_raw, m_start)
+                    let le: u64 = std.bytes.find_byte(current_raw, eff_end, current_raw.len, 10u8)
+                    if ls <= le {
+                        current_line = std.text.from_utf8_lossy(current_raw[ls..le])
+                    }
+                }
+                let rng: bl_codec.Range = bl_codec.original_range(decode_history, pass_idx, m_start, eff_end)
+                orig_start = rng.start
+                orig_end = rng.end
+            } else {
+                decoded = true
+                let rng: bl_codec.Range = bl_codec.original_range(decode_history, pass_idx, m_start, m_end)
+                orig_start = rng.start
+                orig_end = rng.end
+                let mask: u8 = bl_codec.combine_encodings(cur_segs, overlap.view_of())
+                encodings = bl_codec.decoding_names(mask)
+                f_decode_depth = cur_segs[overlap[0]].depth
+                current_line = bl_codec.current_line(cur_segs, overlap.view_of(), current_raw)
+            }
+        } else {
+            orig_end = m_start + secret_len
+        }
+
+        if !has_line_offsets {
+            build_line_offsets(orig_raw, mut ws.line_offsets)
+            has_line_offsets = true
+        }
+        let loc: MatchLoc = compute_match_location(ws.line_offsets.view_of(), orig_raw.len, orig_start, orig_end)
+        let line_str: str = std.text.from_utf8_lossy(orig_raw[loc.start_line_index..loc.end_line_index])
+
+        if !s.allow_signatures.is_empty() && contains_allow_signature(s.allow_signatures, line_str) {
+            continue
+        }
+
+        let finding: bl_types.Finding = bl_types.Finding {
+            rule_id: rule.id.clone(),
+            rule_hash: rule.hash.clone(),
+            description: rule.description.clone(),
+            confidence: rule.confidence.clone(),
+            encodings: move encodings,
+            decode_depth: f_decode_depth,
+            match_info: bl_types.Match {
+                full: move full_str,
+                value: move val_str,
+                entropy_str: "",
+                fingerprint: "",
+                captures: move hit.captures,
+                context: "",
+                line: move line_str,
+                line_column_offset: 0u64,
+                value_offset: 0u64,
+            },
+            attributes: build_finding_attributes(resource, symlink, extra_attrs),
+            location: bl_types.Location {
+                path: path.clone(),
+                start_line: loc.start_line,
+                end_line: loc.end_line,
+                start_column: loc.start_column,
+                end_column: loc.end_column,
+            },
+            component_sets: Vec.new(),
+            component_sets_truncated: false,
+            tags: rule.tags.clone(),
+        }
+
+        if needs_filter {
+            let expr_line: str = if !current_line.is_empty() {
+                current_line.clone()
+            } else {
+                finding.match_info.line.clone()
+            }
+            let line_start_idx: u64 = match last_index_crlf(current_raw, m_start) {
+                .Some(nl) => nl + 1u64,
+                .None => 0u64,
+            }
+            let line_end_idx: u64 = match index_crlf(current_raw, m_end) {
+                .Some(nl) => nl,
+                .None => current_raw.len,
+            }
+            let frag_raw_str: str = if needs_raw_str {
+                let taken: Option<str> = move current_raw_str_cache
+                current_raw_str_cache = Option.None
+                match move taken {
+                    .Some(cached) => move cached,
+                    .None => std.text.from_utf8_lossy(current_raw),
+                }
+            } else {
+                ""
+            }
+            let ctx: bl_expr.FilterContext = bl_expr.FilterContext {
+                secret: finding.match_info.value.clone(),
+                match_full: finding.match_info.full.clone(),
+                line: move expr_line,
+                rule_id: finding.rule_id.clone(),
+                description: finding.description.clone(),
+                confidence: finding.confidence.clone(),
+                context: "",
+                captures: finding.match_info.captures.clone(),
+                entropy_str: std.text.show(shannon_entropy_unicode(finding.match_info.value)),
+                fragment_raw: move frag_raw_str,
+                match_start_idx: m_start,
+                match_end_idx: m_end,
+                match_line_start_idx: line_start_idx,
+                match_line_end_idx: line_end_idx,
+                path: path.clone(),
+                attributes: build_filter_attributes(finding),
+            }
+            let filtered_out: bool = false
+            if s.has_global_filter {
+                let skip: bool = eval_expr_with_cache(s.global_filter, mut ctx, mut ws)
+                if ctx.confidence != finding.confidence {
+                    finding.confidence = ctx.confidence.clone()
+                }
+                if skip { filtered_out = true }
+            }
+            if !filtered_out && rule.has_filter {
+                let skip: bool = eval_expr_with_cache(rule.filter, mut ctx, mut ws)
+                if ctx.confidence != finding.confidence {
+                    finding.confidence = ctx.confidence.clone()
+                }
+                if skip { filtered_out = true }
+            }
+            if needs_raw_str {
+                current_raw_str_cache = Option.Some(move ctx.fragment_raw)
+            }
+            if filtered_out {
+                continue
+            }
+        }
+
+        if !in_component && !bl_types.confidence_meets(finding.confidence, s.min_confidence) {
+            continue
+        }
+
+        matches.push(RuleMatch { finding: move finding, orig_start, orig_end, decoded, val_lo, val_hi })
+    }
+    matches
+}
+
+priv fn scan_pass_spans(
+    s: Scanner,
+    orig_raw: [u8],
+    current_raw: [u8],
+    path: str,
+    extra_attrs: Map<str, str>,
+    decode_depth: u64,
+    decode_history: Vec<Vec<bl_codec.EncodedSegment>>,
+    mut out_values: Vec<SpanValue>,
+    mut has_line_offsets: bool,
+    budget_bounded: bool,
+    mut budget_remaining: u64,
+    mut ws: WorkerScratch,
+) fails { ScanError } {
+    let any_marked: bool = false
+    if current_raw.len > 0u64 {
+        s.aho.visit(current_raw) { pat_id, start, end =>
+            for rule_idx in s.keyword_rule_indexes[pat_id] {
+                let rule = s.rules[rule_idx]
+                if !rule.has_search_anchors {
+                    if rule.context_guard is .Some {
+                        if eval_context_guard_add_windows(s, rule_idx, false, pat_id, current_raw, start, end, mut ws) {
+                            let w_idx: u64 = rule_idx >> 6u64
+                            let bit: u64 = 1u64 << (rule_idx & 63u64)
+                            if (ws.marked_bits[w_idx] & bit) == 0u64 {
+                                ws.marked_bits[w_idx] = ws.marked_bits[w_idx] | bit
+                                any_marked = true
+                            }
+                        }
+                        continue
+                    }
+                    if rule.assignment_guard is .Some(ag) {
+                        if assignment_guard_possible(ag, current_raw, end) {
+                            let w_idx: u64 = rule_idx >> 6u64
+                            let bit: u64 = 1u64 << (rule_idx & 63u64)
+                            if (ws.marked_bits[w_idx] & bit) == 0u64 {
+                                ws.marked_bits[w_idx] = ws.marked_bits[w_idx] | bit
+                                any_marked = true
+                            }
+                            if rule.span_plan is .Some(plan) {
+                                add_rule_window_fields(mut ws.windows, mut ws.used_windows, rule_idx, current_raw, start, end, plan)
+                            }
+                        }
+                        continue
+                    }
+                    let w_idx: u64 = rule_idx >> 6u64
+                    let bit: u64 = 1u64 << (rule_idx & 63u64)
+                    if (ws.marked_bits[w_idx] & bit) == 0u64 {
+                        ws.marked_bits[w_idx] = ws.marked_bits[w_idx] | bit
+                        any_marked = true
+                    }
+                    if rule.span_plan is .Some(plan) {
+                        add_rule_window_fields(mut ws.windows, mut ws.used_windows, rule_idx, current_raw, start, end, plan)
+                    }
+                } else {
+                    let ok: bool = if rule.assignment_guard is .Some(ag) {
+                        assignment_guard_possible(ag, current_raw, end)
+                    } else if rule.context_guard is .Some {
+                        eval_context_guard_possible(s, rule_idx, pat_id, current_raw, start, end, mut ws)
+                    } else {
+                        true
+                    }
+                    if ok {
+                        let w_idx: u64 = rule_idx >> 6u64
+                        let bit: u64 = 1u64 << (rule_idx & 63u64)
+                        if (ws.marked_bits[w_idx] & bit) == 0u64 {
+                            ws.marked_bits[w_idx] = ws.marked_bits[w_idx] | bit
+                            any_marked = true
+                        }
+                    }
+                }
+            }
+            for rule_idx in s.anchor_rule_indexes[pat_id] {
+                let rule = s.rules[rule_idx]
+                if rule.anchor_guard is .Some {
+                    let _ = eval_context_guard_add_windows(s, rule_idx, true, pat_id, current_raw, start, end, mut ws)
+                } else if rule.span_plan is .Some(plan) {
+                    add_rule_window_fields(mut ws.windows, mut ws.used_windows, rule_idx, current_raw, start, end, plan)
+                }
+            }
+            true
+        }
+    }
+
+    for rule_idx in s.no_keyword_rules {
+        let r = s.rules[rule_idx]
+        if !r.has_regex || r.skip_report {
+            continue
+        }
+        let w_idx: u64 = rule_idx >> 6u64
+        let bit: u64 = 1u64 << (rule_idx & 63u64)
+        ws.marked_bits[w_idx] = ws.marked_bits[w_idx] | bit
+        any_marked = true
+    }
+
+    if !any_marked {
+        reset_used_windows(mut ws)
+        return
+    }
+
+    let pass_spans: Vec<ByteSpan> = Vec.new()
+    let higher_spans: Vec<ByteSpan> = Vec.new()
+    let merged_count: u64 = 0u64
+    let last_specificity: i64 = 0i64
+    let current_raw_str_cache: Option<str> = Option.None
+    let err_out: Option<ScanError> = Option.None
+
+    let n_words: u64 = ws.marked_bits.len()
+    for w_idx in 0u64..n_words {
+        let w: u64 = ws.marked_bits[w_idx]
+        if w == 0u64 {
+            continue
+        }
+        ws.marked_bits[w_idx] = 0u64
+        if err_out is .Some {
+            continue
+        }
+        let base: u64 = w_idx << 6u64
+        while w != 0u64 {
+            let tz: u64 = std.u64.trailing_zeros(w)
+            w = w & (w - 1u64)
+            let rule_idx: u64 = base + tz
+            let rule = s.rules[rule_idx]
+            if !rule.has_regex || rule.skip_report {
+                continue
+            }
+            if rule.has_search_anchors && ws.windows[rule_idx].spans.is_empty() {
+                continue
+            }
+            if rule.specificity < last_specificity && pass_spans.len() > merged_count {
+                let tail: [ByteSpan] = pass_spans.view_of()[merged_count..pass_spans.len()]
+                merge_byte_spans_into(mut higher_spans, tail)
+                merged_count = pass_spans.len()
+            }
+            last_specificity = rule.specificity
+
+            let rm_res: Result<Vec<RuleMatch>, ScanError> = try {
+                detect_rule_matches_for_spans(
+                    s,
+                    rule_idx,
+                    orig_raw,
+                    current_raw,
+                    path,
+                    extra_attrs,
+                    decode_depth,
+                    decode_history,
+                    false,
+                    higher_spans.view_of(),
+                    mut has_line_offsets,
+                    mut current_raw_str_cache,
+                    budget_bounded,
+                    mut budget_remaining,
+                    mut ws,
+                )?
+            }
+            let primary_matches = match move rm_res {
+                .Ok(ms) => move ms,
+                .Err(e) => {
+                    err_out = Option.Some(move e)
+                    break
+                },
+            }
+            if primary_matches.is_empty() {
+                continue
+            }
+            if rule.components.is_empty() {
+                for pm in primary_matches {
+                    if pm.val_lo < pm.val_hi {
+                        pass_spans.push(ByteSpan { start: pm.val_lo, end: pm.val_hi })
+                    }
+                }
+                continue
+            }
+
+            // Composite rule: collect component matches without MAX_COMPONENT_SETS truncation.
+            let n_comps = rule.components.len()
+            let all_comp_matches: Vec<Vec<RuleMatch>> = Vec.with_capacity(n_comps)
+            let comp_failed = false
+            for ci in 0u64..n_comps {
+                let comp_rule_idx = rule.components[ci].rule_index
+                let cm_res: Result<Vec<RuleMatch>, ScanError> = try {
+                    detect_rule_matches_for_spans(
+                        s,
+                        comp_rule_idx,
+                        orig_raw,
+                        current_raw,
+                        path,
+                        extra_attrs,
+                        decode_depth,
+                        decode_history,
+                        true,
+                        higher_spans.view_of(),
+                        mut has_line_offsets,
+                        mut current_raw_str_cache,
+                        budget_bounded,
+                        mut budget_remaining,
+                        mut ws,
+                    )?
+                }
+                match move cm_res {
+                    .Ok(found) => all_comp_matches.push(move found),
+                    .Err(e) => {
+                        err_out = Option.Some(move e)
+                        comp_failed = true
+                        break
+                    },
+                }
+            }
+            if comp_failed {
+                break
+            }
+
+            let emitted_all: Vec<bool> = Vec.with_capacity(n_comps)
+            let emitted_each: Vec<Vec<bool>> = Vec.with_capacity(n_comps)
+            for ci in 0u64..n_comps {
+                emitted_all.push(false)
+                let flags: Vec<bool> = Vec.with_capacity(all_comp_matches[ci].len())
+                for _j in 0u64..all_comp_matches[ci].len() { flags.push(false) }
+                emitted_each.push(move flags)
+            }
+
+            for pm in primary_matches {
+                let has_new: bool = decode_depth == 0u64 || pm.decoded
+                let missing_req: bool = false
+                let pending: Vec<(u64, u64)> = Vec.new()
+
+                for ci in 0u64..n_comps {
+                    let comp = rule.components[ci]
+                    let cm_list = all_comp_matches[ci]
+                    if comp.window.mode == bl_config.WindowMode.None {
+                        if !comp.optional && cm_list.is_empty() {
+                            missing_req = true
+                            break
+                        }
+                        if decode_depth > 0u64 && !has_new {
+                            for j in 0u64..cm_list.len() {
+                                if cm_list[j].decoded {
+                                    has_new = true
+                                    break
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    let matched = false
+                    for j in 0u64..cm_list.len() {
+                        let cm = cm_list[j]
+                        if bl_config.within_proximity(
+                            comp.window,
+                            orig_raw.len,
+                            pm.orig_start,
+                            pm.orig_end,
+                            pm.finding.location.start_line,
+                            pm.finding.location.end_line,
+                            pm.finding.location.start_column,
+                            pm.finding.location.end_column,
+                            cm.orig_start,
+                            cm.finding.location.start_line,
+                            cm.finding.location.start_column,
+                        ) {
+                            matched = true
+                            if cm.decoded {
+                                has_new = true
+                            }
+                            if !emitted_each[ci][j] {
+                                pending.push((ci, j))
+                            }
+                        }
+                    }
+                    if !comp.optional && !matched {
+                        missing_req = true
+                        break
+                    }
+                }
+                if missing_req || !has_new {
+                    continue
+                }
+                if pm.val_lo < pm.val_hi {
+                    pass_spans.push(ByteSpan { start: pm.val_lo, end: pm.val_hi })
+                }
+                for ci in 0u64..n_comps {
+                    if rule.components[ci].window.mode == bl_config.WindowMode.None && !emitted_all[ci] {
+                        emitted_all[ci] = true
+                        for j in 0u64..all_comp_matches[ci].len() {
+                            let cm = all_comp_matches[ci][j]
+                            if cm.val_lo < cm.val_hi {
+                                pass_spans.push(ByteSpan { start: cm.val_lo, end: cm.val_hi })
+                            }
+                        }
+                    }
+                }
+                for pi in 0u64..pending.len() {
+                    let (ci, j) = pending[pi]
+                    if !emitted_each[ci][j] {
+                        emitted_each[ci][j] = true
+                        let cm = all_comp_matches[ci][j]
+                        if cm.val_lo < cm.val_hi {
+                            pass_spans.push(ByteSpan { start: cm.val_lo, end: cm.val_hi })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reset_used_windows(mut ws)
+    if err_out is .Some(e) {
+        fail move e
+    }
+
+    // Finish pass: map captured spans back to original bytes and pair with plaintext value bytes.
+    if decode_depth == 0u64 {
+        for i in 0u64..pass_spans.len() {
+            let sp = pass_spans[i]
+            let val_bytes: Vec<u8> = current_raw[sp.start..sp.end].to_vec()
+            out_values.push(SpanValue { start: sp.start, end: sp.end, value: move val_bytes })
+        }
+    } else {
+        let pass_idx = decode_depth - 1u64
+        for i in 0u64..pass_spans.len() {
+            let sp = pass_spans[i]
+            let rng = bl_codec.original_range(decode_history, pass_idx, sp.start, sp.end)
+            let val_slice: [u8] = current_raw[sp.start..sp.end]
+            let dup: bool = for oi in 0u64..out_values.len() {
+                if out_values[oi].start == rng.start && out_values[oi].end == rng.end && bytes_slice_eq(out_values[oi].value.view_of(), val_slice) {
+                    break true
+                }
+            } else { false }
+            if !dup {
+                out_values.push(SpanValue { start: rng.start, end: rng.end, value: val_slice.to_vec() })
+            }
+        }
+    }
+}
+
+/// Returns original byte ranges paired with their captured plaintext bytes across all decode passes,
+/// matching Go `Scanner.ScanSpanValues`. `max_span_matches < 0` is unlimited; returns `(values, remaining_budget)`.
+pub fn Scanner.scan_span_values(
+    s: Scanner,
+    raw: [u8],
+    path: str,
+    extra_attrs: Map<str, str>,
+    max_span_matches: i64,
+    mut ws: WorkerScratch,
+) -> (Vec<SpanValue>, i64) fails { ScanError } {
+    if raw.len == 0u64 {
+        return (Vec.new(), max_span_matches)
+    }
+    let out_values: Vec<SpanValue> = Vec.new()
+    let decode_history: Vec<Vec<bl_codec.EncodedSegment>> = Vec.new()
+    let has_line_offsets: bool = false
+    let budget_bounded: bool = max_span_matches >= 0i64
+    let budget_remaining: u64 = if budget_bounded { max_span_matches.to_u64() } else { 0u64 }
+
+    scan_pass_spans(
+        s,
+        raw,
+        raw,
+        path,
+        extra_attrs,
+        0u64,
+        decode_history,
+        mut out_values,
+        mut has_line_offsets,
+        budget_bounded,
+        mut budget_remaining,
+        mut ws,
+    )?
+
+    if s.max_decode_depth > 0u64 {
+        let cur_buf: Vec<u8> = Vec.new()
+        let empty_segs: Vec<bl_codec.EncodedSegment> = Vec.new()
+        for depth in 1u64..=s.max_decode_depth {
+            let decoded_pair = if depth == 1u64 {
+                bl_codec.decode_pass_if_any(raw, empty_segs.view_of(), 1u64)
+            } else {
+                bl_codec.decode_pass_if_any(cur_buf.view_of(), decode_history[depth - 2u64].view_of(), depth)
+            }
+            if decoded_pair.1.is_empty() {
+                break
+            }
+            cur_buf = move decoded_pair.0
+            decode_history.push(move decoded_pair.1)
+            scan_pass_spans(
+                s,
+                raw,
+                cur_buf.view_of(),
+                path,
+                extra_attrs,
+                depth,
+                decode_history,
+                mut out_values,
+                mut has_line_offsets,
+                budget_bounded,
+                mut budget_remaining,
+                mut ws,
+            )?
+        }
+    }
+
+    if ws.line_offsets.cap() > MAX_RETAINED_LINE_OFFSETS {
+        ws.line_offsets = Vec.new()
+    } else if has_line_offsets {
+        ws.line_offsets.clear()
+    }
+
+    let rem_out: i64 = if budget_bounded { budget_remaining.to_i64() } else { -1i64 }
+    (move out_values, rem_out)
+}

@@ -1,0 +1,930 @@
+namespace bl_git
+
+// ---------------------------------------------------------------------------
+// Synthetic Test Token, Config & ZIP Helpers (no real credentials committed)
+// ---------------------------------------------------------------------------
+
+priv fn test_ghp(suffix: str) -> str {
+    let prefix = "ghp_"
+    "$prefix$suffix"
+}
+
+priv fn test_stripe(suffix: str) -> str {
+    let prefix = "sk_live_"
+    "$prefix$suffix"
+}
+
+priv fn make_test_scanner() -> bl_scan.Scanner fails { bl_scan.ScanError } {
+    let rules: Vec<bl_types.Rule> = Vec.new()
+
+    let ghp_kw: Vec<str> = Vec.new()
+    ghp_kw.push("ghp_")
+    rules.push(bl_types.Rule {
+        id: "test-github-pat",
+        description: "Test GitHub PAT",
+        regex: "ghp_[A-Za-z0-9]{36}",
+        path: "",
+        value_group: 0u64,
+        keywords: move ghp_kw,
+        tags: Vec.new(),
+        specificity: 0i64,
+        confidence: "high",
+        filter_expr: "",
+        skip_report: false,
+        components: Vec.new(),
+        validate_expr: "",
+        analyze_expr: "",
+        revoke_expr: "",
+    })
+
+    let stripe_kw: Vec<str> = Vec.new()
+    stripe_kw.push("sk_live_")
+    rules.push(bl_types.Rule {
+        id: "test-stripe-key",
+        description: "Test Stripe Live Key",
+        regex: "sk_live_[A-Za-z0-9]{24}",
+        path: "",
+        value_group: 0u64,
+        keywords: move stripe_kw,
+        tags: Vec.new(),
+        specificity: 0i64,
+        confidence: "high",
+        filter_expr: "",
+        skip_report: false,
+        components: Vec.new(),
+        validate_expr: "",
+        analyze_expr: "",
+        revoke_expr: "",
+    })
+
+    let cfg = bl_types.Config {
+        title: "test-git-config",
+        description: "",
+        min_version: "",
+        prefilter_expr: "",
+        filter_expr: "",
+        rules: move rules,
+        path: "",
+    }
+    let scan_opts = bl_types.ScanOptions.default()
+    bl_scan.Scanner.new(cfg, scan_opts)?
+}
+
+/// Builds a valid uncompressed (STORE) ZIP archive with one or more files in pure Blood.
+priv fn make_store_zip(files: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let cd = std.bytes.Bytes.new()
+    let count: u16 = files.len().to_u16()
+
+    for i in 0u64..files.len() {
+        let name = files[i].0
+        let nb: [u8] = name
+        let payload = files[i].1.view_of()
+        let crc = std.hash.crc32(payload)
+        let local_off = out.len().to_u32()
+
+        // Local file header (30 bytes + name + payload)
+        out.push_u32_le(0x0403_4b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16) // method = STORE
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(payload.len.to_u32())
+        out.push_u32_le(payload.len.to_u32())
+        out.push_u16_le(nb.len.to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(nb)
+        out.push_bytes(payload)
+
+        // Central directory header (46 bytes + name)
+        cd.push_u32_le(0x0201_4b50u32)
+        cd.push_u16_le(0x0314u16) // Unix, version 2.0
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16) // method = STORE
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(crc)
+        cd.push_u32_le(payload.len.to_u32())
+        cd.push_u32_le(payload.len.to_u32())
+        cd.push_u16_le(nb.len.to_u16())
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0x81a4_0000u32) // regular file 0100644
+        cd.push_u32_le(local_off)
+        cd.push_bytes(nb)
+    }
+
+    let cd_off = out.len().to_u32()
+    let cd_size = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+
+    // End of central directory record (22 bytes)
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+
+    out.into_vec()
+}
+
+priv fn default_toml_prefilter() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("matchesAny(attributes[\"path\"], [\n")
+    b.push_str("`gitleaks\\.toml`,\n")
+    b.push_str("`(?i)\\.(?:bmp|gif|jpe?g|png|svg|tiff?)$`,\n")
+    b.push_str("`(?i)\\.(?:eot|[ot]tf|woff2?)$`,\n")
+    b.push_str("`go\\.(?:mod|sum|work(?:\\.sum)?)$`,\n")
+    b.push_str("`(?:^|/)vendor/modules\\.txt$`,\n")
+    b.push_str("`(?:^|/)vendor/(?:github\\.com|golang\\.org/x|google\\.golang\\.org|gopkg\\.in|istio\\.io|k8s\\.io|sigs\\.k8s\\.io)(?:/.*)?$`,\n")
+    b.push_str("`(?:^|/)gradlew(?:\\.bat)?$`,\n")
+    b.push_str("`(?:^|/)gradle\\.lockfile$`,\n")
+    b.push_str("`(?:^|/)mvnw(?:\\.cmd)?$`,\n")
+    b.push_str("`(?:^|/)\\.mvn/wrapper/MavenWrapperDownloader\\.java$`,\n")
+    b.push_str("`(?:^|/)node_modules(?:/.*)?$`,\n")
+    b.push_str("`(?:^|/)(?:bun\\.lockb?|deno\\.lock|npm-shrinkwrap\\.json|package-lock\\.json|pnpm-lock\\.yaml|yarn\\.lock)$`,\n")
+    b.push_str("`(?:^|/)bower_components(?:/.*)?$`,\n")
+    b.push_str("`(?:^|/)(?:angular|bootstrap|jquery(?:-?ui)?|plotly|swagger-?ui)[a-zA-Z0-9.-]*(?:\\.min)?\\.js(?:\\.map)?$`,\n")
+    b.push_str("`(?:^|/)javascript\\.json$`,\n")
+    b.push_str("`(?:^|/)(?:Pipfile|poetry)\\.lock$`,\n")
+    b.push_str("`(?i)(?:^|/)(?:v?env|virtualenv)/lib(?:64)?(?:/.*)?$`,\n")
+    b.push_str("`(?i)(?:^|/)(?:lib(?:64)?/python[23](?:\\.\\d{1,2})+|python/[23](?:\\.\\d{1,2})+/lib(?:64)?)(?:/.*)?$`,\n")
+    b.push_str("`(?i)(?:^|/)[a-z0-9_.]+-[0-9.]+\\.dist-info(?:/.+)?$`,\n")
+    b.push_str("`(?:^|/)vendor/(?:bundle|ruby)(?:/.*?)?$`,\n")
+    b.push_str("`verification-metadata\\.xml`,\n")
+    b.push_str("`Database.refactorlog`,\n")
+    b.push_str("])")
+    b.into_str_lossy()
+}
+
+priv fn has_finding_value(findings: Vec<bl_types.Finding>, val: str) -> bool {
+    for f in findings {
+        if f.match_info.value == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_finding_value(findings: Vec<bl_types.Finding>, val: str) -> u64 {
+    let n: u64 = 0u64
+    for f in findings {
+        if f.match_info.value == val {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn find_by_value(findings: Vec<bl_types.Finding>, val: str) -> Option<u64> {
+    for i in 0u64..findings.len() {
+        if findings[i].match_info.value == val {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. End-to-End History, Diff, Renames, Merges, Messages, Binary, Zip & Prefilter
+// ---------------------------------------------------------------------------
+
+test "scan_git handles diffs, exact/content renames, merges, commit messages, binary, zip, and prefilter" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bl_git_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let repo_dir = tmp.join("repo")?
+        let git_dir = std.path.join(repo_dir, ".git")
+        let obj_dir = std.path.join(git_dir, "objects")
+        std.sys.Fs.make_dir_all(obj_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+        let cfg_txt = "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/acme/sample.git\n"
+        std.sys.Fs.write(std.path.join(git_dir, "config"), std.bytes.of_str(cfg_txt))?
+
+        let tok_app1 = test_ghp("111111111111111111111111111111111111")
+        let tok_app2 = test_stripe("222222222222222222222222")
+        let tok_exact = test_ghp("333333333333333333333333333333333333")
+        let tok_content_old = test_ghp("444444444444444444444444444444444444")
+        let tok_content_new = test_stripe("555555555555555555555555")
+        let tok_bin = test_ghp("666666666666666666666666666666666666")
+        let tok_zip_ok = test_stripe("777777777777777777777777")
+        let tok_zip_skip = test_stripe("888888888888888888888888")
+        let tok_skip_file = test_ghp("999999999999999999999999999999999999")
+        let tok_msg = test_ghp("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        let tok_branch = test_ghp("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        let tok_merge = test_ghp("cccccccccccccccccccccccccccccccccccc")
+
+        // Commit 1 blobs
+        let app1_h = write_loose_object(obj_dir, .Blob, std.bytes.of_str("token=$tok_app1\n"))?
+        let exact_h = write_loose_object(obj_dir, .Blob, std.bytes.of_str("exact=$tok_exact\n"))?
+        let content_base = "secret=$tok_content_old\nline02\nline03\nline04\nline05\nline06\nline07\nline08\nline09\nline10\nline11\n"
+        let content1_h = write_loose_object(obj_dir, .Blob, std.bytes.of_str(content_base))?
+        let skip_h = write_loose_object(obj_dir, .Blob, std.bytes.of_str("ignored=$tok_skip_file\n"))?
+
+        // Binary blob containing a NUL byte in the header and a secret string later
+        let bin_buf = std.bytes.Bytes.new()
+        bin_buf.push_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        bin_buf.push_str("hidden=$tok_bin\n")
+        let bin_h = write_loose_object(obj_dir, .Blob, bin_buf.view_of())?
+
+        // ZIP blob with 2 entries: inner/creds.txt (scanned) and inner/ignored.lock (prefiltered)
+        let zip_files: Vec<(str, Vec<u8>)> = Vec.new()
+        zip_files.push(("inner/creds.txt", std.bytes.of_str("zip_key=$tok_zip_ok\n")))
+        zip_files.push(("inner/ignored.lock", std.bytes.of_str("zip_skip=$tok_zip_skip\n")))
+        let zip_raw = make_store_zip(zip_files)
+        let zip_h = write_loose_object(obj_dir, .Blob, zip_raw.view_of())?
+        let zip_hex = bl_git_core.Hash.to_hex(zip_h)
+
+        // Commit 1 tree (entries MUST be in Git canonical sorted order!)
+        // app.txt, bundle.zip, photo.bin, rename_content.txt, rename_exact.txt, skip_me.lock
+        let t1_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", "app.txt", app1_h, mut t1_b)
+        build_tree_entry("100644", "bundle.zip", zip_h, mut t1_b)
+        build_tree_entry("100644", "photo.bin", bin_h, mut t1_b)
+        build_tree_entry("100644", "rename_content.txt", content1_h, mut t1_b)
+        build_tree_entry("100644", "rename_exact.txt", exact_h, mut t1_b)
+        build_tree_entry("100644", "skip_me.lock", skip_h, mut t1_b)
+        let t1_h = write_loose_object(obj_dir, .Tree, t1_b.view_of())?
+        let c1_h = write_commit_object(
+            obj_dir,
+            t1_h,
+            Vec.new<bl_git_core.Hash>(),
+            "Alice <alice@example.com> 1700001000 +0000",
+            "initial commit\n",
+        )?
+
+        // Commit 2: modify app.txt, exact-rename rename_exact.txt -> moved_exact.txt,
+        // content-rename rename_content.txt -> moved_content.txt (+1 new line), secret in commit msg!
+        let app2_h = write_loose_object(obj_dir, .Blob, std.bytes.of_str("token=$tok_app1\nadded=$tok_app2\n"))?
+        let content2_str = "${content_base}new_line=$tok_content_new\n"
+        let content2_h = write_loose_object(obj_dir, .Blob, std.bytes.of_str(content2_str))?
+        // Sorted: app.txt, bundle.zip, moved_content.txt, moved_exact.txt, photo.bin, skip_me.lock
+        let t2_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", "app.txt", app2_h, mut t2_b)
+        build_tree_entry("100644", "bundle.zip", zip_h, mut t2_b)
+        build_tree_entry("100644", "moved_content.txt", content2_h, mut t2_b)
+        build_tree_entry("100644", "moved_exact.txt", exact_h, mut t2_b)
+        build_tree_entry("100644", "photo.bin", bin_h, mut t2_b)
+        build_tree_entry("100644", "skip_me.lock", skip_h, mut t2_b)
+        let t2_h = write_loose_object(obj_dir, .Tree, t2_b.view_of())?
+        let c2_parents: Vec<bl_git_core.Hash> = Vec.new()
+        c2_parents.push(c1_h)
+        let c2_h = write_commit_object(
+            obj_dir,
+            t2_h,
+            c2_parents,
+            "Bob <bob@example.com> 1700002000 +0000",
+            "update files with msg secret $tok_msg\n",
+        )?
+
+        // Commit 3 (side branch from c1): adds branch.txt
+        let branch_h = write_loose_object(obj_dir, .Blob, std.bytes.of_str("branch=$tok_branch\n"))?
+        let t3_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", "app.txt", app1_h, mut t3_b)
+        build_tree_entry("100644", "branch.txt", branch_h, mut t3_b)
+        build_tree_entry("100644", "bundle.zip", zip_h, mut t3_b)
+        build_tree_entry("100644", "photo.bin", bin_h, mut t3_b)
+        build_tree_entry("100644", "rename_content.txt", content1_h, mut t3_b)
+        build_tree_entry("100644", "rename_exact.txt", exact_h, mut t3_b)
+        build_tree_entry("100644", "skip_me.lock", skip_h, mut t3_b)
+        let t3_h = write_loose_object(obj_dir, .Tree, t3_b.view_of())?
+        let c3_parents: Vec<bl_git_core.Hash> = Vec.new()
+        c3_parents.push(c1_h)
+        let c3_h = write_commit_object(
+            obj_dir,
+            t3_h,
+            c3_parents,
+            "Carol <carol@example.com> 1700003000 +0000",
+            "side branch commit\n",
+        )?
+
+        // Commit 4 (merge of c2 + c3): adds merge_only.txt
+        let merge_h = write_loose_object(obj_dir, .Blob, std.bytes.of_str("merge=$tok_merge\n"))?
+        let t4_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", "app.txt", app2_h, mut t4_b)
+        build_tree_entry("100644", "branch.txt", branch_h, mut t4_b)
+        build_tree_entry("100644", "bundle.zip", zip_h, mut t4_b)
+        build_tree_entry("100644", "merge_only.txt", merge_h, mut t4_b)
+        build_tree_entry("100644", "moved_content.txt", content2_h, mut t4_b)
+        build_tree_entry("100644", "moved_exact.txt", exact_h, mut t4_b)
+        build_tree_entry("100644", "photo.bin", bin_h, mut t4_b)
+        build_tree_entry("100644", "skip_me.lock", skip_h, mut t4_b)
+        let t4_h = write_loose_object(obj_dir, .Tree, t4_b.view_of())?
+        let c4_parents: Vec<bl_git_core.Hash> = Vec.new()
+        c4_parents.push(c2_h)
+        c4_parents.push(c3_h)
+        let c4_h = write_commit_object(
+            obj_dir,
+            t4_h,
+            c4_parents,
+            "Alice <alice@example.com> 1700004000 +0000",
+            "merge branch\n",
+        )?
+
+        let c4_hex = bl_git_core.Hash.to_hex(c4_h)
+        std.sys.Fs.write(std.path.join(git_dir, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(std.path.join(git_dir, "refs/heads/main"), std.bytes.of_str("$c4_hex\n"))?
+
+        let pf_expr = "matchesAny(attributes[\"path\"], [`\\.lock$`])"
+
+        // A. Default scan (jobs = 1 inline AND jobs = 4 parallel must match!)
+        let opts1 = GitScanOptions {
+            prefilter_expr: pf_expr.clone(),
+            jobs: 1u64,
+            ..GitScanOptions.default()
+        }
+        let res1 = scan_git(repo_dir, make_test_scanner()?, opts1)
+        assert res1.errors.is_empty()
+        assert res1.commits_scanned == 3u64
+        assert res1.skipped_content == 0u64
+
+        // Expected findings in default mode:
+        // 1. app.txt c1 (tok_app1, line 1)
+        // 2. rename_exact.txt c1 (tok_exact, once only — NOT duplicated on exact rename!)
+        // 3. rename_content.txt c1 (tok_content_old, once only — NOT duplicated on content rename!)
+        // 4. bundle.zip!inner/creds.txt c1 (tok_zip_ok)
+        // 5. app.txt c2 (tok_app2, line 2)
+        // 6. moved_content.txt c2 (tok_content_new, line 12)
+        // 7. branch.txt c3 (tok_branch, line 1)
+        assert res1.findings.len() == 7u64
+        assert count_finding_value(res1.findings, tok_app1) == 1u64
+        assert count_finding_value(res1.findings, tok_app2) == 1u64
+        assert count_finding_value(res1.findings, tok_exact) == 1u64
+        assert count_finding_value(res1.findings, tok_content_old) == 1u64
+        assert count_finding_value(res1.findings, tok_content_new) == 1u64
+        assert count_finding_value(res1.findings, tok_zip_ok) == 1u64
+        assert count_finding_value(res1.findings, tok_branch) == 1u64
+        // Skipped items must NOT appear:
+        assert !has_finding_value(res1.findings, tok_bin)
+        assert !has_finding_value(res1.findings, tok_zip_skip)
+        assert !has_finding_value(res1.findings, tok_skip_file)
+        assert !has_finding_value(res1.findings, tok_msg)
+        assert !has_finding_value(res1.findings, tok_merge)
+
+        // Verify exact line numbers and attributes
+        if find_by_value(res1.findings, tok_app2) is .Some(idx) {
+            assert res1.findings[idx].location.path == "app.txt"
+            assert res1.findings[idx].location.start_line == 2u64
+            assert res1.findings[idx].attributes.lookup(bl_types.ATTR_RESOURCE) == .Some("git.patch_content")
+            assert res1.findings[idx].attributes.lookup(bl_types.ATTR_GIT_REMOTE_URL) == .Some("https://github.com/acme/sample")
+        } else {
+            assert false
+        }
+        if find_by_value(res1.findings, tok_content_new) is .Some(idx) {
+            assert res1.findings[idx].location.path == "moved_content.txt"
+            assert res1.findings[idx].location.start_line == 12u64
+        } else {
+            assert false
+        }
+        if find_by_value(res1.findings, tok_zip_ok) is .Some(idx) {
+            assert res1.findings[idx].location.path == "bundle.zip!inner/creds.txt"
+            assert res1.findings[idx].attributes.lookup(bl_types.ATTR_RESOURCE) == .Some("git.patch_content")
+            assert res1.findings[idx].attributes.lookup(bl_types.ATTR_GIT_BLOB_SHA) == .Some(zip_hex)
+        } else {
+            assert false
+        }
+
+        // Parallel scan (jobs = 4) must match inline scan identically!
+        let opts4 = GitScanOptions {
+            prefilter_expr: pf_expr.clone(),
+            jobs: 4u64,
+            ..GitScanOptions.default()
+        }
+        let res4 = scan_git(repo_dir, make_test_scanner()?, opts4)
+        assert res4.errors.is_empty()
+        assert res4.commits_scanned == res1.commits_scanned
+        assert res4.bytes_scanned == res1.bytes_scanned
+        assert res4.findings.len() == res1.findings.len()
+
+        // B. With merges: true -> c4 diffed against first parent c2 (sees merge_only.txt AND branch.txt)
+        let merge_res_flags = GitResources { merges: true, ..GitResources.default() }
+        let opts_merges = GitScanOptions {
+            prefilter_expr: pf_expr.clone(),
+            resources: merge_res_flags,
+            jobs: 2u64,
+            ..GitScanOptions.default()
+        }
+        let res_merges = scan_git(repo_dir, make_test_scanner()?, opts_merges)
+        assert res_merges.errors.is_empty()
+        assert res_merges.commits_scanned == 4u64
+        assert has_finding_value(res_merges.findings, tok_merge)
+
+        // C. With commit_messages: true (merges: false) -> finds tok_msg, skips merge_only.txt
+        let msg_res_flags = GitResources { commit_messages: true, ..GitResources.default() }
+        let opts_msgs = GitScanOptions {
+            prefilter_expr: pf_expr.clone(),
+            resources: msg_res_flags,
+            jobs: 2u64,
+            ..GitScanOptions.default()
+        }
+        let res_msgs = scan_git(repo_dir, make_test_scanner()?, opts_msgs)
+        assert res_msgs.errors.is_empty()
+        assert res_msgs.commits_scanned == 4u64
+        assert !has_finding_value(res_msgs.findings, tok_merge)
+        if find_by_value(res_msgs.findings, tok_msg) is .Some(idx) {
+            assert res_msgs.findings[idx].location.path.is_empty()
+            assert res_msgs.findings[idx].attributes.lookup(bl_types.ATTR_RESOURCE) == .Some("git.commit_message")
+        } else {
+            assert false
+        }
+
+        // D. Revision range A..B: c2..c4 excludes c2 and c1, keeps c3 (+ c4 merge skipped by default)
+        let c2_hex = bl_git_core.Hash.to_hex(c2_h)
+        let opts_range = GitScanOptions {
+            revision: "$c2_hex..$c4_hex",
+            prefilter_expr: pf_expr.clone(),
+            ..GitScanOptions.default()
+        }
+        let res_range = scan_git(repo_dir, make_test_scanner()?, opts_range)
+        assert res_range.errors.is_empty()
+        assert res_range.commits_scanned == 1u64
+        assert res_range.findings.len() == 1u64
+        assert has_finding_value(res_range.findings, tok_branch)
+
+        // E. Symmetric range A...B rejected
+        let opts_sym = GitScanOptions {
+            revision: "$c2_hex...$c4_hex",
+            ..GitScanOptions.default()
+        }
+        let res_sym = scan_git(repo_dir, make_test_scanner()?, opts_sym)
+        assert !res_sym.errors.is_empty()
+
+        // F. Explicit commits list (abbreviated prefix, skip_parents = true)
+        let c2_prefix = std.text.from_utf8_lossy(std.bytes.of_str(c2_hex).view_of()[0u64..10u64])
+        let explicit_list: Vec<str> = Vec.new()
+        explicit_list.push(move c2_prefix)
+        let opts_explicit = GitScanOptions {
+            commits: .Some(move explicit_list),
+            prefilter_expr: pf_expr.clone(),
+            ..GitScanOptions.default()
+        }
+        let res_explicit = scan_git(repo_dir, make_test_scanner()?, opts_explicit)
+        assert res_explicit.errors.is_empty()
+        assert res_explicit.commits_scanned == 1u64
+        assert has_finding_value(res_explicit.findings, tok_app2)
+        assert has_finding_value(res_explicit.findings, tok_content_new)
+        assert !has_finding_value(res_explicit.findings, tok_app1)
+
+        // G. Author filter & max_commits (merge commit counts toward max_commits!)
+        let opts_author = GitScanOptions {
+            author_pattern: "Carol <",
+            prefilter_expr: pf_expr.clone(),
+            ..GitScanOptions.default()
+        }
+        let res_author = scan_git(repo_dir, make_test_scanner()?, opts_author)
+        assert res_author.errors.is_empty()
+        assert res_author.commits_scanned == 1u64
+        assert has_finding_value(res_author.findings, tok_branch)
+
+        // max_commits = 1 hits c4 (newest, merge) -> selected == 1, merge skipped -> 0 scanned!
+        let opts_max1 = GitScanOptions {
+            max_commits: 1u64,
+            prefilter_expr: pf_expr.clone(),
+            ..GitScanOptions.default()
+        }
+        let res_max1 = scan_git(repo_dir, make_test_scanner()?, opts_max1)
+        assert res_max1.errors.is_empty()
+        assert res_max1.commits_scanned == 0u64
+
+        // H. max_blob_bytes skips oversized blobs without failing the scan
+        let opts_small_limit = GitScanOptions {
+            max_blob_bytes: 50u64,
+            prefilter_expr: pf_expr.clone(),
+            ..GitScanOptions.default()
+        }
+        let res_small_limit = scan_git(repo_dir, make_test_scanner()?, opts_small_limit)
+        assert res_small_limit.errors.is_empty()
+        assert res_small_limit.skipped_content > 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Non-History Resource Modes: Notes, Tag Messages, Reflogs, Objects, Unreachable
+// ---------------------------------------------------------------------------
+
+test "scan_git scans notes, nested tag messages, reflogs seeding history, objects, and unreachable objects" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bl_git_meta_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let repo_dir = tmp.join("meta_repo")?
+        let git_dir = std.path.join(repo_dir, ".git")
+        let obj_dir = std.path.join(git_dir, "objects")
+        std.sys.Fs.make_dir_all(obj_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/tags"))?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/notes"))?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "logs"))?
+        std.sys.Fs.write(
+            std.path.join(git_dir, "config"),
+            std.bytes.of_str("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/acme/meta.git\n"),
+        )?
+
+        let tok_reach = test_ghp("dddddddddddddddddddddddddddddddddddd")
+        let tok_dropped = test_ghp("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+        let tok_orphan_blob = test_ghp("ffffffffffffffffffffffffffffffffffff")
+        let tok_note = test_stripe("121212121212121212121212")
+        let tok_tag_outer = test_ghp("123456789012345678901234567890123456")
+        let tok_tag_inner = test_stripe("343434343434343434343434")
+        let tok_reflog = test_stripe("565656565656565656565656")
+
+        // Main reachable commit
+        let reach_b = write_loose_object(obj_dir, .Blob, std.bytes.of_str("reach=$tok_reach\n"))?
+        let t_main_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", "reachable.txt", reach_b, mut t_main_b)
+        let t_main_h = write_loose_object(obj_dir, .Tree, t_main_b.view_of())?
+        let c_main_h = write_commit_object(
+            obj_dir,
+            t_main_h,
+            Vec.new<bl_git_core.Hash>(),
+            "Dev <dev@example.com> 1700010000 +0000",
+            "main commit\n",
+        )?
+        let c_main_hex = bl_git_core.Hash.to_hex(c_main_h)
+
+        // Dropped commit (not reachable from any ref, only recorded in reflog!)
+        let dropped_b = write_loose_object(obj_dir, .Blob, std.bytes.of_str("dropped=$tok_dropped\n"))?
+        let t_drop_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", "dropped.txt", dropped_b, mut t_drop_b)
+        let t_drop_h = write_loose_object(obj_dir, .Tree, t_drop_b.view_of())?
+        let drop_parents: Vec<bl_git_core.Hash> = Vec.new()
+        drop_parents.push(c_main_h)
+        let c_drop_h = write_commit_object(
+            obj_dir,
+            t_drop_h,
+            drop_parents,
+            "Dev <dev@example.com> 1700011000 +0000",
+            "dropped commit\n",
+        )?
+        let c_drop_hex = bl_git_core.Hash.to_hex(c_drop_h)
+
+        // Completely unreachable dangling blob
+        let _orphan_b = write_loose_object(obj_dir, .Blob, std.bytes.of_str("orphan=$tok_orphan_blob\n"))?
+
+        // Git note under refs/notes/commits annotating c_main_h
+        let note_blob_h = write_loose_object(obj_dir, .Blob, std.bytes.of_str("note=$tok_note\n"))?
+        let t_note_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", c_main_hex, note_blob_h, mut t_note_b)
+        let t_note_h = write_loose_object(obj_dir, .Tree, t_note_b.view_of())?
+        let c_note_h = write_commit_object(
+            obj_dir,
+            t_note_h,
+            Vec.new<bl_git_core.Hash>(),
+            "Notes <notes@example.com> 1700012000 +0000",
+            "Notes added by test\n",
+        )?
+        let c_note_hex = bl_git_core.Hash.to_hex(c_note_h)
+
+        // Nested annotated tag: refs/tags/v1.0 -> tag_outer -> tag_inner -> c_main_h
+        let tag_inner_h = write_tag_object(
+            obj_dir,
+            c_main_h,
+            "commit",
+            "v1.0-inner",
+            "Tagger <tag@example.com> 1700013000 +0000",
+            "inner tag secret $tok_tag_inner\n",
+        )?
+        let tag_outer_h = write_tag_object(
+            obj_dir,
+            tag_inner_h,
+            "tag",
+            "v1.0",
+            "Tagger <tag@example.com> 1700014000 +0000",
+            "outer tag secret $tok_tag_outer\n",
+        )?
+        let tag_outer_hex = bl_git_core.Hash.to_hex(tag_outer_h)
+
+        // Write refs & reflog
+        std.sys.Fs.write(std.path.join(git_dir, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(std.path.join(git_dir, "refs/heads/main"), std.bytes.of_str("$c_main_hex\n"))?
+        std.sys.Fs.write(std.path.join(git_dir, "refs/notes/commits"), std.bytes.of_str("$c_note_hex\n"))?
+        std.sys.Fs.write(std.path.join(git_dir, "refs/tags/v1.0"), std.bytes.of_str("$tag_outer_hex\n"))?
+        let reflog_line = "$c_drop_hex $c_main_hex Dev <dev@example.com> 1700015000 +0000\treset: moving to HEAD~1 ($tok_reflog)\n"
+        std.sys.Fs.write(std.path.join(git_dir, "logs/HEAD"), std.bytes.of_str(reflog_line))?
+
+        // 1. Notes only
+        let opts_notes = GitScanOptions {
+            resources: GitResources { history: false, notes: true, ..GitResources.default() },
+            ..GitScanOptions.default()
+        }
+        let res_notes = scan_git(repo_dir, make_test_scanner()?, opts_notes)
+        assert res_notes.errors.is_empty()
+        assert res_notes.commits_scanned == 0u64
+        assert res_notes.findings.len() == 1u64
+        assert res_notes.findings[0].match_info.value == tok_note
+        assert res_notes.findings[0].attributes.lookup(bl_types.ATTR_RESOURCE) == .Some("git.note")
+        assert res_notes.findings[0].attributes.lookup(bl_types.ATTR_GIT_NOTES_REF) == .Some("refs/notes/commits")
+        assert res_notes.findings[0].attributes.lookup(bl_types.ATTR_GIT_NOTE_TARGET) == .Some(c_main_hex)
+
+        // 2. Tag messages only (outer AND nested inner tag)
+        let opts_tags = GitScanOptions {
+            resources: GitResources { history: false, tag_messages: true, ..GitResources.default() },
+            ..GitScanOptions.default()
+        }
+        let res_tags = scan_git(repo_dir, make_test_scanner()?, opts_tags)
+        assert res_tags.errors.is_empty()
+        assert res_tags.findings.len() == 2u64
+        if find_by_value(res_tags.findings, tok_tag_outer) is .Some(idx) {
+            assert res_tags.findings[idx].attributes.lookup(bl_types.ATTR_RESOURCE) == .Some("git.tag_message")
+            assert res_tags.findings[idx].attributes.lookup(bl_types.ATTR_GIT_TAG_REF) == .Some("refs/tags/v1.0")
+            assert res_tags.findings[idx].attributes.lookup(bl_types.ATTR_GIT_TAG_SOURCE_REF) == .Some("refs/tags/v1.0")
+        } else {
+            assert false
+        }
+        if find_by_value(res_tags.findings, tok_tag_inner) is .Some(idx) {
+            assert res_tags.findings[idx].attributes.lookup(bl_types.ATTR_RESOURCE) == .Some("git.tag_message")
+            assert res_tags.findings[idx].attributes.lookup(bl_types.ATTR_GIT_TAG_REF) is .None
+            assert res_tags.findings[idx].attributes.lookup(bl_types.ATTR_GIT_TAG_SOURCE_REF) == .Some("refs/tags/v1.0")
+        } else {
+            assert false
+        }
+
+        // 3. Reflogs + history -> scans reflog message AND seeds history with dropped commit!
+        let opts_reflogs = GitScanOptions {
+            resources: GitResources { history: true, reflogs: true, ..GitResources.default() },
+            ..GitScanOptions.default()
+        }
+        let res_reflogs = scan_git(repo_dir, make_test_scanner()?, opts_reflogs)
+        assert res_reflogs.errors.is_empty()
+        assert res_reflogs.commits_scanned == 2u64
+        assert has_finding_value(res_reflogs.findings, tok_reflog)
+        assert has_finding_value(res_reflogs.findings, tok_reach)
+        assert has_finding_value(res_reflogs.findings, tok_dropped)
+        if find_by_value(res_reflogs.findings, tok_reflog) is .Some(idx) {
+            assert res_reflogs.findings[idx].attributes.lookup(bl_types.ATTR_RESOURCE) == .Some("git.reflog_message")
+            assert res_reflogs.findings[idx].attributes.lookup(bl_types.ATTR_GIT_REFLOG_REF) == .Some("HEAD")
+        } else {
+            assert false
+        }
+
+        // 4. Unreachable objects only -> finds dropped_b + orphan_b, NOT reach_b or note_blob_h!
+        let opts_unreach = GitScanOptions {
+            resources: GitResources { history: false, unreachable_objects: true, ..GitResources.default() },
+            ..GitScanOptions.default()
+        }
+        let res_unreach = scan_git(repo_dir, make_test_scanner()?, opts_unreach)
+        assert res_unreach.errors.is_empty()
+        assert res_unreach.findings.len() == 2u64
+        assert has_finding_value(res_unreach.findings, tok_orphan_blob)
+        assert has_finding_value(res_unreach.findings, tok_dropped)
+        assert !has_finding_value(res_unreach.findings, tok_reach)
+        assert !has_finding_value(res_unreach.findings, tok_note)
+
+        // 5. All objects -> finds all 4 blobs (reach, dropped, orphan, note)
+        let opts_objs = GitScanOptions {
+            resources: GitResources { history: false, objects: true, ..GitResources.default() },
+            ..GitScanOptions.default()
+        }
+        let res_objs = scan_git(repo_dir, make_test_scanner()?, opts_objs)
+        assert res_objs.errors.is_empty()
+        assert res_objs.findings.len() == 4u64
+        assert has_finding_value(res_objs.findings, tok_reach)
+        assert has_finding_value(res_objs.findings, tok_dropped)
+        assert has_finding_value(res_objs.findings, tok_orphan_blob)
+        assert has_finding_value(res_objs.findings, tok_note)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. PatchCache Exact-LRU Unit Test
+// ---------------------------------------------------------------------------
+
+test "PatchCache hits return cached additions and LRU eviction stays bounded" {
+    let pc = patch_cache_new()
+    defer patch_cache_release(move pc)
+
+    let h1 = bl_git_core.Hash.from_hex("0101010101010101010101010101010101010101")?
+    let h2 = bl_git_core.Hash.from_hex("0202020202020202020202020202020202020202")?
+    let h3 = bl_git_core.Hash.from_hex("0303030303030303030303030303030303030303")?
+
+    let adds: Vec<CachedAddition> = Vec.new()
+    adds.push(CachedAddition { raw: std.bytes.of_str("added line\n"), line: 7u64 })
+    patch_cache_put(pc, h1, h2, move adds, PATCH_CACHE_OVERHEAD + 64u64)
+
+    match patch_cache_get(pc, h1, h3) {
+        .None => {},
+        .Some(s) => {
+            std.sync.Shared.release(move s)
+            assert false
+        },
+    }
+    if patch_cache_get(pc, h1, h2) is .Some(hit) {
+        defer std.sync.Shared.release(move hit)
+        let ok = std.sync.Shared.with(hit, { v =>
+            v.len() == 1u64 && v[0].line == 7u64 && std.bytes.eq(v[0].raw.view_of(), b"added line\n")
+        })
+        assert ok
+    } else {
+        assert false
+    }
+
+    // Force multiple evictions in the same shard (all share xor byte 0 == 0x00)
+    for k in 0u64..10u64 {
+        let b: [u8; 32] = [0u8; 32]
+        b[1] = k.to_u8()
+        let hk = bl_git_core.Hash { bytes: b, len: 20u8 }
+        let payload: Vec<u8> = Vec.with_capacity_u8(100_000u64)
+        for _ in 0u64..100_000u64 {
+            payload.push(65u8)
+        }
+        let v: Vec<CachedAddition> = Vec.new()
+        v.push(CachedAddition { raw: move payload, line: k + 1u64 })
+        patch_cache_put(pc, hk, hk, move v, 100_500u64)
+    }
+
+    // Oldest entry (k == 0) must have been evicted; newest (k == 9) must remain cached!
+    let b0: [u8; 32] = [0u8; 32]
+    let h0 = bl_git_core.Hash { bytes: b0, len: 20u8 }
+    match patch_cache_get(pc, h0, h0) {
+        .None => {},
+        .Some(s) => {
+            std.sync.Shared.release(move s)
+            assert false
+        },
+    }
+
+    let b9: [u8; 32] = [0u8; 32]
+    b9[1] = 9u8
+    let h9 = bl_git_core.Hash { bytes: b9, len: 20u8 }
+    if patch_cache_get(pc, h9, h9) is .Some(hit9) {
+        defer std.sync.Shared.release(move hit9)
+        let line9 = std.sync.Shared.with(hit9, { v => v[0].line })
+        assert line9 == 10u64
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Tree File <-> Dir Transitions, Non-Monotonic Since/Until, & Submodules
+// ---------------------------------------------------------------------------
+
+test "scan_git handles file-to-dir and dir-to-file transitions, non-monotonic timestamps, and submodules" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bl_git_edge_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let repo_dir = tmp.join("edge_repo")?
+        let git_dir = std.path.join(repo_dir, ".git")
+        let obj_dir = std.path.join(git_dir, "objects")
+        std.sys.Fs.make_dir_all(obj_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+        std.sys.Fs.write(
+            std.path.join(git_dir, "config"),
+            std.bytes.of_str("[core]\n\trepositoryformatversion = 0\n"),
+        )?
+
+        let tok_c1 = test_ghp("101010101010101010101010101010101010")
+        let tok_c2 = test_stripe("202020202020202020202020")
+        let tok_c3 = test_ghp("303030303030303030303030303030303030")
+
+        // Commit 1 (timestamp 2000 — NEWER than Commit 2!): file "item" + submodule "sub"
+        let b1 = write_loose_object(obj_dir, .Blob, std.bytes.of_str("c1=$tok_c1\n"))?
+        let sub1 = bl_git_core.Hash.from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        let t1_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", "item", b1, mut t1_b)
+        build_tree_entry("160000", "sub", sub1, mut t1_b)
+        let t1_h = write_loose_object(obj_dir, .Tree, t1_b.view_of())?
+        let c1_h = write_commit_object(
+            obj_dir,
+            t1_h,
+            Vec.new<bl_git_core.Hash>(),
+            "Dev <dev@example.com> 1700002000 +0000",
+            "c1 newer timestamp\n",
+        )?
+
+        // Commit 2 (timestamp 1000 — OLDER than Commit 1!): file "item" becomes dir "item/nested.txt", submodule updated
+        let b2 = write_loose_object(obj_dir, .Blob, std.bytes.of_str("c2=$tok_c2\n"))?
+        let sub_dir_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", "nested.txt", b2, mut sub_dir_b)
+        let sub_dir_h = write_loose_object(obj_dir, .Tree, sub_dir_b.view_of())?
+        let sub2 = bl_git_core.Hash.from_hex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+        let t2_b = std.bytes.Bytes.new()
+        build_tree_entry("40000", "item", sub_dir_h, mut t2_b)
+        build_tree_entry("160000", "sub", sub2, mut t2_b)
+        let t2_h = write_loose_object(obj_dir, .Tree, t2_b.view_of())?
+        let c2_ps: Vec<bl_git_core.Hash> = Vec.new()
+        c2_ps.push(c1_h)
+        let c2_h = write_commit_object(
+            obj_dir,
+            t2_h,
+            c2_ps,
+            "Dev <dev@example.com> 1700001000 +0000",
+            "c2 file->dir transition\n",
+        )?
+
+        // Commit 3 (timestamp 1500): dir "item/" becomes file "item" again!
+        let b3 = write_loose_object(obj_dir, .Blob, std.bytes.of_str("c3=$tok_c3\n"))?
+        let t3_b = std.bytes.Bytes.new()
+        build_tree_entry("100644", "item", b3, mut t3_b)
+        build_tree_entry("160000", "sub", sub2, mut t3_b)
+        let t3_h = write_loose_object(obj_dir, .Tree, t3_b.view_of())?
+        let c3_ps: Vec<bl_git_core.Hash> = Vec.new()
+        c3_ps.push(c2_h)
+        let c3_h = write_commit_object(
+            obj_dir,
+            t3_h,
+            c3_ps,
+            "Dev <dev@example.com> 1700001500 +0000",
+            "c3 dir->file transition\n",
+        )?
+
+        let c3_hex = bl_git_core.Hash.to_hex(c3_h)
+        std.sys.Fs.write(std.path.join(git_dir, "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(std.path.join(git_dir, "refs/heads/main"), std.bytes.of_str("$c3_hex\n"))?
+
+        // Full scan finds all 3 secrets across file->dir and dir->file transitions
+        let res_all = scan_git(repo_dir, make_test_scanner()?, GitScanOptions.default())
+        assert res_all.errors.is_empty()
+        assert res_all.commits_scanned == 3u64
+        assert res_all.findings.len() == 3u64
+        assert has_finding_value(res_all.findings, tok_c1)
+        assert has_finding_value(res_all.findings, tok_c2)
+        assert has_finding_value(res_all.findings, tok_c3)
+        if find_by_value(res_all.findings, tok_c2) is .Some(idx) {
+            assert res_all.findings[idx].location.path == "item/nested.txt"
+        } else {
+            assert false
+        }
+
+        // Non-monotonic timestamp filter: since_unix = 1800 skips c3 (1500) and c2 (1000)
+        // WITHOUT pruning their ancestor c1 (2000)!
+        let opts_since = GitScanOptions {
+            since_unix: .Some(1_700_001_800i64),
+            ..GitScanOptions.default()
+        }
+        let res_since = scan_git(repo_dir, make_test_scanner()?, opts_since)
+        assert res_since.errors.is_empty()
+        assert res_since.commits_scanned == 1u64
+        assert res_since.findings.len() == 1u64
+        assert has_finding_value(res_since.findings, tok_c1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Real-Repository Parity Smoke Tests (guarded by fixture existence)
+// ---------------------------------------------------------------------------
+
+test "real repo parity: git-packed-v2 commits_scanned and bytes_scanned match Go exact counts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let fixture = "/tmp/betterleaks-bench-fixtures/git-packed-v2/repo.git"
+        if (try std.sys.Fs.stat(fixture)) is .Err(_) {
+            return
+        }
+
+        let pf = default_toml_prefilter()
+        let opts_par = GitScanOptions {
+            prefilter_expr: pf.clone(),
+            jobs: 4u64,
+            ..GitScanOptions.default()
+        }
+        let res_par = scan_git(fixture, make_test_scanner()?, opts_par)
+        assert res_par.errors.is_empty()
+        assert res_par.commits_scanned == 2048u64
+        assert res_par.bytes_scanned == 492_647u64
+        assert res_par.skipped_content == 0u64
+
+        let opts_seq = GitScanOptions {
+            prefilter_expr: move pf,
+            jobs: 1u64,
+            ..GitScanOptions.default()
+        }
+        let res_seq = scan_git(fixture, make_test_scanner()?, opts_seq)
+        assert res_seq.errors.is_empty()
+        assert res_seq.commits_scanned == 2048u64
+        assert res_seq.bytes_scanned == 492_647u64
+        assert res_seq.findings.len() == res_par.findings.len()
+    }
+}
+
+test "real repo parity: flask commits_scanned equals 3832 with zero errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() {
+            return
+        }
+        let flask = "$home/Library/Caches/betterleaks/bench-repos/flask"
+        if (try std.sys.Fs.stat(flask)) is .Err(_) {
+            return
+        }
+
+        let opts = GitScanOptions {
+            prefilter_expr: default_toml_prefilter(),
+            jobs: 4u64,
+            ..GitScanOptions.default()
+        }
+        let res = scan_git(flask, make_test_scanner()?, opts)
+        assert res.errors.is_empty()
+        assert res.commits_scanned == 3832u64
+        assert res.bytes_scanned > 0u64
+    }
+}

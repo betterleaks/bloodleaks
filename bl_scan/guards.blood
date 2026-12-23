@@ -1,0 +1,3856 @@
+namespace bl_scan
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+priv const UTF_MAX: i64 = 4i64
+priv const SPAN_LIMIT: i64 = 1048576i64
+priv const MAX_WINDOWS: u64 = 256u64
+priv const MAX_PARSE_DEPTH: u64 = 64u64
+priv const MAX_LITERAL_ALTS: u64 = 64u64
+priv const MAX_LITERAL_ALT_LEN: u64 = 256u64
+priv const MAX_FOLDED_LITERALS: u64 = 1024u64
+priv const MAX_FOLDED_LITERAL_LEN: u64 = 128u64
+priv const MIN_ANCHOR_LEN: u64 = 3u64
+priv const MAX_ANCHORS: u64 = 16u64
+priv const MAX_EXPANDED_BRANCHES: u64 = 24u64
+
+priv const WILDCARD_BYTE: u8 = 0u8
+priv const NL_WILDCARD_BYTE: u8 = 1u8
+
+priv const MAX_GUARD_INSTS: u64 = 2048u64
+priv const MAX_GUARD_STATES: u64 = 1024u64
+priv const MAX_GUARD_BYTES: u64 = 512u64
+priv const DEAD_STATE: u64 = 0u64
+
+// ---------------------------------------------------------------------------
+// ASCII helpers & 128-bit character set
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_ascii_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+@inline
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline
+priv fn fold_ascii_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline
+priv fn is_ascii_punct(b: u8) -> bool {
+    b >= 33u8 && b <= 126u8 && !is_ascii_alnum(b)
+}
+
+@inline
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn bytes_vec_to_str(bs: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len)
+    out.push_bytes(bs)
+    try { out.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(bs) }
+}
+
+priv fn find_bytes_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
+    let m: u64 = needle.len
+    if m == 0u64 {
+        return .Some(0u64)
+    }
+    if m > hay.len {
+        return .None
+    }
+    let limit: u64 = hay.len - m + 1u64
+    let first: u8 = needle[0]
+    let pos: u64 = 0u64
+    while pos < limit {
+        let hit: u64 = std.bytes.find_byte(hay, pos, limit, first)
+        if hit >= limit {
+            return .None
+        }
+        let eq: bool = true
+        let k: u64 = 1u64
+        while k < m {
+            if hay[hit + k] != needle[k] {
+                eq = false
+                break
+            }
+            k = k + 1u64
+        }
+        if eq {
+            return .Some(hit)
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn find_bytes_subslice_from(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if from > hay.len {
+        return .None
+    }
+    match find_bytes_subslice(hay[from..hay.len], needle) {
+        .Some(rel) => .Some(from + rel),
+        .None => .None,
+    }
+}
+
+priv fn rfind_byte_opt(hay: [u8], end_excl: u64, target: u8) -> Option<u64> {
+    let i: u64 = end_excl
+    while i > 0u64 {
+        i = i - 1u64
+        if hay[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy, std.Eq)
+priv struct AsciiSet {
+    lo: u64,
+    hi: u64,
+    has_non_ascii: bool,
+}
+
+priv fn AsciiSet.empty() -> AsciiSet {
+    AsciiSet { lo: 0u64, hi: 0u64, has_non_ascii: false }
+}
+
+@inline
+priv fn AsciiSet.has(s: AsciiSet, b: u8) -> bool {
+    if b >= 128u8 {
+        return s.has_non_ascii
+    }
+    let v: u64 = b.to_u64()
+    if v < 64u64 {
+        ((s.lo >> v) & 1u64) != 0u64
+    } else {
+        ((s.hi >> (v - 64u64)) & 1u64) != 0u64
+    }
+}
+
+@inline
+priv fn AsciiSet.set_byte(mut s: AsciiSet, b: u8) {
+    if b >= 128u8 {
+        s.has_non_ascii = true
+        return
+    }
+    let v: u64 = b.to_u64()
+    if v < 64u64 {
+        s.lo = s.lo | (1u64 << v)
+    } else {
+        s.hi = s.hi | (1u64 << (v - 64u64))
+    }
+}
+
+priv fn AsciiSet.set_range(mut s: AsciiSet, lo_b: u8, hi_incl: u8) {
+    let cur: u64 = lo_b.to_u64()
+    let stop: u64 = hi_incl.to_u64()
+    while cur <= stop && cur < 128u64 {
+        s.set_byte(cur.to_u8())
+        cur = cur + 1u64
+    }
+}
+
+priv fn AsciiSet.single(b: u8) -> AsciiSet {
+    let s: AsciiSet = AsciiSet.empty()
+    s.set_byte(b)
+    s
+}
+
+priv fn AsciiSet.union_with(a: AsciiSet, b: AsciiSet) -> AsciiSet {
+    AsciiSet {
+        lo: a.lo | b.lo,
+        hi: a.hi | b.hi,
+        has_non_ascii: a.has_non_ascii || b.has_non_ascii,
+    }
+}
+
+priv fn AsciiSet.negate(s: AsciiSet) -> AsciiSet {
+    AsciiSet {
+        lo: s.lo ^ std.u64.MAX,
+        hi: s.hi ^ std.u64.MAX,
+        has_non_ascii: !s.has_non_ascii,
+    }
+}
+
+priv fn AsciiSet.fold_ascii(s: AsciiSet) -> AsciiSet {
+    let out: AsciiSet = s
+    // Upper A-Z = 65..90 (bits 1..26 of hi), lower a-z = 97..122 (bits 33..58 of hi).
+    let upper_mask: u64 = ((1u64 << 26u64) - 1u64) << 1u64
+    let lower_mask: u64 = ((1u64 << 26u64) - 1u64) << 33u64
+    let upper_bits: u64 = (s.hi & upper_mask) >> 1u64
+    let lower_bits: u64 = (s.hi & lower_mask) >> 33u64
+    let both: u64 = upper_bits | lower_bits
+    out.hi = out.hi | (both << 1u64) | (both << 33u64)
+    out
+}
+
+@inline
+priv fn AsciiSet.has_newline(s: AsciiSet) -> bool {
+    ((s.lo >> 10u64) & 1u64) != 0u64
+}
+
+@inline
+priv fn popcount_u64(x_in: u64) -> u64 {
+    let x: u64 = x_in
+    let c: u64 = 0u64
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        c = c + 1u64
+    }
+    c
+}
+
+@inline
+priv fn AsciiSet.count_ascii(s: AsciiSet) -> u64 {
+    popcount_u64(s.lo) + popcount_u64(s.hi)
+}
+
+@inline
+priv fn AsciiSet.is_empty_ascii(s: AsciiSet) -> bool {
+    s.lo == 0u64 && s.hi == 0u64
+}
+
+@inline
+priv fn AsciiSet.overlaps_ascii(a: AsciiSet, b: AsciiSet) -> bool {
+    (a.lo & b.lo) != 0u64 || (a.hi & b.hi) != 0u64
+}
+
+priv fn ascii_digit_set() -> AsciiSet {
+    let s: AsciiSet = AsciiSet.empty()
+    s.set_range(48u8, 57u8)
+    s
+}
+
+priv fn ascii_word_set() -> AsciiSet {
+    let s: AsciiSet = AsciiSet.empty()
+    s.set_range(48u8, 57u8)
+    s.set_range(65u8, 90u8)
+    s.set_byte(95u8)
+    s.set_range(97u8, 122u8)
+    s
+}
+
+priv fn ascii_space_set() -> AsciiSet {
+    let s: AsciiSet = AsciiSet.empty()
+    s.set_byte(9u8)
+    s.set_byte(10u8)
+    s.set_byte(11u8)
+    s.set_byte(12u8)
+    s.set_byte(13u8)
+    s.set_byte(32u8)
+    s
+}
+
+priv fn ascii_any_dot(dot_nl: bool) -> AsciiSet {
+    let s: AsciiSet = AsciiSet { lo: std.u64.MAX, hi: std.u64.MAX, has_non_ascii: true }
+    if !dot_nl {
+        s.lo = s.lo ^ (1u64 << 10u64)
+    }
+    s
+}
+
+priv fn posix_class_set(name: [u8]) -> Option<AsciiSet> {
+    let s: AsciiSet = AsciiSet.empty()
+    let name_str: str = bytes_vec_to_str(name)
+    if name_str == "alnum" {
+        s.set_range(48u8, 57u8)
+        s.set_range(65u8, 90u8)
+        s.set_range(97u8, 122u8)
+        return .Some(s)
+    }
+    if name_str == "alpha" {
+        s.set_range(65u8, 90u8)
+        s.set_range(97u8, 122u8)
+        return .Some(s)
+    }
+    if name_str == "ascii" {
+        return .Some(AsciiSet { lo: std.u64.MAX, hi: std.u64.MAX, has_non_ascii: false })
+    }
+    if name_str == "blank" {
+        s.set_byte(9u8)
+        s.set_byte(32u8)
+        return .Some(s)
+    }
+    if name_str == "cntrl" {
+        s.set_range(0u8, 31u8)
+        s.set_byte(127u8)
+        return .Some(s)
+    }
+    if name_str == "digit" {
+        return .Some(ascii_digit_set())
+    }
+    if name_str == "graph" {
+        s.set_range(33u8, 126u8)
+        return .Some(s)
+    }
+    if name_str == "lower" {
+        s.set_range(97u8, 122u8)
+        return .Some(s)
+    }
+    if name_str == "print" {
+        s.set_range(32u8, 126u8)
+        return .Some(s)
+    }
+    if name_str == "punct" {
+        s.set_range(33u8, 47u8)
+        s.set_range(58u8, 64u8)
+        s.set_range(91u8, 96u8)
+        s.set_range(123u8, 126u8)
+        return .Some(s)
+    }
+    if name_str == "space" {
+        return .Some(ascii_space_set())
+    }
+    if name_str == "upper" {
+        s.set_range(65u8, 90u8)
+        return .Some(s)
+    }
+    if name_str == "word" {
+        return .Some(ascii_word_set())
+    }
+    if name_str == "xdigit" {
+        s.set_range(48u8, 57u8)
+        s.set_range(65u8, 70u8)
+        s.set_range(97u8, 102u8)
+        return .Some(s)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Regex AST & Recursive-Descent Perl/RE2 Parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv enum AnchorKind {
+    BeginLine,
+    EndLine,
+    BeginText,
+    EndText,
+    WordBoundary,
+    NoWordBoundary,
+}
+
+priv enum AstNode {
+    Empty,
+    Literal { bytes: Vec<u8>, fold: bool },
+    CharClass { set: AsciiSet },
+    Anchor { kind: AnchorKind },
+    Capture { inner: u64 },
+    Concat { children: Vec<u64> },
+    Alternate { children: Vec<u64> },
+    Repeat { inner: u64, min: u64, max: i64 },
+}
+
+priv struct RegexAst {
+    nodes: Vec<AstNode>,
+    root: u64,
+}
+
+@derive(Copy)
+priv struct ParseFlags {
+    fold: bool,
+    multiline: bool,
+    dot_nl: bool,
+}
+
+priv struct RegexParser {
+    src: Vec<u8>,
+    pos: u64,
+    nodes: Vec<AstNode>,
+    failed: bool,
+    depth: u64,
+}
+
+priv fn RegexParser.push_node(mut p: RegexParser, move node: AstNode) -> u64 {
+    let id: u64 = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn RegexParser.parse_escape_single_byte(mut p: RegexParser) -> Option<u8> {
+    if p.pos >= p.src.len() {
+        p.failed = true
+        return .None
+    }
+    let c: u8 = p.src[p.pos]
+    p.pos = p.pos + 1u64
+    if c == 110u8 { return .Some(10u8) } // \n
+    if c == 114u8 { return .Some(13u8) } // \r
+    if c == 116u8 { return .Some(9u8) }  // \t
+    if c == 102u8 { return .Some(12u8) } // \f
+    if c == 118u8 { return .Some(11u8) } // \v
+    if c == 97u8 { return .Some(7u8) }   // \a
+    if c == 120u8 {
+        // \xNN or \x{H...}
+        if p.pos < p.src.len() && p.src[p.pos] == 123u8 {
+            p.pos = p.pos + 1u64
+            let val: u64 = 0u64
+            let digits: u64 = 0u64
+            while p.pos < p.src.len() && p.src[p.pos] != 125u8 {
+                match hex_val(p.src[p.pos]) {
+                    .Some(h) => {
+                        if digits > 6u64 {
+                            p.failed = true
+                            return .None
+                        }
+                        val = (val << 4u64) | h
+                        digits = digits + 1u64
+                        p.pos = p.pos + 1u64
+                    },
+                    .None => {
+                        p.failed = true
+                        return .None
+                    },
+                }
+            }
+            if digits == 0u64 || p.pos >= p.src.len() || p.src[p.pos] != 125u8 || val >= 128u64 {
+                p.failed = true
+                return .None
+            }
+            p.pos = p.pos + 1u64
+            return .Some(val.to_u8())
+        }
+        if p.pos + 2u64 > p.src.len() {
+            p.failed = true
+            return .None
+        }
+        let .Some(h1) = hex_val(p.src[p.pos]) else { p.failed = true; return .None }
+        let .Some(h2) = hex_val(p.src[p.pos + 1u64]) else { p.failed = true; return .None }
+        p.pos = p.pos + 2u64
+        let val: u64 = (h1 << 4u64) | h2
+        if val >= 128u64 {
+            p.failed = true
+            return .None
+        }
+        return .Some(val.to_u8())
+    }
+    if c < 128u8 && !is_ascii_alnum(c) {
+        return .Some(c)
+    }
+    p.failed = true
+    .None
+}
+
+priv fn RegexParser.parse_class_escape(mut p: RegexParser) -> Option<(Option<u8>, Option<AsciiSet>)> {
+    if p.pos >= p.src.len() {
+        p.failed = true
+        return .None
+    }
+    let c: u8 = p.src[p.pos]
+    if c == 100u8 { p.pos = p.pos + 1u64; return .Some((.None, .Some(ascii_digit_set()))) }
+    if c == 68u8 { p.pos = p.pos + 1u64; return .Some((.None, .Some(ascii_digit_set().negate()))) }
+    if c == 119u8 { p.pos = p.pos + 1u64; return .Some((.None, .Some(ascii_word_set()))) }
+    if c == 87u8 { p.pos = p.pos + 1u64; return .Some((.None, .Some(ascii_word_set().negate()))) }
+    if c == 115u8 { p.pos = p.pos + 1u64; return .Some((.None, .Some(ascii_space_set()))) }
+    if c == 83u8 { p.pos = p.pos + 1u64; return .Some((.None, .Some(ascii_space_set().negate()))) }
+    match p.parse_escape_single_byte() {
+        .Some(b) => .Some((.Some(b), .None)),
+        .None => .None,
+    }
+}
+
+priv fn RegexParser.parse_char_class(mut p: RegexParser, flags: ParseFlags) -> u64 {
+    // Caller consumed '['.
+    let n: u64 = p.src.len()
+    let negated: bool = false
+    if p.pos < n && p.src[p.pos] == 94u8 {
+        negated = true
+        p.pos = p.pos + 1u64
+    }
+    let set: AsciiSet = AsciiSet.empty()
+    let first: bool = true
+    let closed: bool = false
+    while p.pos < n && !p.failed {
+        let b: u8 = p.src[p.pos]
+        if b == 93u8 && !first {
+            p.pos = p.pos + 1u64
+            closed = true
+            break
+        }
+        first = false
+
+        // Check POSIX character class [:name:] or [:^name:].
+        if b == 91u8 && p.pos + 1u64 < n && p.src[p.pos + 1u64] == 58u8 {
+            let scan: u64 = p.pos + 2u64
+            let posix_neg: bool = false
+            if scan < n && p.src[scan] == 94u8 {
+                posix_neg = true
+                scan = scan + 1u64
+            }
+            let name_start: u64 = scan
+            while scan < n && p.src[scan] >= 97u8 && p.src[scan] <= 122u8 {
+                scan = scan + 1u64
+            }
+            if scan > name_start && scan + 1u64 < n && p.src[scan] == 58u8 && p.src[scan + 1u64] == 93u8 {
+                let .Some(ps) = posix_class_set(p.src.view_of()[name_start..scan]) else {
+                    p.failed = true
+                    return 0u64
+                }
+                let final_ps: AsciiSet = if posix_neg { ps.negate() } else { ps }
+                set = set.union_with(final_ps)
+                p.pos = scan + 2u64
+                continue
+            }
+        }
+
+        // Parse single char or class-escape item.
+        let item_byte: Option<u8> = .None
+        if b == 92u8 {
+            p.pos = p.pos + 1u64
+            let .Some(esc) = p.parse_class_escape() else { return 0u64 }
+            if esc.1 is .Some(cs) {
+                set = set.union_with(cs)
+                continue
+            }
+            item_byte = esc.0
+        } else {
+            if b >= 128u8 {
+                p.failed = true
+                return 0u64
+            }
+            p.pos = p.pos + 1u64
+            item_byte = .Some(b)
+        }
+
+        let .Some(lo_b) = item_byte else {
+            p.failed = true
+            return 0u64
+        }
+
+        // Check range lo_b-hi_b (unless '-' is immediately followed by ']').
+        if p.pos + 1u64 < n && p.src[p.pos] == 45u8 && p.src[p.pos + 1u64] != 93u8 {
+            p.pos = p.pos + 1u64 // consume '-'
+            let hi_b: u8 = 0u8
+            if p.src[p.pos] == 92u8 {
+                p.pos = p.pos + 1u64
+                let .Some(esc2) = p.parse_class_escape() else { return 0u64 }
+                let .Some(hb) = esc2.0 else {
+                    p.failed = true
+                    return 0u64
+                }
+                hi_b = hb
+            } else {
+                let hb: u8 = p.src[p.pos]
+                if hb >= 128u8 {
+                    p.failed = true
+                    return 0u64
+                }
+                p.pos = p.pos + 1u64
+                hi_b = hb
+            }
+            if lo_b > hi_b {
+                p.failed = true
+                return 0u64
+            }
+            set.set_range(lo_b, hi_b)
+        } else {
+            set.set_byte(lo_b)
+        }
+    }
+    if !closed || p.failed {
+        p.failed = true
+        return 0u64
+    }
+    if flags.fold {
+        set = set.fold_ascii()
+    }
+    if negated {
+        set = set.negate()
+    }
+    p.push_node(AstNode.CharClass { set })
+}
+
+priv fn RegexParser.try_parse_quantifier_brace(mut p: RegexParser) -> Option<(u64, i64)> {
+    // p.src[p.pos] == '{'
+    let n: u64 = p.src.len()
+    let i: u64 = p.pos + 1u64
+    let min_val: u64 = 0u64
+    let d1: u64 = 0u64
+    while i < n && p.src[i] >= 48u8 && p.src[i] <= 57u8 {
+        if min_val > 100000u64 {
+            p.failed = true
+            return .None
+        }
+        min_val = min_val * 10u64 + (p.src[i] - 48u8).to_u64()
+        d1 = d1 + 1u64
+        i = i + 1u64
+    }
+    if d1 == 0u64 || i >= n {
+        return .None
+    }
+    if p.src[i] == 125u8 {
+        p.pos = i + 1u64
+        return .Some((min_val, min_val.to_i64()))
+    }
+    if p.src[i] != 44u8 {
+        return .None
+    }
+    i = i + 1u64
+    if i < n && p.src[i] == 125u8 {
+        p.pos = i + 1u64
+        return .Some((min_val, -1i64))
+    }
+    let max_val: u64 = 0u64
+    let d2: u64 = 0u64
+    while i < n && p.src[i] >= 48u8 && p.src[i] <= 57u8 {
+        if max_val > 100000u64 {
+            p.failed = true
+            return .None
+        }
+        max_val = max_val * 10u64 + (p.src[i] - 48u8).to_u64()
+        d2 = d2 + 1u64
+        i = i + 1u64
+    }
+    if d2 == 0u64 || i >= n || p.src[i] != 125u8 {
+        return .None
+    }
+    if min_val > max_val {
+        p.failed = true
+        return .None
+    }
+    p.pos = i + 1u64
+    .Some((min_val, max_val.to_i64()))
+}
+
+priv fn RegexParser.parse_group(mut p: RegexParser, outer_flags: ParseFlags) -> Option<u64> {
+    // Caller consumed '('.
+    let n: u64 = p.src.len()
+    if p.depth >= MAX_PARSE_DEPTH {
+        p.failed = true
+        return .None
+    }
+    p.depth = p.depth + 1u64
+    let inner_flags: ParseFlags = outer_flags
+    let is_capture: bool = true
+
+    if p.pos < n && p.src[p.pos] == 63u8 {
+        // (?...)
+        p.pos = p.pos + 1u64
+        if p.pos >= n {
+            p.failed = true
+            p.depth = p.depth - 1u64
+            return .None
+        }
+        let c: u8 = p.src[p.pos]
+        if c == 58u8 {
+            // (?:...)
+            is_capture = false
+            p.pos = p.pos + 1u64
+        } else if c == 80u8 && p.pos + 1u64 < n && p.src[p.pos + 1u64] == 60u8 {
+            // (?P<name>...)
+            p.pos = p.pos + 2u64
+            while p.pos < n && p.src[p.pos] != 62u8 {
+                p.pos = p.pos + 1u64
+            }
+            if p.pos >= n {
+                p.failed = true
+                p.depth = p.depth - 1u64
+                return .None
+            }
+            p.pos = p.pos + 1u64
+        } else if c == 60u8 && p.pos + 1u64 < n && p.src[p.pos + 1u64] != 61u8 && p.src[p.pos + 1u64] != 33u8 {
+            // (?<name>...)
+            p.pos = p.pos + 1u64
+            while p.pos < n && p.src[p.pos] != 62u8 {
+                p.pos = p.pos + 1u64
+            }
+            if p.pos >= n {
+                p.failed = true
+                p.depth = p.depth - 1u64
+                return .None
+            }
+            p.pos = p.pos + 1u64
+        } else {
+            // Flag group (?flags:...) — inline (?flags) is handled in parse_concat.
+            is_capture = false
+            let neg: bool = false
+            let saw_flag: bool = false
+            while p.pos < n {
+                let fb: u8 = p.src[p.pos]
+                if fb == 58u8 {
+                    p.pos = p.pos + 1u64
+                    break
+                } else if fb == 45u8 {
+                    if neg {
+                        p.failed = true
+                        p.depth = p.depth - 1u64
+                        return .None
+                    }
+                    neg = true
+                    p.pos = p.pos + 1u64
+                } else if fb == 105u8 {
+                    inner_flags.fold = !neg
+                    saw_flag = true
+                    p.pos = p.pos + 1u64
+                } else if fb == 109u8 {
+                    inner_flags.multiline = !neg
+                    saw_flag = true
+                    p.pos = p.pos + 1u64
+                } else if fb == 115u8 {
+                    inner_flags.dot_nl = !neg
+                    saw_flag = true
+                    p.pos = p.pos + 1u64
+                } else if fb == 85u8 {
+                    saw_flag = true
+                    p.pos = p.pos + 1u64
+                } else {
+                    p.failed = true
+                    p.depth = p.depth - 1u64
+                    return .None
+                }
+            }
+            if !saw_flag {
+                p.failed = true
+                p.depth = p.depth - 1u64
+                return .None
+            }
+        }
+    }
+
+    let body: u64 = p.parse_alt(inner_flags)
+    if p.failed || p.pos >= n || p.src[p.pos] != 41u8 {
+        p.failed = true
+        p.depth = p.depth - 1u64
+        return .None
+    }
+    p.pos = p.pos + 1u64
+    p.depth = p.depth - 1u64
+    if is_capture {
+        .Some(p.push_node(AstNode.Capture { inner: body }))
+    } else {
+        .Some(body)
+    }
+}
+
+priv fn RegexParser.try_inline_flags(mut p: RegexParser, mut flags: ParseFlags) -> bool {
+    // Check if p.src[p.pos..] starts with (?flags) (closed by ')', NOT ':').
+    let n: u64 = p.src.len()
+    if p.pos + 2u64 >= n || p.src[p.pos] != 40u8 || p.src[p.pos + 1u64] != 63u8 {
+        return false
+    }
+    let scan: u64 = p.pos + 2u64
+    let tmp: ParseFlags = flags
+    let neg: bool = false
+    let saw_flag: bool = false
+    while scan < n {
+        let fb: u8 = p.src[scan]
+        if fb == 41u8 {
+            if !saw_flag {
+                return false
+            }
+            flags = tmp
+            p.pos = scan + 1u64
+            return true
+        }
+        if fb == 58u8 {
+            return false
+        }
+        if fb == 45u8 {
+            if neg { return false }
+            neg = true
+            scan = scan + 1u64
+        } else if fb == 105u8 {
+            tmp.fold = !neg
+            saw_flag = true
+            scan = scan + 1u64
+        } else if fb == 109u8 {
+            tmp.multiline = !neg
+            saw_flag = true
+            scan = scan + 1u64
+        } else if fb == 115u8 {
+            tmp.dot_nl = !neg
+            saw_flag = true
+            scan = scan + 1u64
+        } else if fb == 85u8 {
+            saw_flag = true
+            scan = scan + 1u64
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+priv fn RegexParser.parse_atom(mut p: RegexParser, flags: ParseFlags) -> Option<u64> {
+    let n: u64 = p.src.len()
+    if p.pos >= n {
+        return .None
+    }
+    let b: u8 = p.src[p.pos]
+    if b == 41u8 || b == 124u8 {
+        return .None
+    }
+    if b == 42u8 || b == 43u8 || b == 63u8 {
+        p.failed = true
+        return .None
+    }
+    if b == 40u8 {
+        p.pos = p.pos + 1u64
+        return p.parse_group(flags)
+    }
+    if b == 91u8 {
+        p.pos = p.pos + 1u64
+        let id: u64 = p.parse_char_class(flags)
+        return if p.failed { .None } else { .Some(id) }
+    }
+    if b == 46u8 {
+        p.pos = p.pos + 1u64
+        return .Some(p.push_node(AstNode.CharClass { set: ascii_any_dot(flags.dot_nl) }))
+    }
+    if b == 94u8 {
+        p.pos = p.pos + 1u64
+        let kind: AnchorKind = if flags.multiline { AnchorKind.BeginLine } else { AnchorKind.BeginText }
+        return .Some(p.push_node(AstNode.Anchor { kind }))
+    }
+    if b == 36u8 {
+        p.pos = p.pos + 1u64
+        let kind: AnchorKind = if flags.multiline { AnchorKind.EndLine } else { AnchorKind.EndText }
+        return .Some(p.push_node(AstNode.Anchor { kind }))
+    }
+    if b == 92u8 {
+        p.pos = p.pos + 1u64
+        if p.pos >= n {
+            p.failed = true
+            return .None
+        }
+        let ec: u8 = p.src[p.pos]
+        if ec == 81u8 {
+            // \Q...\E literal quote
+            p.pos = p.pos + 1u64
+            let qbytes: Vec<u8> = Vec.new()
+            while p.pos < n {
+                if p.src[p.pos] == 92u8 && p.pos + 1u64 < n && p.src[p.pos + 1u64] == 69u8 {
+                    p.pos = p.pos + 2u64
+                    break
+                }
+                let qb: u8 = p.src[p.pos]
+                if qb >= 128u8 {
+                    p.failed = true
+                    return .None
+                }
+                qbytes.push(qb)
+                p.pos = p.pos + 1u64
+            }
+            if qbytes.is_empty() {
+                return .Some(p.push_node(AstNode.Empty))
+            }
+            return .Some(p.push_node(AstNode.Literal { bytes: move qbytes, fold: flags.fold }))
+        }
+        if ec == 100u8 { p.pos = p.pos + 1u64; return .Some(p.push_node(AstNode.CharClass { set: ascii_digit_set() })) }
+        if ec == 68u8 { p.pos = p.pos + 1u64; return .Some(p.push_node(AstNode.CharClass { set: ascii_digit_set().negate() })) }
+        if ec == 119u8 { p.pos = p.pos + 1u64; return .Some(p.push_node(AstNode.CharClass { set: ascii_word_set() })) }
+        if ec == 87u8 { p.pos = p.pos + 1u64; return .Some(p.push_node(AstNode.CharClass { set: ascii_word_set().negate() })) }
+        if ec == 115u8 { p.pos = p.pos + 1u64; return .Some(p.push_node(AstNode.CharClass { set: ascii_space_set() })) }
+        if ec == 83u8 { p.pos = p.pos + 1u64; return .Some(p.push_node(AstNode.CharClass { set: ascii_space_set().negate() })) }
+        if ec == 98u8 { p.pos = p.pos + 1u64; return .Some(p.push_node(AstNode.Anchor { kind: AnchorKind.WordBoundary })) }
+        if ec == 66u8 { p.pos = p.pos + 1u64; return .Some(p.push_node(AstNode.Anchor { kind: AnchorKind.NoWordBoundary })) }
+        if ec == 65u8 { p.pos = p.pos + 1u64; return .Some(p.push_node(AstNode.Anchor { kind: AnchorKind.BeginText })) }
+        if ec == 122u8 { p.pos = p.pos + 1u64; return .Some(p.push_node(AstNode.Anchor { kind: AnchorKind.EndText })) }
+        let .Some(lit_b) = p.parse_escape_single_byte() else { return .None }
+        let v: Vec<u8> = Vec.with_capacity(1u64)
+        v.push(lit_b)
+        return .Some(p.push_node(AstNode.Literal { bytes: move v, fold: flags.fold }))
+    }
+    if b >= 128u8 {
+        p.failed = true
+        return .None
+    }
+    p.pos = p.pos + 1u64
+    let v: Vec<u8> = Vec.with_capacity(1u64)
+    v.push(b)
+    .Some(p.push_node(AstNode.Literal { bytes: move v, fold: flags.fold }))
+}
+
+priv fn RegexParser.parse_concat(mut p: RegexParser, initial_flags: ParseFlags) -> u64 {
+    let flags: ParseFlags = initial_flags
+    let items: Vec<u64> = Vec.new()
+    let n: u64 = p.src.len()
+    while p.pos < n && !p.failed {
+        let b: u8 = p.src[p.pos]
+        if b == 41u8 || b == 124u8 {
+            break
+        }
+        if p.try_inline_flags(mut flags) {
+            continue
+        }
+        let .Some(atom_id) = p.parse_atom(flags) else { break }
+        if p.failed {
+            return 0u64
+        }
+
+        // Check optional postfix quantifier.
+        let node_id: u64 = atom_id
+        if p.pos < n {
+            let qb: u8 = p.src[p.pos]
+            if qb == 42u8 {
+                p.pos = p.pos + 1u64
+                if p.pos < n && p.src[p.pos] == 63u8 { p.pos = p.pos + 1u64 }
+                node_id = p.push_node(AstNode.Repeat { inner: atom_id, min: 0u64, max: -1i64 })
+            } else if qb == 43u8 {
+                p.pos = p.pos + 1u64
+                if p.pos < n && p.src[p.pos] == 63u8 { p.pos = p.pos + 1u64 }
+                node_id = p.push_node(AstNode.Repeat { inner: atom_id, min: 1u64, max: -1i64 })
+            } else if qb == 63u8 {
+                p.pos = p.pos + 1u64
+                if p.pos < n && p.src[p.pos] == 63u8 { p.pos = p.pos + 1u64 }
+                node_id = p.push_node(AstNode.Repeat { inner: atom_id, min: 0u64, max: 1i64 })
+            } else if qb == 123u8 {
+                if p.try_parse_quantifier_brace() is .Some(bounds) {
+                    if p.pos < n && p.src[p.pos] == 63u8 { p.pos = p.pos + 1u64 }
+                    node_id = p.push_node(AstNode.Repeat { inner: atom_id, min: bounds.0, max: bounds.1 })
+                } else if p.failed {
+                    return 0u64
+                }
+            }
+            // Reject stacked quantifiers like a**.
+            if node_id != atom_id && p.pos < n {
+                let nb: u8 = p.src[p.pos]
+                if nb == 42u8 || nb == 43u8 || nb == 63u8 {
+                    p.failed = true
+                    return 0u64
+                }
+            }
+        }
+
+        // Drop Empty, flatten nested Concat, and merge adjacent same-fold Literals.
+        match p.nodes[node_id] {
+            .Empty => (),
+            .Concat { children } => {
+                let flat: Vec<u64> = children.clone()
+                for cid in flat {
+                    push_concat_item(mut p, mut items, cid)
+                }
+            },
+            _ => push_concat_item(mut p, mut items, node_id),
+        }
+    }
+    if items.is_empty() {
+        return p.push_node(AstNode.Empty)
+    }
+    if items.len() == 1u64 {
+        return items[0]
+    }
+    p.push_node(AstNode.Concat { children: move items })
+}
+
+priv fn push_concat_item(mut p: RegexParser, mut items: Vec<u64>, node_id: u64) {
+    if !items.is_empty() {
+        let prev_id: u64 = items[items.len() - 1u64]
+        let can_merge: bool = match p.nodes[prev_id] {
+            .Literal { fold: f1, .. } => {
+                match p.nodes[node_id] {
+                    .Literal { fold: f2, .. } => f1 == f2,
+                    _ => false,
+                }
+            },
+            _ => false,
+        }
+        if can_merge {
+            let merged: Vec<u8> = Vec.new()
+            let fold_val: bool = false
+            match p.nodes[prev_id] {
+                .Literal { bytes, fold } => {
+                    fold_val = fold
+                    for b in bytes { merged.push(b) }
+                },
+                _ => (),
+            }
+            match p.nodes[node_id] {
+                .Literal { bytes, .. } => {
+                    for b in bytes { merged.push(b) }
+                },
+                _ => (),
+            }
+            let new_id: u64 = p.push_node(AstNode.Literal { bytes: move merged, fold: fold_val })
+            items[items.len() - 1u64] = new_id
+            return
+        }
+    }
+    items.push(node_id)
+}
+
+priv fn RegexParser.parse_alt(mut p: RegexParser, flags: ParseFlags) -> u64 {
+    let alts: Vec<u64> = Vec.new()
+    let first: u64 = p.parse_concat(flags)
+    if p.failed { return 0u64 }
+    alts.push(first)
+    while p.pos < p.src.len() && p.src[p.pos] == 124u8 && !p.failed {
+        p.pos = p.pos + 1u64
+        let branch: u64 = p.parse_concat(flags)
+        if p.failed { return 0u64 }
+        alts.push(branch)
+    }
+    if alts.len() == 1u64 {
+        return alts[0]
+    }
+    p.push_node(AstNode.Alternate { children: move alts })
+}
+
+priv fn parse_regex_ast(pattern: str) -> Option<RegexAst> {
+    let src: Vec<u8> = std.bytes.of_str(pattern)
+    let p: RegexParser = RegexParser {
+        src: move src,
+        pos: 0u64,
+        nodes: Vec.with_capacity(64u64),
+        failed: false,
+        depth: 0u64,
+    }
+    let root: u64 = p.parse_alt(ParseFlags { fold: false, multiline: false, dot_nl: false })
+    if p.failed || p.pos != p.src.len() {
+        return .None
+    }
+    .Some(RegexAst { nodes: move p.nodes, root })
+}
+
+// ---------------------------------------------------------------------------
+// AST manipulation helpers
+// ---------------------------------------------------------------------------
+
+priv fn strip_captures(ast: RegexAst, node_id: u64) -> u64 {
+    let cur: u64 = node_id
+    loop {
+        match ast.nodes[cur] {
+            .Capture { inner } => { cur = inner },
+            _ => return cur,
+        }
+    }
+}
+
+priv fn flatten_concat_elements(ast: RegexAst, node_id: u64, mut out: Vec<u64>) {
+    let id: u64 = strip_captures(ast, node_id)
+    match ast.nodes[id] {
+        .Concat { children } => {
+            for c in children {
+                flatten_concat_elements(ast, c, mut out)
+            }
+        },
+        .Empty => (),
+        _ => out.push(id),
+    }
+}
+
+priv fn clone_subtree_into(src: RegexAst, node_id: u64, mut dst: Vec<AstNode>) -> u64 {
+    match src.nodes[node_id] {
+        .Empty => {
+            let id: u64 = dst.len()
+            dst.push(AstNode.Empty)
+            id
+        },
+        .Literal { bytes, fold } => {
+            let id: u64 = dst.len()
+            dst.push(AstNode.Literal { bytes: bytes.clone(), fold })
+            id
+        },
+        .CharClass { set } => {
+            let id: u64 = dst.len()
+            dst.push(AstNode.CharClass { set })
+            id
+        },
+        .Anchor { kind } => {
+            let id: u64 = dst.len()
+            dst.push(AstNode.Anchor { kind })
+            id
+        },
+        .Capture { inner } => clone_subtree_into(src, inner, mut dst),
+        .Concat { children } => {
+            let kids: Vec<u64> = Vec.with_capacity(children.len())
+            for c in children {
+                kids.push(clone_subtree_into(src, c, mut dst))
+            }
+            let id: u64 = dst.len()
+            dst.push(AstNode.Concat { children: move kids })
+            id
+        },
+        .Alternate { children } => {
+            let kids: Vec<u64> = Vec.with_capacity(children.len())
+            for c in children {
+                kids.push(clone_subtree_into(src, c, mut dst))
+            }
+            let id: u64 = dst.len()
+            dst.push(AstNode.Alternate { children: move kids })
+            id
+        },
+        .Repeat { inner, min, max } => {
+            let c: u64 = clone_subtree_into(src, inner, mut dst)
+            let id: u64 = dst.len()
+            dst.push(AstNode.Repeat { inner: c, min, max })
+            id
+        },
+    }
+}
+
+priv fn build_concat_ast(src: RegexAst, elems: [u64]) -> RegexAst {
+    let nodes: Vec<AstNode> = Vec.with_capacity(elems.len * 2u64 + 2u64)
+    if elems.len == 0u64 {
+        nodes.push(AstNode.Empty)
+        return RegexAst { nodes: move nodes, root: 0u64 }
+    }
+    if elems.len == 1u64 {
+        let r: u64 = clone_subtree_into(src, elems[0], mut nodes)
+        return RegexAst { nodes: move nodes, root: r }
+    }
+    let kids: Vec<u64> = Vec.with_capacity(elems.len)
+    for e in elems {
+        kids.push(clone_subtree_into(src, e, mut nodes))
+    }
+    let r: u64 = nodes.len()
+    nodes.push(AstNode.Concat { children: move kids })
+    RegexAst { nodes: move nodes, root: r }
+}
+
+priv fn reverse_subtree_into(src: RegexAst, node_id: u64, mut dst: Vec<AstNode>) -> u64 {
+    match src.nodes[node_id] {
+        .Empty => {
+            let id: u64 = dst.len()
+            dst.push(AstNode.Empty)
+            id
+        },
+        .Literal { bytes, fold } => {
+            let rev: Vec<u8> = Vec.with_capacity(bytes.len())
+            let i: u64 = bytes.len()
+            while i > 0u64 {
+                i = i - 1u64
+                rev.push(bytes[i])
+            }
+            let id: u64 = dst.len()
+            dst.push(AstNode.Literal { bytes: move rev, fold })
+            id
+        },
+        .CharClass { set } => {
+            let id: u64 = dst.len()
+            dst.push(AstNode.CharClass { set })
+            id
+        },
+        .Anchor { kind } => {
+            let id: u64 = dst.len()
+            dst.push(AstNode.Anchor { kind })
+            id
+        },
+        .Capture { inner } => reverse_subtree_into(src, inner, mut dst),
+        .Concat { children } => {
+            let kids: Vec<u64> = Vec.with_capacity(children.len())
+            let i: u64 = children.len()
+            while i > 0u64 {
+                i = i - 1u64
+                kids.push(reverse_subtree_into(src, children[i], mut dst))
+            }
+            let id: u64 = dst.len()
+            dst.push(AstNode.Concat { children: move kids })
+            id
+        },
+        .Alternate { children } => {
+            let kids: Vec<u64> = Vec.with_capacity(children.len())
+            for c in children {
+                kids.push(reverse_subtree_into(src, c, mut dst))
+            }
+            let id: u64 = dst.len()
+            dst.push(AstNode.Alternate { children: move kids })
+            id
+        },
+        .Repeat { inner, min, max } => {
+            let c: u64 = reverse_subtree_into(src, inner, mut dst)
+            let id: u64 = dst.len()
+            dst.push(AstNode.Repeat { inner: c, min, max })
+            id
+        },
+    }
+}
+
+priv fn reverse_ast(src: RegexAst) -> RegexAst {
+    let nodes: Vec<AstNode> = Vec.with_capacity(src.nodes.len())
+    let r: u64 = reverse_subtree_into(src, src.root, mut nodes)
+    RegexAst { nodes: move nodes, root: r }
+}
+
+priv fn strip_optional_suffix_node(src: RegexAst, node_id: u64, mut dst: Vec<AstNode>) -> u64 {
+    match src.nodes[node_id] {
+        .Capture { inner } => strip_optional_suffix_node(src, inner, mut dst),
+        .Empty | .Anchor { .. } => {
+            let id: u64 = dst.len()
+            dst.push(AstNode.Empty)
+            id
+        },
+        .Repeat { min, .. } => {
+            if min == 0u64 {
+                let id: u64 = dst.len()
+                dst.push(AstNode.Empty)
+                return id
+            }
+            clone_subtree_into(src, node_id, mut dst)
+        },
+        .Concat { children } => {
+            let keep_len: u64 = children.len()
+            let last_node: Option<u64> = .None
+            while keep_len > 0u64 {
+                let candidate: u64 = strip_optional_suffix_node(src, children[keep_len - 1u64], mut dst)
+                if !(dst[candidate] is .Empty) {
+                    last_node = .Some(candidate)
+                    keep_len = keep_len - 1u64
+                    break
+                }
+                keep_len = keep_len - 1u64
+            }
+            let .Some(tail_id) = last_node else {
+                let id: u64 = dst.len()
+                dst.push(AstNode.Empty)
+                return id
+            }
+            if keep_len == 0u64 {
+                return tail_id
+            }
+            let kids: Vec<u64> = Vec.with_capacity(keep_len + 1u64)
+            for i in 0u64..keep_len {
+                kids.push(clone_subtree_into(src, children[i], mut dst))
+            }
+            kids.push(tail_id)
+            let id: u64 = dst.len()
+            dst.push(AstNode.Concat { children: move kids })
+            id
+        },
+        .Alternate { children } => {
+            let kids: Vec<u64> = Vec.with_capacity(children.len())
+            for c in children {
+                let sub: u64 = strip_optional_suffix_node(src, c, mut dst)
+                if dst[sub] is .Empty {
+                    return sub
+                }
+                kids.push(sub)
+            }
+            let id: u64 = dst.len()
+            dst.push(AstNode.Alternate { children: move kids })
+            id
+        },
+        _ => clone_subtree_into(src, node_id, mut dst),
+    }
+}
+
+priv fn without_optional_suffix(src: RegexAst) -> RegexAst {
+    let nodes: Vec<AstNode> = Vec.with_capacity(src.nodes.len() + 2u64)
+    let r: u64 = strip_optional_suffix_node(src, src.root, mut nodes)
+    RegexAst { nodes: move nodes, root: r }
+}
+
+priv fn ast_matches_empty(ast: RegexAst, node_id: u64) -> bool {
+    match ast.nodes[node_id] {
+        .Empty | .Anchor { .. } => true,
+        .Capture { inner } => ast_matches_empty(ast, inner),
+        .Concat { children } => {
+            for c in children {
+                if !ast_matches_empty(ast, c) {
+                    return false
+                }
+            }
+            true
+        },
+        .Alternate { children } => {
+            for c in children {
+                if ast_matches_empty(ast, c) {
+                    return true
+                }
+            }
+            false
+        },
+        .Repeat { inner, min, .. } => min == 0u64 || ast_matches_empty(ast, inner),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SpanPlan & Window Measurement (port of internal/regexspan/plan.go)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv struct SpanPlan {
+    before_bytes: i64,
+    before_newlines: i64,
+    after_bytes: i64,
+    after_newlines: i64,
+}
+
+@derive(Copy)
+priv struct SpanWidth {
+    bytes: i64,
+    lines: i64,
+}
+
+@inline
+priv fn span_add(a: i64, b: i64) -> i64 {
+    if a < 0i64 || b < 0i64 || a > SPAN_LIMIT - b {
+        -1i64
+    } else {
+        a + b
+    }
+}
+
+@inline
+priv fn span_mul(a: i64, b: i64) -> i64 {
+    if a == 0i64 || b == 0i64 {
+        return 0i64
+    }
+    if a < 0i64 || b < 0i64 || a > SPAN_LIMIT / b {
+        -1i64
+    } else {
+        a * b
+    }
+}
+
+@inline
+priv fn span_widest(a: i64, b: i64) -> i64 {
+    if a < 0i64 || b < 0i64 {
+        -1i64
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn count_nl_bytes(bs: [u8]) -> i64 {
+    let c: i64 = 0i64
+    for b in bs {
+        if b == 10u8 {
+            c = c + 1i64
+        }
+    }
+    c
+}
+
+priv fn measure_node(ast: RegexAst, node_id: u64) -> SpanWidth {
+    match ast.nodes[node_id] {
+        .Literal { bytes, .. } => {
+            SpanWidth {
+                bytes: span_mul(bytes.len().to_i64(), UTF_MAX),
+                lines: count_nl_bytes(bytes.view_of()),
+            }
+        },
+        .CharClass { set } => {
+            SpanWidth {
+                bytes: UTF_MAX,
+                lines: if set.has_newline() { 1i64 } else { 0i64 },
+            }
+        },
+        .Capture { inner } => measure_node(ast, inner),
+        .Repeat { inner, min: _, max } => {
+            if max == 0i64 {
+                return SpanWidth { bytes: 0i64, lines: 0i64 }
+            }
+            let w: SpanWidth = measure_node(ast, inner)
+            if max == 1i64 {
+                return w
+            }
+            SpanWidth {
+                bytes: span_mul(w.bytes, max),
+                lines: span_mul(w.lines, max),
+            }
+        },
+        .Concat { children } => {
+            let total_b: i64 = 0i64
+            let total_l: i64 = 0i64
+            for c in children {
+                let w: SpanWidth = measure_node(ast, c)
+                total_b = span_add(total_b, w.bytes)
+                total_l = span_add(total_l, w.lines)
+            }
+            SpanWidth { bytes: total_b, lines: total_l }
+        },
+        .Alternate { children } => {
+            let total_b: i64 = 0i64
+            let total_l: i64 = 0i64
+            for c in children {
+                let w: SpanWidth = measure_node(ast, c)
+                total_b = span_widest(total_b, w.bytes)
+                total_l = span_widest(total_l, w.lines)
+            }
+            SpanWidth { bytes: total_b, lines: total_l }
+        },
+        _ => SpanWidth { bytes: 0i64, lines: 0i64 },
+    }
+}
+
+priv fn measure_plan(ast: RegexAst, before: [u64], after: [u64]) -> Option<SpanPlan> {
+    let bb: i64 = 0i64
+    let bl: i64 = 0i64
+    for id in before {
+        let w: SpanWidth = measure_node(ast, id)
+        bb = span_add(bb, w.bytes)
+        bl = span_add(bl, w.lines)
+    }
+    if bb < 0i64 && bl < 0i64 {
+        return .None
+    }
+    let ab: i64 = 0i64
+    let al: i64 = 0i64
+    for id in after {
+        let w: SpanWidth = measure_node(ast, id)
+        ab = span_add(ab, w.bytes)
+        al = span_add(al, w.lines)
+    }
+    if ab < 0i64 && al < 0i64 {
+        return .None
+    }
+    .Some(SpanPlan {
+        before_bytes: bb,
+        before_newlines: bl,
+        after_bytes: ab,
+        after_newlines: al,
+    })
+}
+
+priv fn literal_alternatives_slice(ast: RegexAst, ids: [u64]) -> Option<Vec<Vec<u8>>> {
+    let vals: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    vals.push(Vec.new())
+    for id in ids {
+        let .Some(next) = literal_alternatives(ast, id) else { return .None }
+        if next.is_empty() || vals.len() * next.len() > MAX_LITERAL_ALTS {
+            return .None
+        }
+        let joined: Vec<Vec<u8>> = Vec.with_capacity(vals.len() * next.len())
+        for pref in vals {
+            for suf in next {
+                if pref.len() + suf.len() > MAX_LITERAL_ALT_LEN {
+                    return .None
+                }
+                let row: Vec<u8> = Vec.with_capacity(pref.len() + suf.len())
+                for b in pref { row.push(b) }
+                for b in suf { row.push(b) }
+                joined.push(move row)
+            }
+        }
+        vals = move joined
+    }
+    .Some(move vals)
+}
+
+priv fn literal_alternatives(ast: RegexAst, node_id: u64) -> Option<Vec<Vec<u8>>> {
+    match ast.nodes[node_id] {
+        .Literal { bytes, .. } => {
+            for b in bytes {
+                if b >= 128u8 || b == WILDCARD_BYTE || b == NL_WILDCARD_BYTE {
+                    return .None
+                }
+            }
+            let out: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+            out.push(bytes.clone())
+            .Some(move out)
+        },
+        .Empty | .Anchor { .. } => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+            out.push(Vec.new())
+            .Some(move out)
+        },
+        .Capture { inner } => literal_alternatives(ast, inner),
+        .Repeat { inner, min, max } => {
+            if min == 0u64 && max == 1i64 {
+                let .Some(vals) = literal_alternatives(ast, inner) else { return .None }
+                if vals.len() + 1u64 > MAX_LITERAL_ALTS {
+                    return .None
+                }
+                vals.push(Vec.new())
+                return .Some(move vals)
+            }
+            .None
+        },
+        .CharClass { set } => {
+            let cnt: u64 = set.count_ascii()
+            if !set.has_non_ascii && cnt > 0u64 && cnt < 16u64 && !set.has(WILDCARD_BYTE) && !set.has(NL_WILDCARD_BYTE) {
+                let out: Vec<Vec<u8>> = Vec.with_capacity(cnt)
+                for b_u64 in 0u64..128u64 {
+                    let b: u8 = b_u64.to_u8()
+                    if set.has(b) {
+                        let row: Vec<u8> = Vec.with_capacity(1u64)
+                        row.push(b)
+                        out.push(move row)
+                    }
+                }
+                return .Some(move out)
+            }
+            let wc: u8 = if set.has_newline() { NL_WILDCARD_BYTE } else { WILDCARD_BYTE }
+            let row: Vec<u8> = Vec.with_capacity(1u64)
+            row.push(wc)
+            let out: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+            out.push(move row)
+            .Some(move out)
+        },
+        .Concat { children } => literal_alternatives_slice(ast, children.view_of()),
+        .Alternate { children } => {
+            let out: Vec<Vec<u8>> = Vec.new()
+            for c in children {
+                let .Some(next) = literal_alternatives(ast, c) else { return .None }
+                if out.len() + next.len() > MAX_LITERAL_ALTS {
+                    return .None
+                }
+                for item in move next {
+                    out.push(move item)
+                }
+            }
+            .Some(move out)
+        },
+    }
+}
+
+priv fn count_nl_or_wc(bs: [u8]) -> i64 {
+    let c: i64 = 0i64
+    for b in bs {
+        if b == 10u8 || b == NL_WILDCARD_BYTE {
+            c = c + 1i64
+        }
+    }
+    c
+}
+
+priv fn lower_bytes_vec(bs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bs.len)
+    for b in bs {
+        out.push(fold_ascii_byte(b))
+    }
+    out
+}
+
+priv fn analyze_literal_alts(alts: Vec<Vec<u8>>, lower_keywords: [str]) -> Option<SpanPlan> {
+    if alts.is_empty() {
+        return .None
+    }
+    let combined: SpanPlan = SpanPlan {
+        before_bytes: 0i64,
+        before_newlines: 0i64,
+        after_bytes: 0i64,
+        after_newlines: 0i64,
+    }
+    for alt in alts {
+        let low: Vec<u8> = lower_bytes_vec(alt.view_of())
+        let found: bool = for kw in lower_keywords {
+            let kw_b: [u8] = kw
+            if find_bytes_subslice(low.view_of(), kw_b) is .Some(idx) {
+                let head: [u8] = alt.view_of()[0u64..idx]
+                let tail: [u8] = alt.view_of()[(idx + kw_b.len)..alt.len()]
+                let bb: i64 = span_mul(idx.to_i64(), UTF_MAX)
+                let bl: i64 = count_nl_or_wc(head)
+                let ab: i64 = span_mul(tail.len.to_i64(), UTF_MAX)
+                let al: i64 = count_nl_or_wc(tail)
+                combined.before_bytes = span_widest(combined.before_bytes, bb)
+                combined.before_newlines = span_widest(combined.before_newlines, bl)
+                combined.after_bytes = span_widest(combined.after_bytes, ab)
+                combined.after_newlines = span_widest(combined.after_newlines, al)
+                break true
+            }
+        } else { false }
+        if !found {
+            return .None
+        }
+    }
+    .Some(combined)
+}
+
+priv fn analyze_span_node(ast: RegexAst, node_id: u64, lower_keywords: [str]) -> Option<SpanPlan> {
+    if literal_alternatives(ast, node_id) is .Some(alts) {
+        return analyze_literal_alts(alts, lower_keywords)
+    }
+    match ast.nodes[node_id] {
+        .Capture { inner } => analyze_span_node(ast, inner, lower_keywords),
+        .Concat { children } => {
+            let before_b: i64 = 0i64
+            let before_l: i64 = 0i64
+            let n: u64 = children.len()
+            for i in 0u64..n {
+                let end_idx: u64 = i + 1u64
+                let plan_opt: Option<SpanPlan> = analyze_span_node(ast, children[i], lower_keywords)
+                while plan_opt is .None && end_idx < n {
+                    end_idx = end_idx + 1u64
+                    let .Some(alts) = literal_alternatives_slice(ast, children.view_of()[i..end_idx]) else {
+                        break
+                    }
+                    plan_opt = analyze_literal_alts(alts, lower_keywords)
+                }
+                if plan_opt is .Some(p) {
+                    let out: SpanPlan = SpanPlan {
+                        before_bytes: span_add(before_b, p.before_bytes),
+                        before_newlines: span_add(before_l, p.before_newlines),
+                        after_bytes: p.after_bytes,
+                        after_newlines: p.after_newlines,
+                    }
+                    for j in end_idx..n {
+                        let w: SpanWidth = measure_node(ast, children[j])
+                        out.after_bytes = span_add(out.after_bytes, w.bytes)
+                        out.after_newlines = span_add(out.after_newlines, w.lines)
+                    }
+                    if (out.before_bytes >= 0i64 || out.before_newlines >= 0i64)
+                        && (out.after_bytes >= 0i64 || out.after_newlines >= 0i64)
+                    {
+                        return .Some(out)
+                    }
+                }
+                let w: SpanWidth = measure_node(ast, children[i])
+                before_b = span_add(before_b, w.bytes)
+                before_l = span_add(before_l, w.lines)
+                if before_b < 0i64 && before_l < 0i64 {
+                    break
+                }
+            }
+            .None
+        },
+        .Alternate { children } => {
+            if children.is_empty() {
+                return .None
+            }
+            let combined: SpanPlan = SpanPlan {
+                before_bytes: 0i64,
+                before_newlines: 0i64,
+                after_bytes: 0i64,
+                after_newlines: 0i64,
+            }
+            for c in children {
+                let .Some(p) = analyze_span_node(ast, c, lower_keywords) else { return .None }
+                combined.before_bytes = span_widest(combined.before_bytes, p.before_bytes)
+                combined.before_newlines = span_widest(combined.before_newlines, p.before_newlines)
+                combined.after_bytes = span_widest(combined.after_bytes, p.after_bytes)
+                combined.after_newlines = span_widest(combined.after_newlines, p.after_newlines)
+            }
+            .Some(combined)
+        },
+        _ => .None,
+    }
+}
+
+priv fn compile_span_plan(ast: RegexAst, keywords: [str]) -> Option<SpanPlan> {
+    if keywords.len == 0u64 {
+        return .None
+    }
+    let lower_kws: Vec<str> = Vec.with_capacity(keywords.len)
+    for kw in keywords {
+        let kb: [u8] = kw
+        if kb.len == 0u64 {
+            return .None
+        }
+        for b in kb {
+            if b >= 128u8 || b == WILDCARD_BYTE || b == NL_WILDCARD_BYTE {
+                return .None
+            }
+        }
+        lower_kws.push(std.text.lower(kw))
+    }
+    analyze_span_node(ast, ast.root, lower_kws.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Search Anchors (compile_prefix_windows & compile_literal_windows)
+// ---------------------------------------------------------------------------
+
+priv fn trim_right_non_alnum(s: str) -> str {
+    let bs: [u8] = s
+    let end: u64 = bs.len
+    while end > 0u64 && bs[end - 1u64] < 128u8 && !is_ascii_alnum(bs[end - 1u64]) {
+        end = end - 1u64
+    }
+    bytes_vec_to_str(bs[0u64..end])
+}
+
+priv fn compile_prefix_windows(ast: RegexAst, keywords: [str]) -> Option<(SpanPlan, Vec<str>)> {
+    if keywords.len == 0u64 {
+        return .None
+    }
+    let orig_all_ge3: bool = for kw in keywords {
+        if kw.len() < MIN_ANCHOR_LEN {
+            break false
+        }
+    } else { true }
+    let prefixes: Vec<str> = Vec.with_capacity(keywords.len)
+    let seen: Set<str> = Set.new()
+    let changed: bool = false
+    for kw in keywords {
+        let trimmed: str = trim_right_non_alnum(kw)
+        if trimmed != kw {
+            changed = true
+        }
+        if trimmed.is_empty() || (orig_all_ge3 && trimmed.len() < MIN_ANCHOR_LEN) {
+            return .None
+        }
+        let low: str = std.text.lower(trimmed)
+        if !seen.contains(low) {
+            seen.insert(low.clone())
+            prefixes.push(move low)
+        }
+    }
+    if !changed {
+        return .None
+    }
+    let .Some(plan) = compile_span_plan(ast, prefixes.view_of()) else { return .None }
+    .Some((plan, move prefixes))
+}
+
+priv fn anchors_more_selective(cand: [str], cur: [str]) -> bool {
+    if cur.len == 0u64 {
+        return true
+    }
+    let min_cand: u64 = std.u64.MAX
+    for s in cand {
+        if s.len() < min_cand { min_cand = s.len() }
+    }
+    let min_cur: u64 = std.u64.MAX
+    for s in cur {
+        if s.len() < min_cur { min_cur = s.len() }
+    }
+    if min_cand != min_cur {
+        return min_cand > min_cur
+    }
+    cand.len < cur.len
+}
+
+priv fn required_anchors_node(ast: RegexAst, node_id: u64) -> Option<Vec<str>> {
+    match ast.nodes[node_id] {
+        .Literal { bytes, .. } => {
+            if bytes.len() < MIN_ANCHOR_LEN {
+                return .None
+            }
+            let low: Vec<u8> = Vec.with_capacity(bytes.len())
+            for b in bytes {
+                if b >= 128u8 { return .None }
+                low.push(fold_ascii_byte(b))
+            }
+            let out: Vec<str> = Vec.with_capacity(1u64)
+            out.push(bytes_vec_to_str(low.view_of()))
+            .Some(move out)
+        },
+        .Capture { inner } => required_anchors_node(ast, inner),
+        .Repeat { inner, min, .. } => {
+            if min > 0u64 {
+                required_anchors_node(ast, inner)
+            } else {
+                .None
+            }
+        },
+        .Concat { children } => {
+            let best: Vec<str> = Vec.new()
+            for c in children {
+                if required_anchors_node(ast, c) is .Some(a) {
+                    if anchors_more_selective(a.view_of(), best.view_of()) {
+                        best = move a
+                    }
+                }
+            }
+            if best.is_empty() { .None } else { .Some(move best) }
+        },
+        .Alternate { children } => {
+            if children.is_empty() {
+                return .None
+            }
+            let out: Vec<str> = Vec.new()
+            let seen: Set<str> = Set.new()
+            for c in children {
+                let .Some(part) = required_anchors_node(ast, c) else { return .None }
+                for s in move part {
+                    if !seen.contains(s) {
+                        if out.len() >= MAX_ANCHORS {
+                            return .None
+                        }
+                        seen.insert(s.clone())
+                        out.push(move s)
+                    }
+                }
+            }
+            if out.is_empty() { .None } else { .Some(move out) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn compile_literal_windows(ast: RegexAst, keywords: [str]) -> Option<(SpanPlan, Vec<str>)> {
+    if keywords.len == 0u64 {
+        return .None
+    }
+    let .Some(anchors) = required_anchors_node(ast, ast.root) else { return .None }
+    let .Some(plan) = compile_span_plan(ast, anchors.view_of()) else { return .None }
+    .Some((plan, move anchors))
+}
+
+// ---------------------------------------------------------------------------
+// Mandatory Byte & Literal Requirements (port of regexspan.PopulateRequirements)
+// ---------------------------------------------------------------------------
+
+priv struct RuleRequirements {
+    required_byte: u8,
+    required_exact: Vec<str>,
+    required_folded: Vec<str>,
+    required_run_len: u64,
+    required_run_set: AsciiSet,
+}
+
+priv fn rule_requirements_empty() -> RuleRequirements {
+    RuleRequirements {
+        required_byte: 0u8,
+        required_exact: Vec.new(),
+        required_folded: Vec.new(),
+        required_run_len: 0u64,
+        required_run_set: AsciiSet.empty(),
+    }
+}
+
+/// Extracts the longest mandatory ASCII-only char-class run (`min >= 12`) that must appear
+/// in every match of `node_id`. Always conservative: ignores `Alternate`, optional repeats,
+/// and char classes with `has_non_ascii`.
+priv fn mandatory_ascii_run_node(ast: RegexAst, node_id: u64) -> (u64, AsciiSet) {
+    match ast.nodes[node_id] {
+        .Capture { inner } => mandatory_ascii_run_node(ast, inner),
+        .Repeat { inner, min, .. } => {
+            if min == 0u64 {
+                return (0u64, AsciiSet.empty())
+            }
+            let inner_s: u64 = strip_captures(ast, inner)
+            if min >= 12u64 {
+                if ast.nodes[inner_s] is .CharClass { set } {
+                    if !set.has_non_ascii && !set.is_empty_ascii() {
+                        return (min, set)
+                    }
+                }
+            }
+            mandatory_ascii_run_node(ast, inner_s)
+        },
+        .Concat { children } => {
+            let best_len: u64 = 0u64
+            let best_set: AsciiSet = AsciiSet.empty()
+            for c in children {
+                let sub = mandatory_ascii_run_node(ast, c)
+                if sub.0 > best_len {
+                    best_len = sub.0
+                    best_set = sub.1
+                }
+            }
+            (best_len, best_set)
+        },
+        _ => (0u64, AsciiSet.empty()),
+    }
+}
+
+/// Boyer-Moore-style jump scan checking whether `seg` contains at least `min_len` consecutive
+/// bytes in `set` (conservatively treating any non-ASCII byte `>= 128` as matching for UTF-8
+/// case-folding soundness with `ſ`/`K`).
+priv fn contains_ascii_run(seg: [u8], set: AsciiSet, min_len: u64) -> bool {
+    let n: u64 = seg.len
+    if n < min_len {
+        return false
+    }
+    let end: u64 = min_len - 1u64
+    while end < n {
+        let lo: u64 = end + 1u64 - min_len
+        let k: u64 = end
+        let bad: Option<u64> = loop {
+            let b: u8 = seg[k]
+            if b < 128u8 && !set.has(b) {
+                break .Some(k)
+            }
+            if k == lo {
+                break .None
+            }
+            k = k - 1u64
+        }
+        match bad {
+            .None => return true,
+            .Some(bad_pos) => {
+                end = bad_pos + min_len
+            },
+        }
+    }
+    false
+}
+
+priv fn mandatory_punctuation_node(ast: RegexAst, node_id: u64) -> AsciiSet {
+    match ast.nodes[node_id] {
+        .Literal { bytes, .. } => {
+            let s: AsciiSet = AsciiSet.empty()
+            for b in bytes {
+                if is_ascii_punct(b) {
+                    s.set_byte(b)
+                }
+            }
+            s
+        },
+        .Capture { inner } => mandatory_punctuation_node(ast, inner),
+        .Repeat { inner, min, .. } => {
+            if min > 0u64 { mandatory_punctuation_node(ast, inner) } else { AsciiSet.empty() }
+        },
+        .Concat { children } => {
+            let s: AsciiSet = AsciiSet.empty()
+            for c in children {
+                let sub: AsciiSet = mandatory_punctuation_node(ast, c)
+                s.lo = s.lo | sub.lo
+                s.hi = s.hi | sub.hi
+            }
+            s
+        },
+        .Alternate { children } => {
+            if children.is_empty() {
+                return AsciiSet.empty()
+            }
+            let s: AsciiSet = mandatory_punctuation_node(ast, children[0])
+            for i in 1u64..children.len() {
+                let sub: AsciiSet = mandatory_punctuation_node(ast, children[i])
+                s.lo = s.lo & sub.lo
+                s.hi = s.hi & sub.hi
+                if s.is_empty_ascii() {
+                    break
+                }
+            }
+            s
+        },
+        _ => AsciiSet.empty(),
+    }
+}
+
+priv fn intersect_str_vecs(a: [str], b: [str]) -> Vec<str> {
+    if a.len == 0u64 || b.len == 0u64 {
+        return Vec.new()
+    }
+    let out: Vec<str> = Vec.new()
+    for x in a {
+        let in_b: bool = for y in b {
+            if y == x { break true }
+        } else { false }
+        if in_b && !out.contains(x) {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+priv fn mandatory_literals_node(ast: RegexAst, node_id: u64) -> (Vec<str>, Vec<str>) {
+    match ast.nodes[node_id] {
+        .Literal { bytes, fold } => {
+            if bytes.len() < 2u64 {
+                return (Vec.new(), Vec.new())
+            }
+            let has_alpha: bool = false
+            let low: Vec<u8> = Vec.with_capacity(bytes.len())
+            for b in bytes {
+                if b >= 128u8 {
+                    return (Vec.new(), Vec.new())
+                }
+                if is_ascii_alpha(b) {
+                    has_alpha = true
+                }
+                low.push(fold_ascii_byte(b))
+            }
+            if !fold || !has_alpha {
+                let ex: Vec<str> = Vec.with_capacity(1u64)
+                ex.push(bytes_vec_to_str(bytes.view_of()))
+                return (move ex, Vec.new())
+            }
+            let fl: Vec<str> = Vec.with_capacity(1u64)
+            fl.push(bytes_vec_to_str(low.view_of()))
+            (Vec.new(), move fl)
+        },
+        .Capture { inner } => mandatory_literals_node(ast, inner),
+        .Repeat { inner, min, .. } => {
+            if min > 0u64 { mandatory_literals_node(ast, inner) } else { (Vec.new(), Vec.new()) }
+        },
+        .Concat { children } => {
+            let ex: Vec<str> = Vec.new()
+            let fl: Vec<str> = Vec.new()
+            for c in children {
+                let sub = mandatory_literals_node(ast, c)
+                for s in move sub.0 { ex.push(move s) }
+                for s in move sub.1 { fl.push(move s) }
+            }
+            (move ex, move fl)
+        },
+        .Alternate { children } => {
+            if children.is_empty() {
+                return (Vec.new(), Vec.new())
+            }
+            let first = mandatory_literals_node(ast, children[0])
+            let ex: Vec<str> = move first.0
+            let fl: Vec<str> = move first.1
+            if ex.is_empty() && fl.is_empty() {
+                return (move ex, move fl)
+            }
+            for i in 1u64..children.len() {
+                let sub = mandatory_literals_node(ast, children[i])
+                ex = intersect_str_vecs(ex.view_of(), sub.0.view_of())
+                fl = intersect_str_vecs(fl.view_of(), sub.1.view_of())
+                if ex.is_empty() && fl.is_empty() {
+                    break
+                }
+            }
+            (move ex, move fl)
+        },
+        _ => (Vec.new(), Vec.new()),
+    }
+}
+
+priv fn all_keywords_contain(lower_keywords: [str], needle_low: str) -> bool {
+    if lower_keywords.len == 0u64 {
+        return false
+    }
+    for kw in lower_keywords {
+        if !kw.contains(needle_low) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn prune_and_sort_literals(cands: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..cands.len {
+        let lit = cands[i]
+        let redundant: bool = for j in 0u64..cands.len {
+            if i != j && cands[j].len() >= lit.len() && cands[j].contains(lit) {
+                break true
+            }
+        } else { false }
+        if !redundant {
+            out.push(lit.clone())
+        }
+    }
+    out.sort_by { a, b =>
+        if a.len() > b.len() {
+            std.Ordering.Less
+        } else if a.len() < b.len() {
+            std.Ordering.Greater
+        } else if a < b {
+            std.Ordering.Less
+        } else if a > b {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    }
+    out
+}
+
+priv fn populate_requirements(ast: RegexAst, keywords: [str]) -> RuleRequirements {
+    let punct: AsciiSet = mandatory_punctuation_node(ast, ast.root)
+    let lower_kws: Vec<str> = Vec.with_capacity(keywords.len)
+    for kw in keywords {
+        let kb: [u8] = kw
+        for b in kb {
+            if b < 64u8 {
+                punct.lo = punct.lo & (std.u64.MAX ^ (1u64 << b.to_u64()))
+            } else if b < 128u8 {
+                punct.hi = punct.hi & (std.u64.MAX ^ (1u64 << (b.to_u64() - 64u64)))
+            }
+        }
+        lower_kws.push(std.text.lower(kw))
+    }
+    let req_byte: u8 = if punct.lo != 0u64 {
+        std.u64.trailing_zeros(punct.lo).to_u8()
+    } else if punct.hi != 0u64 {
+        (64u64 + std.u64.trailing_zeros(punct.hi)).to_u8()
+    } else {
+        0u8
+    }
+
+    let raw_lits = mandatory_literals_node(ast, ast.root)
+    let cand_exact: Vec<str> = Vec.new()
+    for lit in move raw_lits.0 {
+        if lit.len() < 2u64 {
+            continue
+        }
+        let lb: [u8] = lit
+        let has_alpha: bool = for b in lb {
+            if is_ascii_alpha(b) { break true }
+        } else { false }
+        if !has_alpha && all_keywords_contain(lower_kws.view_of(), std.text.lower(lit)) {
+            continue
+        }
+        if !cand_exact.contains(lit) {
+            cand_exact.push(move lit)
+        }
+    }
+    let exact: Vec<str> = prune_and_sort_literals(cand_exact.view_of())
+
+    let cand_folded: Vec<str> = Vec.new()
+    for lit in move raw_lits.1 {
+        if lit.len() < 2u64 || all_keywords_contain(lower_kws.view_of(), lit) {
+            continue
+        }
+        let covered_by_exact: bool = for ex in exact {
+            if std.text.lower(ex).contains(lit) { break true }
+        } else { false }
+        if !covered_by_exact && !cand_folded.contains(lit) {
+            cand_folded.push(move lit)
+        }
+    }
+    let folded: Vec<str> = prune_and_sort_literals(cand_folded.view_of())
+
+    let run_req = mandatory_ascii_run_node(ast, ast.root)
+
+    RuleRequirements {
+        required_byte: req_byte,
+        required_exact: move exact,
+        required_folded: move folded,
+        required_run_len: run_req.0,
+        required_run_set: run_req.1,
+    }
+}
+
+@inline
+priv fn equal_fold_ascii(hay: [u8], pos: u64, lower_lit: [u8]) -> bool {
+    let i: u64 = 0u64
+    let m: u64 = lower_lit.len
+    while i < m {
+        if fold_ascii_byte(hay[pos + i]) != lower_lit[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Conservative ASCII case-folded substring check matching Go `regexspan.ContainsFoldASCII`.
+priv fn contains_fold_ascii(text: [u8], lower_lit: [u8]) -> bool {
+    let m: u64 = lower_lit.len
+    if m == 0u64 {
+        return true
+    }
+    if text.len < m {
+        return false
+    }
+    let has_s_or_k: bool = false
+    let anchor_idx: Option<u64> = .None
+    for i in 0u64..m {
+        let b: u8 = lower_lit[i]
+        if b == 115u8 || b == 107u8 {
+            has_s_or_k = true
+        }
+        if anchor_idx is .None && !(b >= 97u8 && b <= 122u8) {
+            anchor_idx = .Some(i)
+        }
+    }
+    if anchor_idx is .Some(aidx) {
+        let anchor: u8 = lower_lit[aidx]
+        let tail_len: u64 = m - 1u64 - aidx
+        let i: u64 = 0u64
+        while i < text.len {
+            let pos: u64 = std.bytes.find_byte(text, i, text.len, anchor)
+            if pos >= text.len {
+                return false
+            }
+            if pos >= aidx && pos + tail_len < text.len
+                && equal_fold_ascii(text, pos - aidx, lower_lit[0u64..aidx])
+                && equal_fold_ascii(text, pos + 1u64, lower_lit[(aidx + 1u64)..m])
+            {
+                return true
+            }
+            if has_s_or_k {
+                let lo: u64 = if pos > 3u64 * aidx { pos - 3u64 * aidx } else { 0u64 }
+                let hi_raw: u64 = pos + 1u64 + 3u64 * tail_len
+                let hi: u64 = if hi_raw < text.len { hi_raw } else { text.len }
+                let k: u64 = lo
+                while k < hi {
+                    if text[k] >= 128u8 {
+                        return true
+                    }
+                    k = k + 1u64
+                }
+            }
+            i = pos + 1u64
+        }
+        return false
+    }
+    let c0: u8 = lower_lit[0]
+    let limit: u64 = text.len - m
+    let i: u64 = 0u64
+    while i <= limit {
+        let b: u8 = text[i]
+        if (b | 0x20u8) == c0 {
+            if equal_fold_ascii(text, i + 1u64, lower_lit[1u64..m]) {
+                return true
+            }
+        } else if has_s_or_k && b >= 128u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    if has_s_or_k {
+        let k: u64 = limit + 1u64
+        while k < text.len {
+            if text[k] >= 128u8 {
+                return true
+            }
+            k = k + 1u64
+        }
+    }
+    false
+}
+
+priv fn has_requirements(req: RuleRequirements, seg: [u8]) -> bool {
+    if req.required_byte != 0u8 {
+        if std.bytes.find_byte(seg, 0u64, seg.len, req.required_byte) >= seg.len {
+            return false
+        }
+    }
+    for lit in req.required_exact {
+        let lb: [u8] = lit
+        if find_bytes_subslice(seg, lb) is .None {
+            return false
+        }
+    }
+    for lit in req.required_folded {
+        let lb: [u8] = lit
+        if !contains_fold_ascii(seg, lb) {
+            return false
+        }
+    }
+    if req.required_run_len >= 12u64 {
+        if !contains_ascii_run(seg, req.required_run_set, req.required_run_len) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Folded Literals & AssignmentGuard (port of scan/assignment_guard.go)
+// ---------------------------------------------------------------------------
+
+priv fn folded_literals(ast: RegexAst, node_id: u64) -> Option<Vec<str>> {
+    match ast.nodes[node_id] {
+        .Literal { bytes, .. } => {
+            let low: Vec<u8> = Vec.with_capacity(bytes.len())
+            for b in bytes {
+                if b >= 128u8 { return .None }
+                low.push(fold_ascii_byte(b))
+            }
+            let out: Vec<str> = Vec.with_capacity(1u64)
+            out.push(bytes_vec_to_str(low.view_of()))
+            .Some(move out)
+        },
+        .CharClass { set } => {
+            if set.has_non_ascii {
+                return .None
+            }
+            let seen: AsciiSet = AsciiSet.empty()
+            let out: Vec<str> = Vec.new()
+            for b_u64 in 0u64..128u64 {
+                let b: u8 = b_u64.to_u8()
+                if set.has(b) {
+                    let fb: u8 = fold_ascii_byte(b)
+                    if !seen.has(fb) {
+                        seen.set_byte(fb)
+                        let row: Vec<u8> = Vec.with_capacity(1u64)
+                        row.push(fb)
+                        out.push(bytes_vec_to_str(row.view_of()))
+                    }
+                }
+            }
+            if out.is_empty() { .None } else { .Some(move out) }
+        },
+        .Capture { inner } => folded_literals(ast, inner),
+        .Alternate { children } => {
+            let out: Vec<str> = Vec.new()
+            for c in children {
+                let .Some(part) = folded_literals(ast, c) else { return .None }
+                if out.len() + part.len() > MAX_FOLDED_LITERALS {
+                    return .None
+                }
+                for w in move part {
+                    out.push(move w)
+                }
+            }
+            .Some(move out)
+        },
+        .Concat { children } => {
+            let words: Vec<str> = Vec.with_capacity(1u64)
+            words.push("")
+            for c in children {
+                let .Some(part) = folded_literals(ast, c) else { return .None }
+                if part.is_empty() || words.len() * part.len() > MAX_FOLDED_LITERALS {
+                    return .None
+                }
+                let combined: Vec<str> = Vec.with_capacity(words.len() * part.len())
+                for a in words {
+                    for b in part {
+                        if a.len() + b.len() > MAX_FOLDED_LITERAL_LEN {
+                            return .None
+                        }
+                        combined.push("$a$b")
+                    }
+                }
+                words = move combined
+            }
+            .Some(move words)
+        },
+        _ => .None,
+    }
+}
+
+priv fn guard_rune_set(ast: RegexAst, node_id: u64) -> Option<AsciiSet> {
+    match ast.nodes[node_id] {
+        .CharClass { set } => .Some(set),
+        .Literal { bytes, fold } => {
+            if bytes.len() != 1u64 {
+                return .None
+            }
+            let s: AsciiSet = AsciiSet.single(bytes[0])
+            .Some(if fold { s.fold_ascii() } else { s })
+        },
+        _ => .None,
+    }
+}
+
+priv fn guard_optional_class(ast: RegexAst, node_id: u64) -> Option<(AsciiSet, u64)> {
+    match ast.nodes[node_id] {
+        .Repeat { inner, min, max } => {
+            if min != 0u64 || max < 0i64 || max > 64i64 {
+                return .None
+            }
+            let .Some(set) = guard_rune_set(ast, inner) else { return .None }
+            .Some((set, max.to_u64()))
+        },
+        _ => .None,
+    }
+}
+
+priv fn guard_first_bytes(ast: RegexAst, node_id: u64) -> Option<AsciiSet> {
+    match ast.nodes[node_id] {
+        .Literal { bytes, fold } => {
+            if bytes.is_empty() || bytes[0] >= 128u8 {
+                return .None
+            }
+            let s: AsciiSet = AsciiSet.single(bytes[0])
+            .Some(if fold { s.fold_ascii() } else { s })
+        },
+        .CharClass { set } => {
+            if set.has_non_ascii || set.is_empty_ascii() {
+                return .None
+            }
+            .Some(set)
+        },
+        .Capture { inner } => guard_first_bytes(ast, inner),
+        .Concat { children } => {
+            if children.is_empty() { .None } else { guard_first_bytes(ast, children[0]) }
+        },
+        .Alternate { children } => {
+            if children.is_empty() {
+                return .None
+            }
+            let out: AsciiSet = AsciiSet.empty()
+            for c in children {
+                let .Some(part) = guard_first_bytes(ast, c) else { return .None }
+                out = out.union_with(part)
+            }
+            .Some(out)
+        },
+        .Repeat { inner, min, .. } => {
+            if min > 0u64 { guard_first_bytes(ast, inner) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv struct AssignmentGuard {
+    identifier: AsciiSet,
+    padding: AsciiSet,
+    operator: AsciiSet,
+    identifier_max: u64,
+    padding_max: u64,
+}
+
+priv fn infer_assignment_guard(ast: RegexAst, keywords: [str]) -> Option<AssignmentGuard> {
+    let root: u64 = strip_captures(ast, ast.root)
+    let .Concat { children } = ast.nodes[root] else { return .None }
+    if children.len() < 4u64 {
+        return .None
+    }
+    let .Some(lits) = folded_literals(ast, children[0]) else { return .None }
+    if lits.is_empty() {
+        return .None
+    }
+    let kw_set: Set<str> = Set.new()
+    for kw in keywords {
+        kw_set.insert(std.text.lower(kw))
+    }
+    for lit in lits {
+        if lit.is_empty() || !kw_set.contains(lit) {
+            return .None
+        }
+    }
+    let .Some(id_cls) = guard_optional_class(ast, children[1]) else { return .None }
+    let .Some(pad_cls) = guard_optional_class(ast, children[2]) else { return .None }
+    let .Some(op_set) = guard_first_bytes(ast, children[3]) else { return .None }
+    if op_set.overlaps_ascii(id_cls.0) || op_set.overlaps_ascii(pad_cls.0) {
+        return .None
+    }
+    .Some(AssignmentGuard {
+        identifier: id_cls.0,
+        padding: pad_cls.0,
+        operator: op_set,
+        identifier_max: id_cls.1,
+        padding_max: pad_cls.1,
+    })
+}
+
+priv fn assignment_guard_possible(g: AssignmentGuard, raw: [u8], end: u64) -> bool {
+    let i: u64 = end
+    let n: u64 = raw.len
+    let count: u64 = 0u64
+    while count < g.identifier_max && i < n {
+        let b: u8 = raw[i]
+        if b >= 128u8 { return true }
+        if !g.identifier.has(b) { break }
+        i = i + 1u64
+        count = count + 1u64
+    }
+    count = 0u64
+    while count < g.padding_max && i < n {
+        let b: u8 = raw[i]
+        if b >= 128u8 { return true }
+        if !g.padding.has(b) { break }
+        i = i + 1u64
+        count = count + 1u64
+    }
+    i < n && (raw[i] >= 128u8 || g.operator.has(raw[i]))
+}
+
+// ---------------------------------------------------------------------------
+// ContextGuard & Lazy GuardDFA (port of scan/context_guard.go)
+// ---------------------------------------------------------------------------
+
+priv struct ContextBranchSpec {
+    words: Vec<str>,
+    pattern_ids: Vec<u64>,
+    plan: Option<SpanPlan>,
+    need_wb_before: bool,
+    need_wb_after: bool,
+    before_cands: Vec<RegexAst>,
+    after_cands: Vec<RegexAst>,
+}
+
+priv struct ContextGuardSpec {
+    branches: Vec<ContextBranchSpec>,
+    has_plans: bool,
+    bound: bool,
+}
+
+priv struct GuardDfa {
+    classes: [u8; 128],
+    stride: u64,
+    next: buf<u16>,
+    accept: buf<u8>,
+    start: u64,
+}
+
+priv struct CompiledContextBranch {
+    pattern_ids: Vec<u64>,
+    words: Vec<str>,
+    plan: Option<SpanPlan>,
+    need_wb_before: bool,
+    need_wb_after: bool,
+    before: Option<GuardDfa>,
+    after: Option<GuardDfa>,
+}
+
+priv struct CompiledContextGuard {
+    branches: Vec<CompiledContextBranch>,
+    has_plans: bool,
+    bound: bool,
+}
+
+priv struct KeywordSplit {
+    before: Vec<u64>,
+    after: Vec<u64>,
+    words: Vec<str>,
+}
+
+priv fn keyword_element_words(ast: RegexAst, node_id: u64, words: Set<str>) -> Option<Vec<str>> {
+    let .Some(lits) = folded_literals(ast, node_id) else { return .None }
+    if lits.is_empty() {
+        return .None
+    }
+    for lit in lits {
+        if !words.contains(lit) {
+            return .None
+        }
+    }
+    .Some(move lits)
+}
+
+priv fn split_keyword_literal(
+    mut ast: RegexAst,
+    node_id: u64,
+    words: [str],
+) -> Option<(Option<u64>, Option<u64>, str)> {
+    let id: u64 = strip_captures(ast, node_id)
+    let lit_bytes: Vec<u8> = Vec.new()
+    let lit_fold: bool = false
+    match ast.nodes[id] {
+        .Literal { bytes, fold } => {
+            lit_bytes = bytes.clone()
+            lit_fold = fold
+        },
+        _ => return .None,
+    }
+    let folded: Vec<u8> = Vec.with_capacity(lit_bytes.len())
+    for b in lit_bytes {
+        if b >= 128u8 { return .None }
+        folded.push(fold_ascii_byte(b))
+    }
+    let best_at: Option<u64> = .None
+    let best_len: u64 = 0u64
+    let chosen: str = ""
+    for w in words {
+        let wb: [u8] = w
+        if find_bytes_subslice(folded.view_of(), wb) is .Some(idx) {
+            let better: bool = match best_at {
+                .None => true,
+                .Some(prev_at) => idx < prev_at || (idx == prev_at && wb.len > best_len),
+            }
+            if better {
+                best_at = .Some(idx)
+                best_len = wb.len
+                chosen = w.clone()
+            }
+        }
+    }
+    let .Some(at) = best_at else { return .None }
+    let pre_opt: Option<u64> = if at > 0u64 {
+        let pre_b: Vec<u8> = Vec.with_capacity(at)
+        for k in 0u64..at { pre_b.push(lit_bytes[k]) }
+        let pid: u64 = ast.nodes.len()
+        ast.nodes.push(AstNode.Literal { bytes: move pre_b, fold: lit_fold })
+        .Some(pid)
+    } else {
+        .None
+    }
+    let post_start: u64 = at + best_len
+    let post_opt: Option<u64> = if post_start < lit_bytes.len() {
+        let post_b: Vec<u8> = Vec.with_capacity(lit_bytes.len() - post_start)
+        for k in post_start..lit_bytes.len() { post_b.push(lit_bytes[k]) }
+        let pid: u64 = ast.nodes.len()
+        ast.nodes.push(AstNode.Literal { bytes: move post_b, fold: lit_fold })
+        .Some(pid)
+    } else {
+        .None
+    }
+    .Some((pre_opt, post_opt, move chosen))
+}
+
+priv fn split_at_keyword(
+    mut ast: RegexAst,
+    elements: [u64],
+    word_set: Set<str>,
+    word_list: [str],
+) -> Option<KeywordSplit> {
+    for i in 0u64..elements.len {
+        let e: u64 = elements[i]
+        if keyword_element_words(ast, e, word_set) is .Some(matched) {
+            let bef: Vec<u64> = Vec.with_capacity(i)
+            for k in 0u64..i { bef.push(elements[k]) }
+            let aft: Vec<u64> = Vec.with_capacity(elements.len - i - 1u64)
+            for k in (i + 1u64)..elements.len { aft.push(elements[k]) }
+            return .Some(KeywordSplit { before: move bef, after: move aft, words: move matched })
+        }
+        if split_keyword_literal(mut ast, e, word_list) is .Some(parts) {
+            let bef: Vec<u64> = Vec.with_capacity(i + 1u64)
+            for k in 0u64..i { bef.push(elements[k]) }
+            if parts.0 is .Some(pid) { bef.push(pid) }
+            let aft: Vec<u64> = Vec.with_capacity(elements.len - i)
+            if parts.1 is .Some(pid) { aft.push(pid) }
+            for k in (i + 1u64)..elements.len { aft.push(elements[k]) }
+            let ws: Vec<str> = Vec.with_capacity(1u64)
+            ws.push(move parts.2)
+            return .Some(KeywordSplit { before: move bef, after: move aft, words: move ws })
+        }
+    }
+    .None
+}
+
+priv fn expand_keyword_branches(
+    mut ast: RegexAst,
+    elements: [u64],
+    word_set: Set<str>,
+    word_list: [str],
+) -> Option<Vec<KeywordSplit>> {
+    if split_at_keyword(mut ast, elements, word_set, word_list) is .Some(sp) {
+        let out: Vec<KeywordSplit> = Vec.with_capacity(1u64)
+        out.push(move sp)
+        return .Some(move out)
+    }
+    for i in 0u64..elements.len {
+        let alt_id: u64 = strip_captures(ast, elements[i])
+        let alt_subs: Vec<u64> = match ast.nodes[alt_id] {
+            .Alternate { children } => children.clone(),
+            _ => continue,
+        }
+        if alt_subs.is_empty() || alt_subs.len() > MAX_EXPANDED_BRANCHES {
+            continue
+        }
+        let splits: Vec<KeywordSplit> = Vec.new()
+        let all_ok: bool = for sub in alt_subs {
+            if keyword_element_words(ast, sub, word_set) is .Some(matched) {
+                let bef: Vec<u64> = Vec.with_capacity(i)
+                for k in 0u64..i { bef.push(elements[k]) }
+                let aft: Vec<u64> = Vec.with_capacity(elements.len - i - 1u64)
+                for k in (i + 1u64)..elements.len { aft.push(elements[k]) }
+                splits.push(KeywordSplit { before: move bef, after: move aft, words: move matched })
+                continue
+            }
+            let sub_elems: Vec<u64> = Vec.new()
+            flatten_concat_elements(ast, sub, mut sub_elems)
+            if split_at_keyword(mut ast, sub_elems.view_of(), word_set, word_list) is .Some(sp) {
+                let bef: Vec<u64> = Vec.with_capacity(i + sp.before.len())
+                for k in 0u64..i { bef.push(elements[k]) }
+                for x in sp.before { bef.push(x) }
+                let aft: Vec<u64> = Vec.with_capacity(sp.after.len() + elements.len - i - 1u64)
+                for x in sp.after { aft.push(x) }
+                for k in (i + 1u64)..elements.len { aft.push(elements[k]) }
+                splits.push(KeywordSplit { before: move bef, after: move aft, words: move sp.words })
+                continue
+            }
+            break false
+        } else { true }
+        if all_ok && !splits.is_empty() && splits.len() <= MAX_EXPANDED_BRANCHES {
+            return .Some(move splits)
+        }
+    }
+    .None
+}
+
+priv fn words_all_start_word(words: [str]) -> bool {
+    if words.len == 0u64 { return false }
+    for w in words {
+        let wb: [u8] = w
+        if wb.len == 0u64 || !is_ascii_word(wb[0]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn words_all_end_word(words: [str]) -> bool {
+    if words.len == 0u64 { return false }
+    for w in words {
+        let wb: [u8] = w
+        if wb.len == 0u64 || !is_ascii_word(wb[wb.len - 1u64]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn elems_end_with_word_boundary(ast: RegexAst, elems: [u64]) -> bool {
+    if elems.len == 0u64 { return false }
+    let last: u64 = strip_captures(ast, elems[elems.len - 1u64])
+    match ast.nodes[last] {
+        .Anchor { kind } => kind == AnchorKind.WordBoundary,
+        _ => false,
+    }
+}
+
+priv fn elems_start_with_word_boundary(ast: RegexAst, elems: [u64]) -> bool {
+    if elems.len == 0u64 { return false }
+    let first: u64 = strip_captures(ast, elems[0])
+    match ast.nodes[first] {
+        .Anchor { kind } => kind == AnchorKind.WordBoundary,
+        _ => false,
+    }
+}
+
+priv fn build_context_branches(
+    mut ast: RegexAst,
+    prefix: [u64],
+    alternatives: [u64],
+    rest: [u64],
+    word_set: Set<str>,
+    word_list: [str],
+) -> Option<ContextGuardSpec> {
+    let branches: Vec<ContextBranchSpec> = Vec.new()
+    let has_plans: bool = true
+    let constrained: bool = false
+
+    for alt in alternatives {
+        let elems: Vec<u64> = Vec.new()
+        flatten_concat_elements(ast, alt, mut elems)
+        let .Some(splits) = expand_keyword_branches(mut ast, elems.view_of(), word_set, word_list) else {
+            return .None
+        }
+        if branches.len() + splits.len() > MAX_EXPANDED_BRANCHES {
+            return .None
+        }
+        for sp in move splits {
+            let before_total: Vec<u64> = Vec.with_capacity(prefix.len + sp.before.len())
+            for x in prefix { before_total.push(x) }
+            for x in sp.before { before_total.push(x) }
+
+            let after_total: Vec<u64> = Vec.with_capacity(sp.after.len() + rest.len)
+            for x in sp.after { after_total.push(x) }
+            for x in rest { after_total.push(x) }
+
+            let plan: Option<SpanPlan> = measure_plan(ast, before_total.view_of(), after_total.view_of())
+            if plan is .None {
+                has_plans = false
+            }
+
+            let need_wb_before: bool = elems_end_with_word_boundary(ast, before_total.view_of())
+                && words_all_start_word(sp.words.view_of())
+            let need_wb_after: bool = elems_start_with_word_boundary(ast, after_total.view_of())
+                && words_all_end_word(sp.words.view_of())
+
+            let before_cands: Vec<RegexAst> = Vec.new()
+            if !before_total.is_empty() {
+                let rev: RegexAst = without_optional_suffix(reverse_ast(build_concat_ast(ast, before_total.view_of())))
+                if !ast_matches_empty(rev, rev.root) {
+                    before_cands.push(move rev)
+                }
+                if prefix.len > 0u64 && !sp.before.is_empty() {
+                    let rev2: RegexAst = without_optional_suffix(reverse_ast(build_concat_ast(ast, sp.before.view_of())))
+                    if !ast_matches_empty(rev2, rev2.root) {
+                        before_cands.push(move rev2)
+                    }
+                }
+                // Sound suffix fallback from the last non-empty element when full prefix overflows MAX_GUARD_STATES.
+                let bi: u64 = before_total.len()
+                while bi > 0u64 {
+                    bi = bi - 1u64
+                    if !ast_matches_empty(ast, before_total[bi]) {
+                        if bi > 0u64 {
+                            let rev3: RegexAst = without_optional_suffix(
+                                reverse_ast(build_concat_ast(ast, before_total.view_of()[bi..before_total.len()])),
+                            )
+                            if !ast_matches_empty(rev3, rev3.root) {
+                                before_cands.push(move rev3)
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+
+            let after_cands: Vec<RegexAst> = Vec.new()
+            if rest.len > 0u64 && !after_total.is_empty() {
+                let full: RegexAst = without_optional_suffix(build_concat_ast(ast, after_total.view_of()))
+                if !ast_matches_empty(full, full.root) {
+                    after_cands.push(move full)
+                }
+            }
+            if !sp.after.is_empty() {
+                let tail: RegexAst = without_optional_suffix(build_concat_ast(ast, sp.after.view_of()))
+                if !ast_matches_empty(tail, tail.root) {
+                    after_cands.push(move tail)
+                }
+            }
+            if !after_total.is_empty() {
+                // Sound prefix fallback through the first non-empty element when full tail overflows MAX_GUARD_STATES.
+                for ai in 0u64..after_total.len() {
+                    if !ast_matches_empty(ast, after_total[ai]) {
+                        if ai + 1u64 < after_total.len() {
+                            let head: RegexAst = without_optional_suffix(
+                                build_concat_ast(ast, after_total.view_of()[0u64..(ai + 1u64)]),
+                            )
+                            if !ast_matches_empty(head, head.root) {
+                                after_cands.push(move head)
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+
+            if !before_cands.is_empty() || !after_cands.is_empty() || need_wb_before || need_wb_after {
+                constrained = true
+            }
+
+            branches.push(ContextBranchSpec {
+                words: move sp.words,
+                pattern_ids: Vec.new(),
+                plan,
+                need_wb_before,
+                need_wb_after,
+                before_cands: move before_cands,
+                after_cands: move after_cands,
+            })
+        }
+    }
+
+    if !constrained || branches.is_empty() {
+        return .None
+    }
+    .Some(ContextGuardSpec {
+        branches: move branches,
+        has_plans,
+        bound: false,
+    })
+}
+
+priv fn infer_context_guard(ast_in: RegexAst, keywords: [str]) -> Option<ContextGuardSpec> {
+    if keywords.len == 0u64 {
+        return .None
+    }
+    let word_set: Set<str> = Set.new()
+    let word_list: Vec<str> = Vec.with_capacity(keywords.len)
+    for kw in keywords {
+        if kw.is_empty() {
+            return .None
+        }
+        let low: str = std.text.lower(kw)
+        if !word_set.contains(low) {
+            word_set.insert(low.clone())
+            word_list.push(move low)
+        }
+    }
+
+    // Clone AST nodes so split_keyword_literal can allocate split literals cleanly.
+    let ast: RegexAst = build_concat_ast(ast_in, [ast_in.root])
+    let root: u64 = strip_captures(ast, ast.root)
+
+    if ast.nodes[root] is .Concat { children } {
+        let kids: Vec<u64> = children.clone()
+        for i in 0u64..kids.len() {
+            let alt_id: u64 = strip_captures(ast, kids[i])
+            if ast.nodes[alt_id] is .Alternate { children: alt_children } {
+                let alts_copy: Vec<u64> = alt_children.clone()
+                if build_context_branches(
+                    mut ast,
+                    kids.view_of()[0u64..i],
+                    alts_copy.view_of(),
+                    kids.view_of()[(i + 1u64)..kids.len()],
+                    word_set,
+                    word_list.view_of(),
+                ) is .Some(g) {
+                    return .Some(move g)
+                }
+            }
+        }
+    }
+
+    if ast.nodes[root] is .Alternate { children } {
+        let alts_copy: Vec<u64> = children.clone()
+        return build_context_branches(mut ast, [], alts_copy.view_of(), [], word_set, word_list.view_of())
+    }
+
+    build_context_branches(mut ast, [], [root], [], word_set, word_list.view_of())
+}
+
+priv fn bind_context_guard_patterns(mut spec: ContextGuardSpec, pattern_id_for_word: Map<str, u64>) {
+    let nb: u64 = spec.branches.len()
+    for i in 0u64..nb {
+        let words: Vec<str> = spec.branches[i].words.clone()
+        let pids: Vec<u64> = Vec.with_capacity(words.len())
+        for w in words {
+            if pattern_id_for_word.lookup(w) is .Some(pid) {
+                if !pids.contains(pid) {
+                    pids.push(pid)
+                }
+            }
+        }
+        pids.sort()
+        spec.branches[i].pattern_ids = move pids
+    }
+    spec.bound = true
+}
+
+// ---------------------------------------------------------------------------
+// GuardDFA compiler (Thompson NFA -> ASCII Equivalence Classes -> Subset DFA)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum NfaInst {
+    Match,
+    Nop { out: u32 },
+    Split { out1: u32, out2: u32 },
+    Byte { set: AsciiSet, out: u32 },
+}
+
+priv struct NfaBuilder {
+    insts: Vec<NfaInst>,
+    overflow: bool,
+}
+
+priv fn NfaBuilder.push(mut nb: NfaBuilder, inst: NfaInst) -> u32 {
+    if nb.insts.len() >= MAX_GUARD_INSTS {
+        nb.overflow = true
+        return 0u32
+    }
+    let id: u32 = nb.insts.len().to_u32()
+    nb.insts.push(inst)
+    id
+}
+
+priv fn syntax_size(ast: RegexAst, node_id: u64, cap: u64) -> u64 {
+    if cap == 0u64 {
+        return 0u64
+    }
+    match ast.nodes[node_id] {
+        .Literal { bytes, .. } => {
+            let n: u64 = if bytes.is_empty() { 1u64 } else { bytes.len() }
+            if n < cap { n } else { cap }
+        },
+        .CharClass { .. } => 1u64,
+        .Empty | .Anchor { .. } => 0u64,
+        .Capture { inner } => syntax_size(ast, inner, cap),
+        .Repeat { inner, .. } => syntax_size(ast, inner, cap),
+        .Concat { children } | .Alternate { children } => {
+            let total: u64 = 0u64
+            for c in children {
+                total = total + syntax_size(ast, c, cap - total)
+                if total >= cap {
+                    return cap
+                }
+            }
+            total
+        },
+    }
+}
+
+priv fn compile_nfa_node(
+    ast: RegexAst,
+    node_id: u64,
+    next_pc: u32,
+    max_upper: u64,
+    max_lower: u64,
+    relax_complex: bool,
+    mut nb: NfaBuilder,
+) -> u32 {
+    if nb.overflow {
+        return next_pc
+    }
+    match ast.nodes[node_id] {
+        .Empty | .Anchor { .. } => next_pc,
+        .Capture { inner } => {
+            compile_nfa_node(ast, inner, next_pc, max_upper, max_lower, relax_complex, mut nb)
+        },
+        .CharClass { set } => nb.push(NfaInst.Byte { set, out: next_pc }),
+        .Literal { bytes, fold } => {
+            let cur: u32 = next_pc
+            let i: u64 = bytes.len()
+            while i > 0u64 && !nb.overflow {
+                i = i - 1u64
+                let s: AsciiSet = AsciiSet.single(bytes[i])
+                let final_s: AsciiSet = if fold { s.fold_ascii() } else { s }
+                cur = nb.push(NfaInst.Byte { set: final_s, out: cur })
+            }
+            cur
+        },
+        .Concat { children } => {
+            let cur: u32 = next_pc
+            let i: u64 = children.len()
+            while i > 0u64 && !nb.overflow {
+                i = i - 1u64
+                cur = compile_nfa_node(ast, children[i], cur, max_upper, max_lower, relax_complex, mut nb)
+            }
+            cur
+        },
+        .Alternate { children } => {
+            if children.is_empty() {
+                return next_pc
+            }
+            let n: u64 = children.len()
+            let cur: u32 = compile_nfa_node(ast, children[n - 1u64], next_pc, max_upper, max_lower, relax_complex, mut nb)
+            let i: u64 = n - 1u64
+            while i > 0u64 && !nb.overflow {
+                i = i - 1u64
+                let arm: u32 = compile_nfa_node(ast, children[i], next_pc, max_upper, max_lower, relax_complex, mut nb)
+                cur = nb.push(NfaInst.Split { out1: arm, out2: cur })
+            }
+            cur
+        },
+        .Repeat { inner, min, max } => {
+            // Apply relaxation (only enlarges accepted language -> always sound).
+            let r_min: u64 = min
+            let r_max: i64 = max
+            if relax_complex && r_max != 1i64 && syntax_size(ast, inner, 8u64) > 4u64 {
+                r_min = if r_min == 0u64 { 0u64 } else { 1u64 }
+                r_max = -1i64
+            } else if r_max < 0i64 || r_max.to_u64() > max_upper {
+                if r_min > max_lower { r_min = max_lower }
+                r_max = -1i64
+            }
+
+            let cur: u32 = next_pc
+            if r_max < 0i64 {
+                // Zero-or-more tail loop: split_pc -> (body -> split_pc, next_pc).
+                let split_pc: u32 = nb.push(NfaInst.Nop { out: next_pc })
+                if nb.overflow { return next_pc }
+                let body_pc: u32 = compile_nfa_node(ast, inner, split_pc, max_upper, max_lower, relax_complex, mut nb)
+                if nb.overflow { return next_pc }
+                nb.insts[split_pc.to_u64()] = NfaInst.Split { out1: body_pc, out2: next_pc }
+                cur = split_pc
+            } else {
+                // Optional copies: (r_max - r_min).
+                let opt_cnt: u64 = if r_max.to_u64() > r_min { r_max.to_u64() - r_min } else { 0u64 }
+                let k: u64 = 0u64
+                while k < opt_cnt && !nb.overflow {
+                    let body_pc: u32 = compile_nfa_node(ast, inner, cur, max_upper, max_lower, relax_complex, mut nb)
+                    cur = nb.push(NfaInst.Split { out1: body_pc, out2: cur })
+                    k = k + 1u64
+                }
+            }
+            // Required copies: r_min.
+            let k: u64 = 0u64
+            while k < r_min && !nb.overflow {
+                cur = compile_nfa_node(ast, inner, cur, max_upper, max_lower, relax_complex, mut nb)
+                k = k + 1u64
+            }
+            cur
+        },
+    }
+}
+
+priv fn encode_pcs_key(pcs: [u32]) -> str {
+    // Each PC < MAX_GUARD_INSTS (2048 < 4096 = 64*64) encodes cleanly to 2 printable ASCII bytes!
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pcs.len * 2u64)
+    for pc in pcs {
+        let p: u64 = pc.to_u64()
+        b.push_byte(((p & 63u64) + 33u64).to_u8())
+        b.push_byte((((p >> 6u64) & 63u64) + 33u64).to_u8())
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()) }
+}
+
+priv fn encode_words_key(words: [u64]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(words.len * 11u64)
+    for w in words {
+        let v: u64 = w
+        for _k in 0u64..11u64 {
+            b.push_byte(((v & 63u64) + 33u64).to_u8())
+            v = v >> 6u64
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()) }
+}
+
+priv fn sort_u32_vec(mut v: Vec<u32>) {
+    let n: u64 = v.len()
+    if n < 2u64 { return }
+    if n <= 16u64 {
+        for i in 1u64..n {
+            let x: u32 = v[i]
+            let j: u64 = i
+            while j > 0u64 && v[j - 1u64] > x {
+                v[j] = v[j - 1u64]
+                j = j - 1u64
+            }
+            v[j] = x
+        }
+        return
+    }
+    v.sort()
+}
+
+priv fn compile_guard_dfa_tier(
+    ast: RegexAst,
+    max_upper: u64,
+    max_lower: u64,
+    relax_complex: bool,
+) -> Option<GuardDfa> {
+    let nb: NfaBuilder = NfaBuilder {
+        insts: Vec.with_capacity(64u64),
+        overflow: false,
+    }
+    let match_pc: u32 = nb.push(NfaInst.Match)
+    let start_pc: u32 = compile_nfa_node(ast, ast.root, match_pc, max_upper, max_lower, relax_complex, mut nb)
+    if nb.overflow || nb.insts.is_empty() {
+        return .None
+    }
+    let n: u64 = nb.insts.len()
+    let words: u64 = (n + 63u64) / 64u64
+
+    // consuming[b * words .. (b + 1) * words] is the bitset of NFA instructions consuming ASCII byte b.
+    let consuming: Vec<u64> = Vec.with_capacity(128u64 * words)
+    for _k in 0u64..(128u64 * words) {
+        consuming.push(0u64)
+    }
+    for pc in 0u64..n {
+        if nb.insts[pc] is .Byte { set, .. } {
+            let w_off: u64 = pc >> 6u64
+            let bit: u64 = 1u64 << (pc & 63u64)
+            let lo_mask: u64 = set.lo
+            while lo_mask != 0u64 {
+                let b: u64 = std.u64.trailing_zeros(lo_mask)
+                lo_mask = lo_mask & (lo_mask - 1u64)
+                let idx: u64 = b * words + w_off
+                consuming[idx] = consuming[idx] | bit
+            }
+            let hi_mask: u64 = set.hi
+            while hi_mask != 0u64 {
+                let b: u64 = 64u64 + std.u64.trailing_zeros(hi_mask)
+                hi_mask = hi_mask & (hi_mask - 1u64)
+                let idx: u64 = b * words + w_off
+                consuming[idx] = consuming[idx] | bit
+            }
+        }
+    }
+
+    // Group ASCII bytes with identical instruction bitsets into equivalence classes.
+    let classes: [u8; 128] = [0u8; 128]
+    let col_map: Map<str, u8> = Map.new()
+    let reps: Vec<u8> = Vec.with_capacity(32u64)
+    for b in 0u64..128u64 {
+        let key: str = encode_words_key(consuming.view_of()[(b * words)..((b + 1u64) * words)])
+        match col_map.lookup(key) {
+            .Some(cls) => {
+                classes[b] = cls
+            },
+            .None => {
+                let cls: u8 = reps.len().to_u8()
+                col_map.insert(move key, cls)
+                reps.push(b.to_u8())
+                classes[b] = cls
+            },
+        }
+    }
+    let stride: u64 = reps.len()
+
+    // Reusable epsilon closure buffers.
+    let visited: Vec<u8> = Vec.with_capacity(n)
+    for _k in 0u64..n { visited.push(0u8) }
+    let stack: Vec<u32> = Vec.with_capacity(32u64)
+    let touched: Vec<u32> = Vec.with_capacity(32u64)
+
+    let state_ids: Map<str, u16> = Map.new()
+    let state_sets: Vec<Vec<u32>> = Vec.with_capacity(64u64)
+    state_sets.push(Vec.new()) // state 0 = dead
+    let accept: buf<u8> = std.buf.new<u8>()
+    accept.push(0u8)
+
+    // Compute initial state closure from start_pc.
+    let start_pcs: Vec<u32> = Vec.new()
+    stack.push(start_pc)
+    while !stack.is_empty() {
+        let pc: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        let pcu: u64 = pc.to_u64()
+        if visited[pcu] != 0u8 { continue }
+        visited[pcu] = 1u8
+        touched.push(pc)
+        match nb.insts[pcu] {
+            .Nop { out } => stack.push(out),
+            .Split { out1, out2 } => {
+                stack.push(out2)
+                stack.push(out1)
+            },
+            .Match | .Byte { .. } => start_pcs.push(pc),
+        }
+    }
+    for pc in touched { visited[pc.to_u64()] = 0u8 }
+    touched.clear()
+    sort_u32_vec(mut start_pcs)
+
+    let start_state: u64 = if start_pcs.is_empty() {
+        DEAD_STATE
+    } else {
+        let skey: str = encode_pcs_key(start_pcs.view_of())
+        let is_acc: u8 = for pc in start_pcs {
+            if nb.insts[pc.to_u64()] is .Match { break 1u8 }
+        } else { 0u8 }
+        state_ids.insert(move skey, 1u16)
+        state_sets.push(move start_pcs)
+        accept.push(is_acc)
+        1u64
+    }
+
+    let next_tbl: buf<u16> = std.buf.filled<u16>(stride, 0u16) // dead state row 0
+    let targets: Vec<u32> = Vec.with_capacity(32u64)
+    let closure: Vec<u32> = Vec.with_capacity(32u64)
+
+    let cur_id: u64 = 1u64
+    while cur_id < state_sets.len() {
+        for r_idx in 0u64..stride {
+            let rep_b: u64 = reps[r_idx].to_u64()
+            let base: u64 = rep_b * words
+            targets.clear()
+            for pc in state_sets[cur_id] {
+                let pcu: u64 = pc.to_u64()
+                if (consuming[base + (pcu >> 6u64)] & (1u64 << (pcu & 63u64))) != 0u64 {
+                    if nb.insts[pcu] is .Byte { out, .. } {
+                        targets.push(out)
+                    }
+                }
+            }
+            if targets.is_empty() {
+                next_tbl.push(0u16)
+                continue
+            }
+            // Epsilon closure of targets (reusing `closure` buffer across transitions).
+            closure.clear()
+            for t in targets { stack.push(t) }
+            while !stack.is_empty() {
+                let pc: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
+                let pcu: u64 = pc.to_u64()
+                if visited[pcu] != 0u8 { continue }
+                visited[pcu] = 1u8
+                touched.push(pc)
+                match nb.insts[pcu] {
+                    .Nop { out } => stack.push(out),
+                    .Split { out1, out2 } => {
+                        stack.push(out2)
+                        stack.push(out1)
+                    },
+                    .Match | .Byte { .. } => closure.push(pc),
+                }
+            }
+            for pc in touched { visited[pc.to_u64()] = 0u8 }
+            touched.clear()
+            if closure.is_empty() {
+                next_tbl.push(0u16)
+                continue
+            }
+            sort_u32_vec(mut closure)
+            let ckey: str = encode_pcs_key(closure.view_of())
+            match state_ids.lookup(ckey) {
+                .Some(existing_id) => {
+                    next_tbl.push(existing_id)
+                },
+                .None => {
+                    if state_sets.len() >= MAX_GUARD_STATES {
+                        return .None
+                    }
+                    let new_id: u16 = state_sets.len().to_u16()
+                    let is_acc: u8 = for pc in closure {
+                        if nb.insts[pc.to_u64()] is .Match { break 1u8 }
+                    } else { 0u8 }
+                    state_ids.insert(move ckey, new_id)
+                    state_sets.push(closure.clone())
+                    accept.push(is_acc)
+                    next_tbl.push(new_id)
+                },
+            }
+        }
+        cur_id = cur_id + 1u64
+    }
+
+    .Some(GuardDfa {
+        classes,
+        stride,
+        next: move next_tbl,
+        accept: move accept,
+        start: start_state,
+    })
+}
+
+priv fn compile_guard_dfa_candidates(cands: [RegexAst]) -> Option<GuardDfa> {
+    for cand in cands {
+        if compile_guard_dfa_tier(cand, 24u64, 24u64, true) is .Some(d) { return .Some(move d) }
+        if compile_guard_dfa_tier(cand, 8u64, 8u64, true) is .Some(d) { return .Some(move d) }
+        if compile_guard_dfa_tier(cand, 4u64, 10u64, true) is .Some(d) { return .Some(move d) }
+        if compile_guard_dfa_tier(cand, 4u64, 4u64, true) is .Some(d) { return .Some(move d) }
+    }
+    .None
+}
+
+priv fn compile_context_guard(spec: ContextGuardSpec) -> CompiledContextGuard {
+    let out: Vec<CompiledContextBranch> = Vec.with_capacity(spec.branches.len())
+    for b in spec.branches {
+        let bef: Option<GuardDfa> = if b.before_cands.is_empty() {
+            .None
+        } else {
+            compile_guard_dfa_candidates(b.before_cands.view_of())
+        }
+        let aft: Option<GuardDfa> = if b.after_cands.is_empty() {
+            .None
+        } else {
+            compile_guard_dfa_candidates(b.after_cands.view_of())
+        }
+        out.push(CompiledContextBranch {
+            pattern_ids: b.pattern_ids.clone(),
+            words: b.words.clone(),
+            plan: b.plan,
+            need_wb_before: b.need_wb_before,
+            need_wb_after: b.need_wb_after,
+            before: move bef,
+            after: move aft,
+        })
+    }
+    CompiledContextGuard {
+        branches: move out,
+        has_plans: spec.has_plans,
+        bound: spec.bound,
+    }
+}
+
+@inline
+priv fn GuardDfa.forward(d: GuardDfa, raw: [u8], pos_in: u64) -> bool {
+    let state: u64 = d.start
+    let n: u64 = raw.len
+    let limit: u64 = if n > pos_in && n - pos_in > MAX_GUARD_BYTES {
+        pos_in + MAX_GUARD_BYTES
+    } else {
+        n
+    }
+    let pos: u64 = pos_in
+    loop {
+        if d.accept.get(state) != 0u8 {
+            return true
+        }
+        if pos == n {
+            return false
+        }
+        let b: u8 = raw[pos]
+        if pos == limit || b >= 128u8 {
+            return true
+        }
+        let cls: u64 = d.classes[b.to_u64()].to_u64()
+        state = d.next.get(state * d.stride + cls).to_u64()
+        if state == DEAD_STATE {
+            return false
+        }
+        pos = pos + 1u64
+    }
+}
+
+@inline
+priv fn GuardDfa.backward(d: GuardDfa, raw: [u8], pos_in: u64) -> bool {
+    let state: u64 = d.start
+    let limit: u64 = if pos_in > MAX_GUARD_BYTES { pos_in - MAX_GUARD_BYTES } else { 0u64 }
+    let pos: u64 = pos_in
+    loop {
+        if d.accept.get(state) != 0u8 {
+            return true
+        }
+        if pos == 0u64 {
+            return false
+        }
+        let b: u8 = raw[pos - 1u64]
+        if pos == limit || b >= 128u8 {
+            return true
+        }
+        let cls: u64 = d.classes[b.to_u64()].to_u64()
+        state = d.next.get(state * d.stride + cls).to_u64()
+        if state == DEAD_STATE {
+            return false
+        }
+        pos = pos - 1u64
+    }
+}
+
+@inline
+priv fn branch_accepts_pattern(b: CompiledContextBranch, pat_id: u64) -> bool {
+    for id in b.pattern_ids {
+        if id == pat_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn branch_matches_word(b: CompiledContextBranch, raw: [u8], start: u64, end: u64) -> bool {
+    if b.words.is_empty() {
+        return true
+    }
+    let len: u64 = end - start
+    if len > 64u64 {
+        return true
+    }
+    let buf_b: [u8; 64] = [0u8; 64]
+    for i in 0u64..len {
+        let ch: u8 = raw[start + i]
+        if ch >= 128u8 {
+            return true
+        }
+        buf_b[i] = fold_ascii_byte(ch)
+    }
+    for w in b.words {
+        let wb: [u8] = w
+        if wb.len == len {
+            let eq: bool = for i in 0u64..len {
+                if wb[i] != buf_b[i] {
+                    break false
+                }
+            } else { true }
+            if eq { return true }
+        }
+    }
+    false
+}
+
+@inline
+priv fn branch_checks_pass(b: CompiledContextBranch, raw: [u8], start: u64, end: u64) -> bool {
+    if b.need_wb_before && start > 0u64 && start < raw.len {
+        let prev: u8 = raw[start - 1u64]
+        let cur: u8 = raw[start]
+        if prev < 128u8 && cur < 128u8 && is_ascii_word(cur) && is_ascii_word(prev) {
+            return false
+        }
+    }
+    if b.need_wb_after && end > 0u64 && end < raw.len {
+        let prev: u8 = raw[end - 1u64]
+        let nxt: u8 = raw[end]
+        if prev < 128u8 && nxt < 128u8 && is_ascii_word(prev) && is_ascii_word(nxt) {
+            return false
+        }
+    }
+    if b.before is .Some(bd) {
+        if !bd.backward(raw, start) {
+            return false
+        }
+    }
+    if b.after is .Some(ad) {
+        if !ad.forward(raw, end) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn context_guard_possible(
+    g: CompiledContextGuard,
+    pat_id: u64,
+    raw: [u8],
+    start: u64,
+    end: u64,
+) -> bool {
+    for b in g.branches {
+        if g.bound {
+            if !branch_accepts_pattern(b, pat_id) { continue }
+        } else if !branch_matches_word(b, raw, start, end) {
+            continue
+        }
+        if branch_checks_pass(b, raw, start, end) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// LiteralGuard (port of scan/context_guard.go:literalGuard)
+// ---------------------------------------------------------------------------
+
+priv struct LiteralGuardSpec {
+    lit: str,
+    before_cands: Vec<RegexAst>,
+    after_cands: Vec<RegexAst>,
+    plan: Option<SpanPlan>,
+}
+
+priv struct CompiledLiteralGuard {
+    lit: str,
+    before: Option<GuardDfa>,
+    after: Option<GuardDfa>,
+    plan: Option<SpanPlan>,
+}
+
+priv fn exact_ascii_literal_str(ast: RegexAst, node_id: u64) -> Option<str> {
+    match ast.nodes[node_id] {
+        .Literal { bytes, fold } => {
+            if bytes.len() < 2u64 {
+                return .None
+            }
+            let has_alpha: bool = false
+            for b in bytes {
+                if b >= 128u8 { return .None }
+                if is_ascii_alpha(b) { has_alpha = true }
+            }
+            if fold && has_alpha {
+                return .None
+            }
+            .Some(bytes_vec_to_str(bytes.view_of()))
+        },
+        _ => .None,
+    }
+}
+
+priv fn required_exact_literal(ast: RegexAst) -> Option<(str, Vec<u64>, Vec<u64>)> {
+    let root: u64 = strip_captures(ast, ast.root)
+    let .Concat { children } = ast.nodes[root] else { return .None }
+    let best_lit: str = ""
+    let best_bef: Vec<u64> = Vec.new()
+    let best_aft: Vec<u64> = Vec.new()
+
+    for i in 0u64..children.len() {
+        let s: u64 = strip_captures(ast, children[i])
+        if exact_ascii_literal_str(ast, s) is .Some(l) {
+            if l.len() > best_lit.len() {
+                best_lit = move l
+                best_bef = Vec.with_capacity(i)
+                for k in 0u64..i { best_bef.push(children[k]) }
+                best_aft = Vec.with_capacity(children.len() - i - 1u64)
+                for k in (i + 1u64)..children.len() { best_aft.push(children[k]) }
+            }
+            continue
+        }
+        if ast.nodes[s] is .Concat { children: inner_kids } {
+            for j in 0u64..inner_kids.len() {
+                let inner_s: u64 = strip_captures(ast, inner_kids[j])
+                if exact_ascii_literal_str(ast, inner_s) is .Some(l) {
+                    if l.len() > best_lit.len() {
+                        best_lit = move l
+                        best_bef = Vec.with_capacity(i + j)
+                        for k in 0u64..i { best_bef.push(children[k]) }
+                        for k in 0u64..j { best_bef.push(inner_kids[k]) }
+                        best_aft = Vec.with_capacity((inner_kids.len() - j - 1u64) + (children.len() - i - 1u64))
+                        for k in (j + 1u64)..inner_kids.len() { best_aft.push(inner_kids[k]) }
+                        for k in (i + 1u64)..children.len() { best_aft.push(children[k]) }
+                    }
+                }
+            }
+        }
+    }
+    if best_lit.len() < 2u64 {
+        return .None
+    }
+    .Some((move best_lit, move best_bef, move best_aft))
+}
+
+priv fn infer_literal_guard(ast: RegexAst) -> Option<LiteralGuardSpec> {
+    let .Some(req) = required_exact_literal(ast) else { return .None }
+    let lit: str = move req.0
+    let before: Vec<u64> = move req.1
+    let after: Vec<u64> = move req.2
+
+    let before_cands: Vec<RegexAst> = Vec.new()
+    if !before.is_empty() {
+        let rev: RegexAst = without_optional_suffix(reverse_ast(build_concat_ast(ast, before.view_of())))
+        if !ast_matches_empty(rev, rev.root) {
+            before_cands.push(move rev)
+        }
+        let i: u64 = before.len()
+        while i > 0u64 {
+            i = i - 1u64
+            if !ast_matches_empty(ast, before[i]) {
+                let rev2: RegexAst = without_optional_suffix(reverse_ast(build_concat_ast(ast, before.view_of()[i..before.len()])))
+                if !ast_matches_empty(rev2, rev2.root) {
+                    before_cands.push(move rev2)
+                }
+                break
+            }
+        }
+    }
+
+    let after_cands: Vec<RegexAst> = Vec.new()
+    if !after.is_empty() {
+        let full: RegexAst = without_optional_suffix(build_concat_ast(ast, after.view_of()))
+        if !ast_matches_empty(full, full.root) {
+            after_cands.push(move full)
+        }
+        for i in 0u64..after.len() {
+            if !ast_matches_empty(ast, after[i]) {
+                let head: RegexAst = without_optional_suffix(build_concat_ast(ast, after.view_of()[0u64..(i + 1u64)]))
+                if !ast_matches_empty(head, head.root) {
+                    after_cands.push(move head)
+                }
+                break
+            }
+        }
+    }
+
+    let plan: Option<SpanPlan> = measure_plan(ast, before.view_of(), after.view_of())
+    if before_cands.is_empty() && after_cands.is_empty() && plan is .None {
+        return .None
+    }
+    .Some(LiteralGuardSpec {
+        lit: move lit,
+        before_cands: move before_cands,
+        after_cands: move after_cands,
+        plan,
+    })
+}
+
+priv fn compile_literal_guard(spec: LiteralGuardSpec) -> CompiledLiteralGuard {
+    let bef: Option<GuardDfa> = if spec.before_cands.is_empty() {
+        .None
+    } else {
+        compile_guard_dfa_candidates(spec.before_cands.view_of())
+    }
+    let aft: Option<GuardDfa> = if spec.after_cands.is_empty() {
+        .None
+    } else {
+        compile_guard_dfa_candidates(spec.after_cands.view_of())
+    }
+    CompiledLiteralGuard {
+        lit: spec.lit.clone(),
+        before: move bef,
+        after: move aft,
+        plan: spec.plan,
+    }
+}
+
+priv fn literal_guard_possible(g: CompiledLiteralGuard, raw: [u8]) -> bool {
+    let lb: [u8] = g.lit
+    let pos: u64 = 0u64
+    while pos < raw.len {
+        let .Some(start) = find_bytes_subslice_from(raw, pos, lb) else { return false }
+        let end: u64 = start + lb.len
+        let ok_b: bool = match g.before {
+            .Some(d) => d.backward(raw, start),
+            .None => true,
+        }
+        let ok_a: bool = if ok_b {
+            match g.after {
+                .Some(d) => d.forward(raw, end),
+                .None => true,
+            }
+        } else {
+            false
+        }
+        if ok_a {
+            return true
+        }
+        pos = start + 1u64
+    }
+    false
+}
+
+priv fn literal_guard_collect_windows(g: CompiledLiteralGuard, raw: [u8], mut w: RuleWindows) {
+    let .Some(plan) = g.plan else { return }
+    let lb: [u8] = g.lit
+    let pos: u64 = 0u64
+    while pos < raw.len {
+        let .Some(start) = find_bytes_subslice_from(raw, pos, lb) else { return }
+        let end: u64 = start + lb.len
+        let ok_b: bool = match g.before {
+            .Some(d) => d.backward(raw, start),
+            .None => true,
+        }
+        let ok_a: bool = if ok_b {
+            match g.after {
+                .Some(d) => d.forward(raw, end),
+                .None => true,
+            }
+        } else {
+            false
+        }
+        if ok_a {
+            rule_windows_add(mut w, raw, start, end, plan)
+        }
+        pos = start + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path Suffix Prefilter (port of scan/path_suffix.go)
+// ---------------------------------------------------------------------------
+
+priv fn compile_path_suffixes(pattern: str) -> Vec<str> {
+    let .Some(ast) = parse_regex_ast(pattern) else { return Vec.new() }
+    let root: u64 = strip_captures(ast, ast.root)
+    let .Concat { children } = ast.nodes[root] else { return Vec.new() }
+    let n: u64 = children.len()
+    if n < 2u64 {
+        return Vec.new()
+    }
+    let last_id: u64 = strip_captures(ast, children[n - 1u64])
+    match ast.nodes[last_id] {
+        .Anchor { kind } => {
+            if kind != AnchorKind.EndText {
+                return Vec.new()
+            }
+        },
+        _ => return Vec.new(),
+    }
+    let suffixes: Vec<str> = Vec.new()
+    let start: u64 = n - 1u64
+    while start > 0u64 {
+        start = start - 1u64
+        let sub_ast: RegexAst = build_concat_ast(ast, children.view_of()[start..(n - 1u64)])
+        let .Some(words) = folded_literals(sub_ast, sub_ast.root) else { break }
+        let has_empty: bool = for w in words {
+            if w.is_empty() { break true }
+        } else { false }
+        if has_empty {
+            return Vec.new()
+        }
+        suffixes = move words
+    }
+    suffixes
+}
+
+priv fn path_suffix_possible(path: str, suffixes: [str]) -> bool {
+    if suffixes.len == 0u64 {
+        return true
+    }
+    let pb: [u8] = path
+    for suf in suffixes {
+        let sb: [u8] = suf
+        if sb.len > pb.len {
+            continue
+        }
+        let possible: bool = for i in 1u64..=sb.len {
+            let b: u8 = pb[pb.len - i]
+            if b >= 128u8 {
+                return true
+            }
+            if fold_ascii_byte(b) != sb[sb.len - i] {
+                break false
+            }
+        } else { true }
+        if possible {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// RuleWindows accumulator (port of internal/regexspan/windows.go)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv struct ByteSpan {
+    start: u64,
+    end: u64,
+}
+
+priv struct RuleWindows {
+    spans: Vec<ByteSpan>,
+    first_newline: u64,
+    last_newline: u64,
+    prev_curr_line_start: u64,
+    prev_line_end: u64,
+    prev_line_result: u64,
+    prev_line_newlines: i64,
+    next_line_newlines: i64,
+    has_prev_line: bool,
+    has_next_line: bool,
+}
+
+priv fn rule_windows_new() -> RuleWindows {
+    RuleWindows {
+        spans: Vec.new(),
+        first_newline: 0u64,
+        last_newline: 0u64,
+        prev_curr_line_start: 0u64,
+        prev_line_end: 0u64,
+        prev_line_result: 0u64,
+        prev_line_newlines: 0i64,
+        next_line_newlines: 0i64,
+        has_prev_line: false,
+        has_next_line: false,
+    }
+}
+
+priv fn rule_windows_reset(mut w: RuleWindows) {
+    if w.spans.cap() > 64u64 {
+        w.spans = Vec.new()
+    } else {
+        w.spans.clear()
+    }
+    w.first_newline = 0u64
+    w.last_newline = 0u64
+    w.prev_curr_line_start = 0u64
+    w.prev_line_end = 0u64
+    w.prev_line_result = 0u64
+    w.prev_line_newlines = 0i64
+    w.next_line_newlines = 0i64
+    w.has_prev_line = false
+    w.has_next_line = false
+}
+
+priv fn rule_windows_add(mut w: RuleWindows, text: [u8], start_in: u64, end_in: u64, plan: SpanPlan) {
+    let n: u64 = text.len
+    if w.spans.len() == 1u64 && w.spans[0].start == 0u64 && w.spans[0].end == n {
+        return
+    }
+    let start: u64 = if plan.before_bytes >= 0i64 {
+        let sub: u64 = plan.before_bytes.to_u64() + UTF_MAX.to_u64()
+        if start_in > sub { start_in - sub } else { 0u64 }
+    } else {
+        if !w.has_prev_line
+            || start_in < w.prev_curr_line_start
+            || start_in > w.prev_line_end
+            || w.prev_line_newlines != plan.before_newlines
+        {
+            let prev: Option<u64> = rfind_byte_opt(text, start_in, 10u8)
+            let curr_line_start: u64 = match prev {
+                .Some(p) => p + 1u64,
+                .None => 0u64,
+            }
+            w.prev_line_end = std.bytes.find_byte(text, start_in, n, 10u8)
+            let line_start: u64 = curr_line_start
+            let cur_prev: Option<u64> = prev
+            let rem: i64 = plan.before_newlines
+            while rem > 0i64 {
+                match cur_prev {
+                    .None => {
+                        line_start = 0u64
+                        break
+                    },
+                    .Some(p) => {
+                        if p == 0u64 {
+                            line_start = 0u64
+                            break
+                        }
+                        cur_prev = rfind_byte_opt(text, p, 10u8)
+                        line_start = match cur_prev {
+                            .Some(np) => np + 1u64,
+                            .None => 0u64,
+                        }
+                    },
+                }
+                rem = rem - 1i64
+            }
+            w.prev_curr_line_start = curr_line_start
+            w.prev_line_result = line_start
+            w.prev_line_newlines = plan.before_newlines
+            w.has_prev_line = true
+        }
+        let pad: u64 = UTF_MAX.to_u64()
+        if w.prev_line_result > pad { w.prev_line_result - pad } else { 0u64 }
+    }
+
+    let end: u64 = if plan.after_bytes >= 0i64 {
+        let add_b: u64 = plan.after_bytes.to_u64() + UTF_MAX.to_u64()
+        if n > end_in && n - end_in > add_b { end_in + add_b } else { n }
+    } else {
+        if !w.has_next_line || end_in > w.first_newline || w.next_line_newlines != plan.after_newlines {
+            let first: u64 = std.bytes.find_byte(text, end_in, n, 10u8)
+            w.first_newline = first
+            w.last_newline = first
+            if first < n {
+                let rem: i64 = plan.after_newlines
+                while rem > 0i64 && w.last_newline < n {
+                    w.last_newline = std.bytes.find_byte(text, w.last_newline + 1u64, n, 10u8)
+                    rem = rem - 1i64
+                }
+            }
+            w.next_line_newlines = plan.after_newlines
+            w.has_next_line = true
+        }
+        let pad: u64 = 1u64 + UTF_MAX.to_u64()
+        if n > w.last_newline && n - w.last_newline > pad { w.last_newline + pad } else { n }
+    }
+
+    // Align to UTF-8 rune boundaries (capped at 3 steps so binary 0x80 runs stay O(1)).
+    let steps: u64 = 0u64
+    while start > 0u64 && steps < 3u64 && (text[start] & 0xC0u8) == 0x80u8 {
+        start = start - 1u64
+        steps = steps + 1u64
+    }
+    steps = 0u64
+    while end < n && steps < 3u64 && (text[end] & 0xC0u8) == 0x80u8 {
+        end = end + 1u64
+        steps = steps + 1u64
+    }
+
+    while !w.spans.is_empty() {
+        let last: ByteSpan = w.spans[w.spans.len() - 1u64]
+        if last.end < start {
+            break
+        }
+        if last.start < start { start = last.start }
+        if last.end > end { end = last.end }
+        let _ = try { w.spans.pop()? } catch { std.NotFound { .. } => break }
+    }
+    w.spans.push(ByteSpan { start, end })
+    if w.spans.len() > MAX_WINDOWS {
+        w.spans.clear()
+        w.spans.push(ByteSpan { start: 0u64, end: n })
+    }
+}
