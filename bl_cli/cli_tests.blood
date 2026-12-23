@@ -2117,13 +2117,13 @@ test "CLI banner uses blood red tile and blood drop emoji" {
     let colored = format_banner(true)
     let tile = "\x1b[1;38;2;255;255;255;48;2;132;15;24m"
     let rst = "\x1b[0m"
-    let expected_colored = "\n  ${tile}        ${rst}\n  ${tile}  +  ○  ${rst}\n  ${tile}    🩸  ${rst}\n  ${tile}        ${rst}\n\n  bloodleaks dev\n"
+    let expected_colored = "\n  ${tile}        ${rst}\n  ${tile} ＋  〇 ${rst}\n  ${tile}     🩸 ${rst}\n  ${tile}        ${rst}\n\n  bloodleaks dev\n"
     assert colored == expected_colored
     assert !colored.contains("48;2;15;89;132")
     assert !colored.contains("▾")
 
     let plain = format_banner(false)
-    assert plain == "\n  + ○\n   🩸\n\n  bloodleaks dev\n"
+    assert plain == "\n  ＋ 〇\n     🩸\n\n  bloodleaks dev\n"
     assert !plain.contains("\x1b[")
 }
 

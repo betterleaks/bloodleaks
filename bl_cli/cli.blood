@@ -407,9 +407,9 @@ pub fn format_banner(use_color: bool) -> str {
     let logo = if use_color {
         let tile = "\x1b[1;38;2;255;255;255;48;2;132;15;24m"
         let rst = "\x1b[0m"
-        "  ${tile}        ${rst}\n  ${tile}  +  ○  ${rst}\n  ${tile}    🩸  ${rst}\n  ${tile}        ${rst}"
+        "  ${tile}        ${rst}\n  ${tile} ＋  〇 ${rst}\n  ${tile}     🩸 ${rst}\n  ${tile}        ${rst}"
     } else {
-        "  + ○\n   🩸"
+        "  ＋ 〇\n     🩸"
     }
     "\n$logo\n\n  bloodleaks ${bl_types.VERSION}\n"
 }
